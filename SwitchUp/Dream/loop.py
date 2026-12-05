@@ -32,24 +32,73 @@ def _check_pins(project, record):
     require(record['evidence_digest'] == fingerprint(record['evidence']), 'round evidence changed')
 
 
+def _request_messages(request):
+    messages = request.get('messages') if isinstance(request, dict) else None
+    return messages if isinstance(messages, list) else []
+
+
 def _review_packet(project, record):
     items = []
     for event in record['evidence']:
         payload = event['payload']
         request, response = payload.get('request'), payload.get('response')
-        evidence = {key: payload[key] for key in ('correction', 'name', 'arguments', 'content', 'text', 'error') if key in payload}
+        evidence = {key: payload[key] for key in ('correction', 'name', 'arguments', 'content', 'text', 'error',
+                                                  'result', 'value') if key in payload}
         if isinstance(request, dict):
-            evidence['recent_input'] = [message.get('content') for message in request.get('messages', [])
+            evidence['recent_input'] = [message.get('content') for message in _request_messages(request)
                                         if isinstance(message, dict) and message.get('role') == 'user'][-2:]
         if isinstance(response, dict):
             evidence['response'] = {key: response[key] for key in ('text', 'tool_calls', 'error') if key in response}
         excerpt = json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))[:1600]
-        items.append({'event_id': event['event_id'], 'kind': event['kind'], 'excerpt': excerpt})
+        items.append({'event_id': event['event_id'], 'trace_id': event['trace_id'],
+                      'kind': event['kind'], 'excerpt': excerpt})
     spec = project['workflow']
     checks = json.dumps(scrub_evidence(spec['success_checks']), ensure_ascii=False, separators=(',', ':'))[:6000]
     return {'current_instructions': redact_literal(record['baseline'].get('system_prompt', ''), MAX_PROMPT_CHARS),
             'allowed_tools': spec['allowed_tools'],
             'required_checks': checks, 'evidence': items}
+
+
+def deep_dream_inputs(workspace, name, round_id):
+    """Export hindsight from the learning partition and pin evaluation separately."""
+    project, record = workspace.project(name), workspace.round(name, round_id)
+    _check_pins(project, record)
+    spec = project['workflow']
+    require({step['kind'] for step in spec['steps']} <= {'model', 'tool'},
+            'Deep Dream replay supports model and fixture-backed tool steps')
+    evidence = _review_packet(project, record)['evidence']
+    hindsight_ids = set()
+    for event in record['evidence']:
+        payload = event['payload']
+        if payload.get('correction') or (event['kind'] == 'tool_result' and any(
+                payload.get(key) is not None for key in ('content', 'error', 'value', 'result'))):
+            hindsight_ids.add(event['event_id'])
+    lessons = []
+    for trace_id in dict.fromkeys(event['trace_id'] for event in evidence):
+        observations = [{k: v for k, v in e.items() if k != 'trace_id'}
+                        for e in evidence if e['trace_id'] == trace_id]
+        outcomes = [e['excerpt'] for e in observations if e['event_id'] in hindsight_ids]
+        if outcomes:
+            requests = [e['payload']['request'] for e in record['evidence'] if e['trace_id'] == trace_id
+                        and isinstance(e['payload'].get('request'), dict)]
+            tools = next((r['tools'] for r in requests if isinstance(r.get('tools'), list) and r['tools']), [])
+            lessons.append({
+                'trace_id': trace_id,
+                'observations': observations,
+                'hindsight': outcomes,
+                'tools': [tool for tool in tools if isinstance(tool, dict)
+                          and tool.get('name') in spec['allowed_tools']],
+                'input_digests': sorted({fingerprint(' '.join(msg['content'].casefold().split()))
+                                        for req in requests for msg in _request_messages(req)
+                                        if isinstance(msg, dict) and msg.get('role') == 'user'
+                                        and isinstance(msg.get('content'), str)}),
+            })
+    require(lessons, 'Deep Dream needs a recorded correction or tool result in the prepared round')
+    return {'project': name, 'round_id': record['id'], 'generation': record['generation'],
+            'model': record['baseline']['model'],
+            'baseline_digest': fingerprint(record['baseline']), 'system_prompt': record['baseline']['system_prompt'],
+            'evidence_digest': record['evidence_digest'], 'lessons': lessons,
+            'workflow': spec, 'suite': project['suite']}
 
 
 def _candidate(record, patch):

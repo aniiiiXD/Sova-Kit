@@ -1,4 +1,4 @@
-"""Build a local SageMaker launch bundle for the SwitchUP weights pilot."""
+"""Prepare a local SageMaker bundle for the supervised pilot or a Deep Dream."""
 from argparse import ArgumentParser
 from itertools import product
 from pathlib import Path
@@ -16,7 +16,11 @@ SWITCHIT_ROOT = SWITCHUP_ROOT.parent / 'SwitchIt'
 sys.path.insert(0, str(SWITCHIT_ROOT))
 
 from switchit.composer import validate_suite
-from switchit.data_paths import kit_data_dir
+from switchit.contracts import require
+from switchit.data_paths import kit_data_dir, workspace_dir
+from switchit.promotions import validate_selection
+from switchit.switchup.loop import deep_dream_inputs
+from switchit.switchup.store import Workspace
 from switchit.workflow_builder import workflow_revision
 
 
@@ -104,6 +108,26 @@ def _aws_command(profile, *args):
     return shlex.join(['aws', '--profile', profile, '--region', REGION, *args])
 
 
+def _parent_adapter(directory, dream, config):
+    report = json.loads((directory / 'report.json').read_text())
+    manifest = json.loads((directory / 'manifest.json').read_text())
+    experiment = json.loads((directory / 'experiment.json').read_text())
+    path = directory / 'adapter_model.safetensors'
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    require(report.get('candidate_passed_gate') is True and report.get('adapter_sha256') == digest
+            and report.get('training_method') == config['training_method'],
+            'parent adapter must be a completed Deep Dream candidate that passed replay')
+    require(experiment['experiment_id'] == report['experiment_id'],
+            'parent adapter replay report does not match the recorded experiment')
+    candidate = validate_selection(experiment)
+    require(candidate['name'] == f'dream-weights-{digest}',
+            'the recorded experiment did not select this parent adapter')
+    require(all(manifest.get(key) == config[key] for key in ('model', 'revision', 'rank', 'alpha'))
+            and all(manifest.get('dream', {}).get(key) == dream[key] for key in ('project', 'baseline_digest')),
+            'parent adapter must use the same project recipe, checkpoint and LoRA configuration')
+    return path, digest
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--job-name', required=True)
@@ -111,6 +135,11 @@ def main():
     parser.add_argument('--prefix', required=True)
     parser.add_argument('--role-arn', required=True)
     parser.add_argument('--profile', required=True)
+    parser.add_argument('--dream', metavar='PROJECT', help='Distill hindsight from a prepared SwitchUp round')
+    parser.add_argument('--round', help='Prepared round ID for Deep Dream')
+    parser.add_argument('--state-dir', type=Path, default=workspace_dir() / 'platform' / 'switchup',
+                        help='SwitchUp workspace directory for Deep Dream')
+    parser.add_argument('--parent-artifact', type=Path, help='Extracted artifacts from a Deep Dream that passed replay')
     args = parser.parse_args()
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,61}[a-z0-9]', args.job_name):
         parser.error('job name must be lowercase alphanumeric with internal hyphens')
@@ -118,21 +147,49 @@ def main():
         parser.error('bucket must be an S3 bucket name')
     if not re.fullmatch(r'[A-Za-z0-9_/-]+', args.prefix.strip('/')):
         parser.error('prefix must be a nonempty S3 path')
-    train, workflow, suite = documents()
+    if bool(args.dream) != bool(args.round) or (args.parent_artifact and not args.dream):
+        parser.error('--dream and --round must be supplied together; --parent-artifact requires both')
+
+    config = {'model': MODEL, 'revision': REVISION, 'seed': 814, 'epochs': 4, 'batch_size': 4,
+              'rank': 8, 'alpha': 16, 'learning_rate': 0.0004, 'system_prompt': SYSTEM}
+    parent = None
+    if args.dream:
+        if not (args.state_dir / 'switchup.sqlite3').is_file():
+            parser.error('the specified SwitchUp workspace does not exist')
+        try:
+            dream = deep_dream_inputs(Workspace(args.state_dir), args.dream, args.round)
+            require(dream.pop('model') == MODEL, f'Deep Dream currently supports the pinned {MODEL} checkpoint')
+            workflow, suite, lessons = dream.pop('workflow'), dream.pop('suite'), dream.pop('lessons')
+            config.update(system_prompt=dream.pop('system_prompt'), dream=dream,
+                          training_method='on-policy-self-distillation', epochs=2, learning_rate=0.0001,
+                          rollout_tokens=64, replay_tokens=256, max_context_tokens=2048)
+            if args.parent_artifact:
+                parent, config['parent_adapter_sha256'] = _parent_adapter(args.parent_artifact, dream, config)
+        except (KeyError, OSError, ValueError) as error:
+            parser.error(str(error))
+        training_name, training_rows = 'lessons.json', lessons
+    else:
+        training_rows, workflow, suite = documents()
+        training_name = 'training.json'
+        config['training_method'] = 'supervised-lora'
+
     local = kit_data_dir(SWITCHUP_ROOT.parent) / 'runs' / 'sagemaker' / args.job_name
     payload = local / 'payload'
     payload.mkdir(parents=True, exist_ok=False)
     root = f's3://{args.bucket}/{args.prefix.strip("/")}/{args.job_name}'
     shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'worker.py', payload / 'worker.py')
+    if args.dream:
+        shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'distillation.py', payload / 'distillation.py')
+        if parent:
+            shutil.copyfile(parent, payload / 'parent-adapter.safetensors')
     with zipfile.ZipFile(payload / 'switchit.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted((SWITCHIT_ROOT / 'switchit').rglob('*.py')):
             archive.write(path, path.relative_to(SWITCHIT_ROOT).as_posix())
-    _write(payload / 'training.json', train)
+    _write(payload / training_name, training_rows)
     _write(payload / 'workflow.json', workflow)
     _write(payload / 'suite.json', suite)
-    _write(payload / 'manifest.json', {'model': MODEL, 'revision': REVISION, 'system_prompt': SYSTEM,
-          'seed': 814, 'epochs': 4, 'batch_size': 4, 'rank': 8, 'alpha': 16, 'learning_rate': 0.0004,
-          'files': {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(payload.iterdir())}})
+    config['files'] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(payload.iterdir())}
+    _write(payload / 'manifest.json', config)
     job = {
         'TrainingJobName': args.job_name, 'RoleArn': args.role_arn,
         'AlgorithmSpecification': {'TrainingImage': IMAGE, 'TrainingInputMode': 'File',
@@ -144,7 +201,8 @@ def main():
         'StoppingCondition': {'MaxRuntimeInSeconds': RUNTIME_SECONDS, 'MaxPendingTimeInSeconds': PENDING_SECONDS},
         'EnableNetworkIsolation': False,
         'Environment': {'HF_HUB_DISABLE_TELEMETRY': '1', 'TOKENIZERS_PARALLELISM': 'false', 'HF_HOME': '/tmp/switchup-hf'},
-        'Tags': [{'Key': 'Project', 'Value': 'SwitchUP'}, {'Key': 'Scope', 'Value': 'synthetic-weights-pilot'}],
+        'Tags': [{'Key': 'Project', 'Value': 'SwitchUP'},
+                 {'Key': 'Scope', 'Value': 'deep-dream' if args.dream else 'synthetic-weights-pilot'}],
     }
     request = local / 'training-job.json'
     _write(request, job)
@@ -153,7 +211,9 @@ def main():
     launch = local / 'launch.sh'
     launch.write_text(f'#!/bin/bash\nset -euo pipefail\n{stage}\n{submit}\n', encoding='utf-8')
     launch.chmod(0o700)
-    print(json.dumps({'model': MODEL, 'revision': REVISION, 'job': args.job_name, 'training_rows': len(train),
+    print(json.dumps({'model': MODEL, 'revision': REVISION, 'job': args.job_name,
+          'training_method': config['training_method'],
+          'lesson_sources' if args.dream else 'training_rows': len(training_rows),
           'heldout_cases': sum(case['split'] == 'holdout' for case in suite['cases']),
           'runtime_minutes': RUNTIME_SECONDS // 60, 'compute_at_runtime_limit_usd': round(RATE * RUNTIME_SECONDS / 3600, 3),
           'launch': shlex.join(['bash', str(launch)]), 'submit': submit,

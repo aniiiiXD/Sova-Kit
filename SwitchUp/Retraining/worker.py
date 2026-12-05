@@ -18,10 +18,11 @@ from huggingface_hub import snapshot_download
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from switchit.composer import evaluate_candidates
+from switchit.composer import compare_trial, evaluate_candidates
+from switchit.contracts import require
 from switchit.promotions import validate_selection
 from switchit.recipes import make_recipe
-from switchit.runtime_adapters import RuntimeAdapter, RuntimeRegistry, model_request
+from switchit.runtime_adapters import ProviderRuntime, RuntimeAdapter, RuntimeRegistry, model_request
 
 
 TARGETS = ('q_proj', 'v_proj')
@@ -32,6 +33,8 @@ class LoRALinear(torch.nn.Module):
         super().__init__()
         self.base = base
         self.enabled = True
+        self.use_reference = False
+        self.reference = None
         self.scale = alpha / rank
         options = {'bias': False, 'device': base.weight.device, 'dtype': torch.float32}
         self.lora_A = torch.nn.Linear(base.in_features, rank, **options)
@@ -42,6 +45,10 @@ class LoRALinear(torch.nn.Module):
         output = self.base(inputs)
         if self.enabled:
             delta = self.lora_B(self.lora_A(inputs.float())) * self.scale
+            output = output + delta.to(output.dtype)
+        elif self.use_reference and self.reference is not None:
+            left, right = self.reference
+            delta = torch.nn.functional.linear(torch.nn.functional.linear(inputs.float(), left), right) * self.scale
             output = output + delta.to(output.dtype)
         return output
 
@@ -107,15 +114,31 @@ def _write(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + '\n', encoding='utf-8')
 
 
-def save_adapter(adapters, config):
-    tensors = {}
-    destinations = {}
+def adapter_weights(adapters):
+    weights = {}
     for name, adapter in adapters.items():
         for suffix in ('lora_A', 'lora_B'):
             key = f'base_model.model.{name}.{suffix}.weight'
-            destination = getattr(adapter, suffix).weight
-            destinations[key] = destination
-            tensors[key] = destination.detach().cpu().contiguous()
+            weights[key] = getattr(adapter, suffix).weight
+    return weights
+
+
+def load_reference(adapters, path):
+    weights, saved = adapter_weights(adapters), load_file(path)
+    require(weights.keys() == saved.keys(), 'parent adapter layers do not match the checkpoint')
+    with torch.no_grad():
+        for key, parameter in weights.items():
+            value = saved[key]
+            require(parameter.shape == value.shape and torch.isfinite(value).all().item(),
+                    f'invalid parent adapter tensor: {key}')
+            parameter.copy_(value)
+    for adapter in adapters.values():
+        adapter.reference = (adapter.lora_A.weight.detach().clone(), adapter.lora_B.weight.detach().clone())
+
+
+def save_adapter(adapters, config):
+    destinations = adapter_weights(adapters)
+    tensors = {key: value.detach().cpu().contiguous() for key, value in destinations.items()}
     if not any(torch.count_nonzero(value).item() for key, value in tensors.items() if '.lora_B.' in key):
         raise ValueError('adapter updates are all zero')
     adapter_path = OUTPUT / 'adapter_model.safetensors'
@@ -162,20 +185,43 @@ class ReplayRuntime(RuntimeAdapter):
                 'output_tokens': len(generated), 'basis': 'observed'}}
 
 
-def replay(model, tokenizer, adapters, workflow, suite, config):
-    recipes = [make_recipe(name, ReplayRuntime.runtime_id, ReplayRuntime.version, workflow['revision'],
-                           workflow['allowed_tools'], model=config['model'], system_prompt=config['system_prompt'],
-                           config={'use_adapter': enabled})
-               for name, enabled in (('base-weights', False), ('lora-weights', True))]
+def replay(model, tokenizer, adapters, workflow, suite, config, adapter_digest):
+    deep_dream = config.get('training_method') == 'on-policy-self-distillation'
     runtimes = RuntimeRegistry()
-    runtimes.register(ReplayRuntime.runtime_id, lambda recipe, case: ReplayRuntime(model, tokenizer, adapters, recipe))
+    if deep_dream:
+        from distillation import CheckpointProvider
+
+        reference = config.get('parent_adapter_sha256', config['revision'])
+        recipes = [make_recipe(name, ProviderRuntime.runtime_id, ProviderRuntime.version, workflow['revision'],
+                               workflow['allowed_tools'], model=config['model'], system_prompt=config['system_prompt'])
+                   for name in (f'cycle-start-weights-{reference}', f'dream-weights-{adapter_digest}')]
+
+        def make_runtime(recipe, case):
+            mode = 'student' if recipe['recipe_id'] == recipes[1]['recipe_id'] else 'teacher'
+            provider = CheckpointProvider(model, tokenizer, adapters, mode, config)
+            return ProviderRuntime(provider, case)
+
+        runtimes.register(ProviderRuntime.runtime_id, make_runtime)
+    else:
+        recipes = [make_recipe(name, ReplayRuntime.runtime_id, ReplayRuntime.version, workflow['revision'],
+                               workflow['allowed_tools'], model=config['model'], system_prompt=config['system_prompt'],
+                               config={'use_adapter': enabled})
+                   for name, enabled in (('base-weights', False), ('lora-weights', True))]
+        runtimes.register(ReplayRuntime.runtime_id, lambda recipe, case: ReplayRuntime(model, tokenizer, adapters, recipe))
     experiment = evaluate_candidates(workflow, suite, recipes, runtimes, max_candidates=2,
                                      max_trials=2 * len(suite['cases']), max_seconds=60)
-    pairs = experiment['paired_replay']['candidates'][0]['cases']
+    before, after = experiment['candidates']
+    originals = {trial['case_id']: trial for trial in before['trials']}
+    candidates = {trial['case_id']: trial for trial in after['trials']}
+    pairs = [{'case_id': key, **compare_trial(originals.get(key), candidates.get(key))}
+             for key in experiment['case_ids']]
     split_by_case = {case['case_id']: case['split'] for case in suite['cases']}
     repaired = [pair['case_id'] for pair in pairs if pair['baseline_verdict'] == 'fail' and pair['candidate_verdict'] == 'pass']
     regressed = [pair['case_id'] for pair in pairs if pair['baseline_verdict'] == 'pass' and pair['candidate_verdict'] != 'pass']
-    complete = all(pair['baseline_verdict'] in ('pass', 'fail') and pair['candidate_verdict'] in ('pass', 'fail') for pair in pairs)
+    complete = (not before['errors'] and not after['errors']
+                and all(pair['baseline_verdict'] in ('pass', 'fail') and pair['candidate_verdict'] in ('pass', 'fail')
+                        for pair in pairs)
+                and all(t['run']['status'] == 'completed' for result in (before, after) for t in result['trials']))
     eligible = complete and bool(repaired) and experiment['selected_recipe'] == recipes[1]['recipe_id']
     if eligible:
         validate_selection(experiment)
@@ -207,16 +253,32 @@ def main():
                                                 local_files_only=True, trust_remote_code=False).to('cuda')
     adapters = install_adapters(model, config['rank'], config['alpha'])
     frozen_versions = {name: p._version for name, p in model.named_parameters() if not p.requires_grad}
-    rows = json.loads((INPUT / 'training.json').read_text())
-    losses = train(model, tokenizer, rows, config)
+    method = config.get('training_method', 'supervised-lora')
+    if method == 'on-policy-self-distillation':
+        from distillation import practice_cases, train as distill
+
+        if config.get('parent_adapter_sha256'):
+            require(config['parent_adapter_sha256'] == config['files']['parent-adapter.safetensors'],
+                    'parent adapter digest differs from the staged file')
+            load_reference(adapters, INPUT / 'parent-adapter.safetensors')
+        model.eval()
+        sources = json.loads((INPUT / 'lessons.json').read_text())
+        practice = practice_cases(model, tokenizer, adapters, sources, config)
+        _write(OUTPUT / 'practice.json', practice)
+        losses, row_count = distill(model, tokenizer, adapters, practice, config)
+    elif method == 'supervised-lora':
+        rows = json.loads((INPUT / 'training.json').read_text())
+        losses, row_count = train(model, tokenizer, rows, config), len(rows)
+    else:
+        raise ValueError(f'unsupported checkpoint training method: {method}')
     if frozen_versions != {name: p._version for name, p in model.named_parameters() if not p.requires_grad}:
         raise ValueError('the base model changed during adapter training')
     adapter_digest = save_adapter(adapters, config)
     workflow = json.loads((INPUT / 'workflow.json').read_text())
     suite = json.loads((INPUT / 'suite.json').read_text())
-    experiment, report = replay(model, tokenizer, adapters, workflow, suite, config)
+    experiment, report = replay(model, tokenizer, adapters, workflow, suite, config, adapter_digest)
     report.update(model=config['model'], revision=config['revision'], adapter_sha256=adapter_digest,
-                  training_rows=len(rows), epoch_losses=losses,
+                  training_method=method, training_rows=row_count, epoch_losses=losses,
                   trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
                   peak_gpu_bytes=torch.cuda.max_memory_allocated(), experiment_id=experiment['experiment_id'])
     _write(OUTPUT / 'experiment.json', experiment)

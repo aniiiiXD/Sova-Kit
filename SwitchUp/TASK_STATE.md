@@ -75,6 +75,10 @@ The locally prepared job `switchup-qwen15-lora-20261125-a1` uses 192 synthetic o
 
 See the [LoRA Route setup](LoRA-Route/README.md), [SwitchUp guide](docs/switchup.md), and [architecture diagram](docs/switchup-architecture.svg).
 
+## Deep Dream
+
+The bundle builder and GPU worker now support a separate on-policy self-distillation path for a prepared SwitchUp round. The job generates practice from reserved learning evidence, scores student rollouts with a frozen checkpoint given hindsight, and replays the weights on the pinned suite. A later cycle can warm-start from an adapter that passed replay and use a frozen copy as its teacher. A Deep Dream training run and adapter serving integration are pending. [Deep Dream setup](LoRA-Route/README.md#deep-dream-from-traces)
+
 ## Compute policy
 
 The laptop prepares and audits artifacts. SageMaker runs training and model replays using the existing S3 setup. The prepared synthetic job requests one Virginia `ml.g5.xlarge`, a 45-minute runtime limit, and a two-hour capacity-wait limit. SageMaker releases the instance on job termination. Retain the evidence and artifacts in the job-specific S3 prefix. [Job limits](https://docs.aws.amazon.com/sagemaker/latest/APIReference/API_StoppingCondition.html)

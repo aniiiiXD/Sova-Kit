@@ -1,12 +1,30 @@
 # SwitchUp LoRA Route on SageMaker
 
-This pilot trains a rank-8 LoRA on the frozen Qwen2.5-1.5B-Instruct checkpoint. The training examples are 192 synthetic order-routing corrections. The base and adapted models receive identical instructions at replay time. Both run SwitchIt's paired evaluator with 24 held-out cases and eight training regression cases. A synthetic `cancel_order` changes a copied order state, and each case checks the action and resulting state.
+Both weights paths train a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct checkpoint. The default supervised pilot uses 192 synthetic order-routing corrections, 24 held-out cases, and eight training regression cases. A synthetic `cancel_order` changes a copied order state, and each case checks the action and resulting state.
 
-The adapter objective is supervised training on the corrected actions. The run records the adapter's SHA-256 after a save and reload. The report counts repaired and regressed cases and records whether the candidate cleared the replay gate. SwitchUP's connected request route currently activates instruction revisions. This experiment stores the weights and replay evidence for a later serving integration.
+The worker saves and reloads the adapter before replay. Both versions receive identical instructions at replay time. The report records the adapter checksum, repaired and regressed cases, and whether the candidate cleared the gate. SwitchUp's connected request route activates instruction revisions. Weights runs produce an adapter and replay report for review and serving.
+
+## Deep Dream from traces
+
+Deep Dream adapts Songe's hindsight learning to a SwitchUp project. The frozen checkpoint generates fictional practice requests using only evidence reserved for learning. Each training step samples a fresh response from the student, then scores those same response positions under the frozen teacher with the observed outcome and lesson in context. The student updates its adapter to match the teacher's token distributions. The pinned workflow suite is used for replay after training. [Songe design](https://github.com/sous-labs/songe/blob/main/DESIGN.md)
+
+Connect the project to the pinned Qwen model, pin its replay cases, and run `switchup improve prepare --project PROJECT` to get a round ID. The round needs at least one recorded correction or tool receipt with an outcome. Then pass that project and round to the existing bundle builder. Set the shell variables to your existing AWS and SwitchUp settings.
+
+```sh
+python3 SwitchUp/LoRA-Route/prepare.py \
+  --dream "$SWITCHUP_PROJECT" --round "$SWITCHUP_ROUND" \
+  --job-name "$SAGEMAKER_JOB" --bucket "$SAGEMAKER_BUCKET" \
+  --prefix "$SAGEMAKER_PREFIX" --role-arn "$SAGEMAKER_ROLE_ARN" \
+  --profile "$AWS_PROFILE"
+```
+
+Use `--state-dir` if the project uses a separate SwitchUp workspace. Review `payload/lessons.json` and the pinned replay inputs before staging the bundle to S3. The first cycle starts from the base weights. Pass `--parent-artifact` with the extracted output of a Deep Dream that passed replay to continue from its adapter. The frozen teacher and baseline then use that adapter as it was at the start of the new cycle. Keep a held-out suite that exercises previous behavior when evaluating later cycles.
+
+Deep Dream outputs also include `practice.json`, which links each generated scenario back to its evidence. The worker replays model steps and tool proposals through the same fixture-backed runner SwitchUp uses for instruction edits. The candidate must repair a baseline failure and pass every required check.
 
 ## Launch bundle
 
-From Sova-Kit, prepare a local bundle with `python3 SwitchUp/LoRA-Route/prepare.py`. Supply an existing Virginia profile, bucket, execution role ARN, and an unused SageMaker job name. `--prefix` defines the path for this pilot inside the bucket. The bundle is written to `Sova-Kit-data/runs/sagemaker/<job-name>/` alongside the kit and includes the [retraining worker](../Retraining/worker.py). Set `SOVA_KIT_DATA_DIR` to use a different data root. The generated `training-job.json` pins the existing AWS image digest, model revision, and job limits. `launch.sh` stages the synthetic dataset and replay code, then submits one training job.
+From Sova-Kit, prepare a local bundle with `python3 SwitchUp/LoRA-Route/prepare.py`. Supply an existing Virginia profile, bucket, execution role ARN, and an unused SageMaker job name. `--prefix` defines the path inside the bucket. The bundle is written to `Sova-Kit-data/runs/sagemaker/<job-name>/` alongside the kit and includes the [retraining worker](../Retraining/worker.py). Set `SOVA_KIT_DATA_DIR` to use a different data root. The generated `training-job.json` pins the existing AWS image digest, model revision, and job limits. `launch.sh` stages the selected inputs and replay code, then submits one training job.
 
 The job writes `adapter_model.safetensors`, `adapter_config.json`, `report.json`, `experiment.json`, and the input manifest into SageMaker's S3 `model.tar.gz` output. Preserve the job description with the report to record billable time.
 
