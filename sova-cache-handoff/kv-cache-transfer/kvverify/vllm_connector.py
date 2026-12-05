@@ -203,7 +203,8 @@ class SovaKVConnector(KVConnectorBase_V1):
                 rows = self._store.read(transfer.key, self._geometry)
                 for name, row in zip(self._layers, rows):
                     write_pages(self._cache_layers[name], transfer.blocks, row)
-                logger.info("SOVA loaded %d external KV tokens", transfer.key.tokens)
+                logger.info("SOVA loaded %d external KV tokens handoff_id=%s",
+                            transfer.key.tokens, transfer.key.handoff_id)
             except _ARTIFACT_ERRORS as error:
                 self._invalid_blocks.update(transfer.blocks)
                 logger.warning("SOVA cache load failed (%s); vLLM will recompute", type(error).__name__)
@@ -227,6 +228,7 @@ class SovaKVConnector(KVConnectorBase_V1):
                 rows = tuple(read_pages(self._cache_layers[name], transfer.blocks).cpu()
                              for name in self._layers)
                 self._store.put(transfer.key, self._geometry, rows)
-                logger.info("SOVA exported %d native KV tokens", transfer.key.tokens)
+                logger.info("SOVA exported %d native KV tokens handoff_id=%s",
+                            transfer.key.tokens, transfer.key.handoff_id)
             except _ARTIFACT_ERRORS as error:
                 logger.warning("SOVA cache export failed (%s)", type(error).__name__)

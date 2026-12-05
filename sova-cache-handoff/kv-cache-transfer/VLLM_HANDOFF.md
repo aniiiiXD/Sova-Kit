@@ -102,46 +102,17 @@ curl -fsS http://127.0.0.1:8001/health
 
 ### 4. Compare cached and cold requests
 
-Run this from `$SOVA_CODE_DIR`. The example tokenizes a whole prompt for each worker, finds the identical leading tokens, and rounds down to complete 16-token blocks.
+Run this from `$SOVA_CODE_DIR`. The probe selects a block-aligned prefix shared by two tokenized prompts, requests the handoff, and repeats the receiver request with full prefill.
 
 ~~~sh
 cd "$SOVA_CODE_DIR"
-"$SOVA_RUN_DIR/map/bin/python" - <<'PY'
-import json
-import os
-from pathlib import Path
-
-from transformers import AutoTokenizer
-
-from examples.vllm_handoff import Endpoint, compare
-
-tokenizer = AutoTokenizer.from_pretrained(
-    os.environ["SOVA_SOURCE_MODEL_DIR"], local_files_only=True, trust_remote_code=False,
-)
-run = Path(os.environ["SOVA_RUN_DIR"])
-scope = os.environ["SOVA_SCOPE"]
-context = "Release context\n" + "The deployment passed checks and the API is healthy.\n" * 64
-source_ids = tokenizer.encode(context + "\nTask: summarize this release.", add_special_tokens=False)
-target_ids = tokenizer.encode(context + "\nTask: list the verification steps.", add_special_tokens=False)
-shared = 0
-for left, right in zip(source_ids, target_ids):
-    if left != right:
-        break
-    shared += 1
-count = min(shared, len(source_ids) - 1, len(target_ids) - 1) // 16 * 16
-assert count > 0, "Need a shared block and at least one token in both suffixes"
-prefix = source_ids[:count]
-source_suffix = source_ids[count:]
-target_suffix = target_ids[count:]
-source = Endpoint("http://127.0.0.1:8000/v1", "source")
-target = Endpoint("http://127.0.0.1:8001/v1", "target")
-
-report = compare(source, target, run / "kv", scope, prefix, source_suffix, target_suffix)
-print(json.dumps(report, indent=2))
-PY
+"$SOVA_RUN_DIR/map/bin/python" -m examples.vllm_handoff \
+  --source-checkpoint "$SOVA_SOURCE_MODEL_DIR" \
+  --run-dir "$SOVA_RUN_DIR" --scope "$SOVA_SCOPE" \
+  > "$SOVA_RUN_DIR/identity.json"
 ~~~
 
-Check `"$SOVA_RUN_DIR/target.log"` for `SOVA loaded N external KV tokens` on the load request. Compare `handoff` and `native` for the same first token and numerically close log probabilities. For a miss control, send a prompt with one changed prefix token using the same `handoff_id` and verify that the receiver completes normally without a cache hit.
+The probe writes the first token IDs, log probabilities, TTFT, and four pass/fail checks. A pass requires exactly one load for this handoff ID in `target.log`, parity of the first token ID and its log probability, and a changed-prefix request that matches its cold baseline without loading the cache. The command exits with status 1 if a check fails. The default allowed first-token log probability delta is 0.05, adjustable with `--max-logprob-delta`.
 
 ## Run a cross-model handoff
 
@@ -172,7 +143,19 @@ for name, config in (("source", source_config), ("target", target_config)):
     (run / f"{name}.json").write_text(json.dumps(config, indent=2) + "\n")
 ~~~
 
-Stop the identity workers with `kill "$SOVA_SOURCE_PID" "$SOVA_TARGET_PID"` from the setup shell. Use the same commands to start the new workers with their respective model directories and configs. In the comparison script, build `mapper` from the same checkpoint paths, bundles, and native-head setting, then pass `mapper=mapper` to `compare()`. The shared prefix must extend beyond the native head. The client exports the source prefix and optional native receiver head, prepares the mapped artifact, and sends the receiver's load request. The `preparation_ms` field includes the export requests and mapper preparation. Target `ttft_ms` starts at the receiver request.
+Stop the identity workers with `kill "$SOVA_SOURCE_PID" "$SOVA_TARGET_PID"` from the setup shell. Start the new workers with their respective model directories and configs. In the mapper environment, build `mapper` from the same checkpoint paths, bundles, and native-head setting, then run the comparison below. The shared prefix must extend beyond the native head.
+
+~~~python
+from examples.vllm_handoff import Endpoint, compare, sample_inputs
+
+source = Endpoint("http://127.0.0.1:8000/v1", "source")
+target = Endpoint("http://127.0.0.1:8001/v1", "target")
+inputs = sample_inputs(source_checkpoint.path)
+report = compare(source, target, run / "kv", scope, *inputs, mapper=mapper)
+print(json.dumps(report, indent=2))
+~~~
+
+The client exports the source prefix and optional native receiver head, prepares the mapped artifact, and sends the receiver's load request. Confirm the handoff ID in the receiver log. The `preparation_ms` field includes the export requests and mapper preparation. Target `ttft_ms` starts at the receiver request.
 
 ## Verify changes and measure them
 
@@ -183,11 +166,11 @@ Stop the identity workers with `kill "$SOVA_SOURCE_PID" "$SOVA_TARGET_PID"` from
 | Live identity | Receiver log confirms the expected hit. Cached and native outputs agree for the same model and prompt. |
 | Live cross-model | Score the same held-out agent tasks with normal prefill, native prefix caching, and mapped handoff. Record the fraction of eligible requests that actually hit. |
 
-The local suite passed 257 tests, including the connector lifecycle with a vLLM interface double and the mapper on tiny CPU tensors. From the mapper environment, run the targeted tests offline.
+The local suite passed 259 tests, including the connector lifecycle with a vLLM interface double, the mapper on tiny CPU tensors, and the identity probe's ability to reject a silent cache miss. From the mapper environment, run the targeted tests offline.
 
 ~~~sh
 KVVERIFY_TORCH_SMOKE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-  "$SOVA_RUN_DIR/map/bin/python" -m unittest discover -s tests -p test_vllm_handoff.py -v
+  "$SOVA_RUN_DIR/map/bin/python" -m unittest discover -s tests -p 'test_vllm*.py' -v
 ~~~
 
 The earlier 32-question PyTorch run on an L40S measured 324 ms median TTFT with a warm source cache and 10/32 correct for the fast mapper. Native 8B scored 13/32 with 2,147 ms cold and 99 ms with its own cache warm. Use those as research evidence for the next benchmark. The vLLM comparison should measure target TTFT, full workflow time including cache preparation, peak memory, task success, and GPU-seconds per completed task. [Earlier PyTorch results](reports/mapper-accuracy-l40s-v1/result.json)
@@ -199,5 +182,6 @@ The earlier 32-question PyTorch run on an L40S measured 324 ms median TTFT with 
 | [kvverify/vllm_connector.py](kvverify/vllm_connector.py) | vLLM V1 scheduling and paged-cache hooks |
 | [kvverify/vllm_handoff.py](kvverify/vllm_handoff.py) | Cache identities, Safetensors storage, and block gather and scatter |
 | [kvverify/vllm_map.py](kvverify/vllm_map.py) | Checkpoint validation and preparation of receiver cache artifacts |
-| [examples/vllm_handoff.py](examples/vllm_handoff.py) | Two-worker client and timing example |
+| [examples/vllm_handoff.py](examples/vllm_handoff.py) | Two-worker client, identity probe, and timing example |
 | [tests/test_vllm_handoff.py](tests/test_vllm_handoff.py) | Offline connector and mapper tests |
+| [tests/test_vllm_identity_probe.py](tests/test_vllm_identity_probe.py) | Regression checks for silent misses and streaming token IDs |
