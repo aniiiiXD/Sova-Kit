@@ -56,7 +56,8 @@ See the video guide for examples, the full editing workflow, font ideas, and the
 | Typography | Search 30 curated faces, discover Google Fonts, and direct headline placement and timing per scene |
 | MCP | Project and brief tools, portable skill resources, directing prompt; stdio and authenticated Streamable HTTP |
 | Preview/export | Remotion Studio and explicit H.264 MP4 export |
-| Visual review | Motion Review skill and JPEG frames from the exported cut over CLI or MCP |
+| Footage cleanup | `vh silences` and `vh cut` remove pauses into a new file. `vh captions` builds speech-timed captions, re-timed onto the cut clip from a Whisper-style transcript. `vh transcribe` uses MLX Whisper when installed |
+| Visual review | Motion Review skill and JPEG frames from the exported cut over CLI or MCP. `vh slideshow` renders a continuity contact sheet and clickable slideshow of every scene's start, middle and end |
 | LTX footage | [Direct, import, and review shots](skills/ltx-footage/SKILL.md) using an available LTX runner |
 | Narration | Smallest.ai Pro voices, prepared generation plans, persisted receipts and independent voice cues |
 | Suno | Official MCP setup plus a host adapter; sign-in and live tool mapping remain separate |

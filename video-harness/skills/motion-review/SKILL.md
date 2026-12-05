@@ -23,4 +23,6 @@ In Remotion, animate from `useCurrentFrame()`/`useVideoConfig()`, with clamped i
 
 Use the storyboard to find review times. For an exported `out/film.mp4`, call the `review_frame` MCP tool with `projectId` and `atSeconds`, or run `vh review-frame . --at 8.5 --out out/review-8.5.jpg`. Both use FFmpeg on the host. Open the resulting image in a viewer or use a vision-capable reviewer. Compare the same time in the revised export to confirm the fix.
 
+For a first continuity pass, run `vh slideshow .` after rendering. It writes `out/review/sheet.jpg` (one image with every scene's start, middle and end) and `out/review/slideshow.html`. Scan the sheet for drift in colour, fonts, margins, logo placement and imagery between scenes, then use `review_frame` for close inspection of anything that looks off. The sheet shows consistency only. It does not replace checking text and motion at playback size.
+
 Report what you actually checked. Distinguish a preview, a rendered MP4 and a tested provider integration. Keep the original design and asset records with the editable project. A good-looking frame is not evidence that the entire film was watched.

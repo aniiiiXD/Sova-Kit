@@ -13,6 +13,19 @@ Use the earliest readable source clip and keep the edit as a separate project or
 - Tie an entry, hold, or punch-in to the word or idea it emphasizes. Keep the camera and title movement paced for a short clip, and adjust their position around the subject. Use the supplied font or choose a face suited to the footage.
 - Keep the speaker's original audio synchronized. When trimming or rearranging the picture, map word timings from source time to edit time before animating the text.
 
+## Cut pauses and build captions
+
+Run these from the Video Harness checkout before styling the edit. They need FFmpeg and write new files only.
+
+```sh
+vh silences clip.mp4 --noise -30 --min-silence 0.5      # inspect pauses and the planned keeps first
+vh cut clip.mp4 --out clip.cut.mp4                      # also writes clip.cut.mp4.keeps.json
+vh transcribe clip.mp4 --out transcript.json --model <mlx-whisper model>   # skip if you already have word timings
+vh captions transcript.json --out edit.json --keeps clip.cut.mp4.keeps.json
+```
+
+Transcribe the original clip, not the cut one. `vh captions --keeps` re-times the words onto the cut clip and drops words spoken inside removed pauses. The result is the `captions` track of the plan below, with empty `titles` and `camera` for you to direct. Check the cut by ear around each join, and raise `--pad` if a word starts abruptly. Lower `--noise` (for example -40) for quiet rooms and raise it for noisy ones.
+
 ## Work and review
 
 For an upright SDR clip on a Mac, read [local-render.md](references/local-render.md) to transcribe locally and run the bundled face-title renderer from a timed plan. With a different renderer, use the same layer order, a time-aligned portrait matte, and editable cues.

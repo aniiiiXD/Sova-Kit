@@ -8,6 +8,8 @@ import {searchImages,fetchImage} from '../lib/images.mjs';
 import {readBrief,updateBrief} from '../lib/brief.mjs';
 import {fetchCatalogFont,findFonts} from '../lib/font-catalog.mjs';
 import {readReviewFrame} from '../lib/review.mjs';
+import {detectSilences,planKeeps,renderCuts,transcribe,captionPlan} from '../lib/footage.mjs';
+import {buildSlideshow} from '../lib/slideshow.mjs';
 
 const help=`Video Harness 0.3 — agent-assisted product journey films
 
@@ -31,6 +33,17 @@ vh fetch-image <project> <results.json> --index <n> --id <asset-id>
 vh fonts [query] [--role display|body|face-title|caption] [--limit <n>]
 vh fonts [family-query] --provider google [--category <id>] [--language <tag>] [--limit <n>]
 vh fetch-font <project> <catalog-id> [--role <role>] [--id <asset-id>]
+vh slideshow <project> [--per-scene 1|2|3] [--columns 3]
+                                            Continuity check: frames from every scene as a contact sheet
+                                            and clickable slideshow in out/review (needs a rendered film)
+vh silences <video> [--noise <dB>] [--min-silence <s>] [--pad <s>]
+                                            Show detected pauses and the segments a cut would keep
+vh cut <video> --out <new.mp4> [--noise -30] [--min-silence 0.5] [--pad 0.08] [--min-keep 0.25]
+                                            Remove silences into a NEW file; writes <out>.keeps.json
+vh transcribe <video> --out <transcript.json> --model <mlx-whisper model>
+                                            Word timings with MLX Whisper (must already be installed)
+vh captions <transcript.json> --out <edit.json> [--keeps <keeps.json>] [--max-chars 32] [--max-words 6]
+                                            Speech-timed captions, re-timed onto a cut clip
 vh skills <folder>                           Copy skills to a NEW destination folder
 vh doctor                                   Check Node, OpenPencil and Codex availability
 vh mcp --workspace <folder>                  MCP over stdio for compatible agents
@@ -48,6 +61,12 @@ for(let i=0;i<input.length;i++) {
     options[key]=input[++i];
   }else positional.push(input[i]);
 }
+const cutOptions=()=>({
+  ...(options.noise!==undefined&&{noiseDb:Number(options.noise)}),
+  ...(options['min-silence']!==undefined&&{minSilence:Number(options['min-silence'])}),
+  ...(options.pad!==undefined&&{pad:Number(options.pad)}),
+  ...(options['min-keep']!==undefined&&{minKeep:Number(options['min-keep'])})
+});
 const directory=()=>{if(!positional[0])throw new Error('Project directory required');return path.resolve(positional[0]);};
 const run=(exe,args,cwd)=>new Promise((resolve,reject)=>{
   const child=spawn(exe,args,{cwd,stdio:'inherit',shell:false});
@@ -82,6 +101,50 @@ async function main(){
       const image=await readReviewFrame(directory(),atSeconds);
       await fs.writeFile(path.resolve(options.out),image,{flag:'wx'});
       console.log(`Saved frame at ${atSeconds}s to ${options.out}`);
+      break;
+    }
+    case 'slideshow':{
+      const result=await buildSlideshow(directory(),{
+        ...(options['per-scene']&&{perScene:Number(options['per-scene'])}),
+        ...(options.columns&&{columns:Number(options.columns)})
+      });
+      console.log(`Wrote ${result.frames} frames, ${result.sheet} and ${result.slideshow}`);
+      break;
+    }
+    case 'silences':{
+      const {info,silences}=await detectSilences(directory(),cutOptions());
+      const keeps=planKeeps(info.duration,silences,cutOptions());
+      const kept=keeps.reduce((n,k)=>n+k.end-k.start,0);
+      console.log(json({duration:info.duration,silences,keeps,keptSeconds:Number(kept.toFixed(3)),removedSeconds:Number((info.duration-kept).toFixed(3))}));
+      break;
+    }
+    case 'cut':{
+      if(!options.out)throw new Error('--out is required');
+      const input=directory(),output=path.resolve(options.out);
+      const {info,silences}=await detectSilences(input,cutOptions());
+      const keeps=planKeeps(info.duration,silences,cutOptions());
+      const result=await renderCuts(input,output,keeps);
+      await fs.writeFile(`${output}.keeps.json`,json(keeps),{flag:'wx'});
+      console.log(`Cut ${info.duration.toFixed(2)}s to ${result.duration.toFixed(2)}s across ${keeps.length} segments.\nWrote ${output}\nWrote ${output}.keeps.json (pass it to vh captions --keeps)`);
+      break;
+    }
+    case 'transcribe':{
+      if(!options.out)throw new Error('--out is required');
+      const result=await transcribe(directory(),{model:options.model});
+      await fs.writeFile(path.resolve(options.out),json(result),{flag:'wx'});
+      console.log(`Saved transcript to ${options.out}`);
+      break;
+    }
+    case 'captions':{
+      if(!options.out)throw new Error('--out is required');
+      const transcript=JSON.parse(await fs.readFile(directory(),'utf8'));
+      const keeps=options.keeps?JSON.parse(await fs.readFile(path.resolve(options.keeps),'utf8')):undefined;
+      const plan=captionPlan(transcript,keeps,{
+        ...(options['max-chars']&&{maxChars:Number(options['max-chars'])}),
+        ...(options['max-words']&&{maxWords:Number(options['max-words'])})
+      });
+      await fs.writeFile(path.resolve(options.out),json(plan),{flag:'wx'});
+      console.log(`Wrote ${plan.captions.length} caption lines to ${options.out}. Add titles and camera moves, then render with talking-head-edit.`);
       break;
     }
     case 'import':console.log(json(await importAsset(directory(),positional[1],options)));break;
