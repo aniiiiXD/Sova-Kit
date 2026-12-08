@@ -28,6 +28,7 @@ from . import (
     replay,
     reporting,
     storage,
+    trajectories,
     workflow_discovery,
     workflow_review,
 )
@@ -305,6 +306,26 @@ def cmd_profile(args) -> int:
     return 0
 
 
+def cmd_trajectories(args) -> int:
+    """Build ordered trajectories from the store and split them into train and holdout."""
+    store = _load_store_or_exit(args)
+    found = trajectories.build_trajectories(store, agents=set(args.only) if args.only else None)
+    result = trajectories.segregate(found, holdout_fraction=args.holdout, seed=args.seed)
+    out_dir = Path(args.out) if args.out else _state_dir(args) / "trajectories"
+    trajectories.write_split(result, out_dir)
+    summary = result["summary"]
+    print(f"Trajectories written to {out_dir}")
+    print(f"  train: {summary['trajectories']['train']} ({summary['groups']['train']} groups)"
+          f"  holdout: {summary['trajectories']['holdout']} ({summary['groups']['holdout']} groups)"
+          f"  set aside: {sum(summary['set_aside'].values())}")
+    for agent, counts in summary["by_agent"].items():
+        print(f"  {agent:14s} train={counts['train']:5d}  holdout={counts['holdout']:5d}"
+              f"  set_aside={counts['set_aside']:5d}  replies={counts['replies']}")
+    for reason, count in sorted(summary["set_aside"].items()):
+        print(f"  set aside, {reason}: {count}")
+    return 0
+
+
 def cmd_replay(args) -> int:
     cases_doc = _load_cases_or_exit(args)
     if not cases_doc.get("cases"):
@@ -422,6 +443,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub = subparsers.add_parser("profile", help="Dig through the sessions: prompts, tool inventory with inferred schemas, provider mix, errors")
     add_state_args(sub)
     sub.set_defaults(func=cmd_profile)
+
+    sub = subparsers.add_parser("trajectories",
+                                help="Order each session's calls into a trajectory and split them into train and holdout")
+    add_state_args(sub)
+    sub.add_argument("--holdout", type=float, default=0.2,
+                     help="Share of session groups held out (default: %(default)s)")
+    sub.add_argument("--seed", default="switchit", help="Changes which groups are held out (default: %(default)s)")
+    sub.add_argument("--only", action="append", metavar="AGENT", help="Only this agent or importer; repeatable")
+    sub.add_argument("--out", default=None, help="Output folder (default: <state-dir>/trajectories)")
+    sub.set_defaults(func=cmd_trajectories)
 
     common_replay = argparse.ArgumentParser(add_help=False)
     common_replay.add_argument("--baseline", default="recorded", choices=["recorded"],

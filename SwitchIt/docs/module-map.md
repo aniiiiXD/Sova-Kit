@@ -9,6 +9,7 @@ flowchart LR
     I[Trace exports and agent sessions] --> N[Import, normalize, redact]
     N --> S[Canonical store]
     S --> P[Optional profile]
+    S --> T[Trajectories, train and holdout]
     S --> W[Workflow grouping]
     W --> C[Case selection]
     S --> C
@@ -17,7 +18,7 @@ flowchart LR
     R --> O[Comparison report]
 ```
 
-The default Python `run` command executes import → map → cases → replay → report. `profile` is a separate command reading the imported store. Editing a workflow map or case file is an intentional review point between stages.
+The default Python `run` command executes import → map → cases → replay → report. `profile` and `trajectories` are separate commands reading the imported store. Editing a workflow map or case file is an intentional review point between stages.
 
 ## Python implementation: primary harness
 
@@ -35,6 +36,7 @@ The Python implementation now has explicit source modules. New implementation co
 | Trace/session hierarchy | Aggregate ordered calls into traces and group traces into sessions | [hierarchy.py](../switchit/hierarchy.py): `build_traces`, `build_sessions` | Existing containment hierarchy, not a causal execution graph |
 | Store and persistence | Assemble the store and atomically write local JSON artifacts | [storage.py](../switchit/storage.py) | `store.json` and shared persistence helpers |
 | Profile analysis | Extract prompts, tool inventory, inferred argument schemas, provider mix, usage and errors | [profiling.py](../switchit/profiling.py): `build_profile`, `infer_tool_schema` | `profile.json`, `app_config.inferred.json` |
+| Trajectories | Order each trace's calls into steps and split them into train and holdout by session and opening request | [trajectories.py](../switchit/trajectories.py): `build_trajectories`, `segregate`, `write_split` | `trajectories/` folder |
 | Workflow discovery | Group traces using text similarity and tool overlap | [workflow_discovery.py](../switchit/workflow_discovery.py): `group_workflows` | Provisional workflow groups |
 | Workflow review | Save/load maps and preserve reviewed edits when requested | [workflow_review.py](../switchit/workflow_review.py): `apply_edits` | `workflows.json`; not an executable workflow builder |
 | Case selection and fixtures | Select common, costly, risky, failed cases; attach reference behavior, default checks and recorded tool fixtures | [cases.py](../switchit/cases.py): `select_cases`, `default_checks` | `cases.json` |
@@ -103,6 +105,7 @@ Importing a parser, discovery, hierarchy, workflow discovery, or evaluation modu
 ├── store.json                 normalized calls, traces, sessions, provenance
 ├── profile.json               optional analysis of imported usage
 ├── app_config.inferred.json   optional editable inferred configuration
+├── trajectories/              train.jsonl, holdout.jsonl, set_aside.json, summary.json
 ├── workflows.json            inferred/reviewed task groupings
 ├── cases.json                selected inputs, historical evidence and checks
 └── run/                      overridable with a run-directory option
