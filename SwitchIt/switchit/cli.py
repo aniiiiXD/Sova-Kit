@@ -460,9 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--demo", action="store_true", help="Use the bundled synthetic demo dataset")
     sub.set_defaults(func=cmd_run)
     from .workflow_commands import register as register_workflows
-    from .control_commands import register as register_control
     register_workflows(subparsers)
-    register_control(subparsers)
     from .source_commands import register as register_sources
     from .harness_commands import register as register_harness
     from .switchup.commands import register as register_switchup

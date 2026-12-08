@@ -11,7 +11,6 @@ import tempfile
 import unittest
 
 from switchit.cli import main
-from switchit.mcp_server import handle_message
 from switchit.skill_export import export_skill
 from switchit.workflow_commands import execute_case
 from switchit.recipes import make_recipe
@@ -82,33 +81,6 @@ class PublicWorkflowTests(unittest.TestCase):
                         '--case',self.write('case.json',case),'--output',str(output))
         self.assertEqual(code,1)
         self.assertEqual(json.loads(output.read_text())['evaluation']['verdict'],'fail')
-
-    def test_mcp_workflow_and_profile_dispatch(self):
-        result = handle_message({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{
-            'name':'switchit_workflow_build','arguments':{'events':self.write('events.json',evidence()),'output':str(self.root/'bundle')}}})
-        self.assertFalse(result['result']['isError'],result)
-        bad = handle_message({'id':2,'method':'tools/call','params':{
-            'name':'switchit_workflow_run','arguments':{'workflow':'x','case':'x','output':'x','remote':'false'}}})
-        self.assertTrue(bad['result']['isError'])
-        self.assertIn('invalid type',bad['result']['content'][0]['text'])
-        from switchit.mcp_server import _run_cli_tool
-        from unittest.mock import patch
-        with patch('switchit.cli.cmd_profile',return_value=0) as profile:
-            _run_cli_tool('switchit_profile',{})
-            profile.assert_called_once()
-
-    def test_control_mcp_preserves_parent_command_selectors(self):
-        def call(name, arguments):
-            return handle_message({'id':3,'method':'tools/call','params':{'name':name,'arguments':arguments}})['result']
-        result = call('switchit_harness_status',{'store':str(self.root/'promotion.json')})
-        self.assertFalse(result['isError'],result)
-        self.assertEqual(json.loads(result['content'][0]['text'])['generation'],0)
-        result = call('switchit_orchestration_status',{'output':str(self.root/'graph-run')})
-        self.assertFalse(result['isError'],result)
-        self.assertEqual(json.loads(result['content'][0]['text'])['status'],'not_started')
-        from switchit.workflow_mcp import definitions
-        cases = next(d for d in definitions() if d['name']=='switchit_workflow_cases')
-        self.assertIn('holdout_fraction',cases['inputSchema']['properties'])
 
     def test_recipe_comparison_and_local_promotion(self):
         _,_,_,spec,suite = pipeline()

@@ -21,7 +21,7 @@ The default Python `run` command executes import → map → cases → replay �
 
 ## Python implementation: primary harness
 
-The Python implementation now has explicit source modules. The previous `core.py` and `runner.py` paths remain compatibility facades; new implementation code and tests should target the owners below. The CLI imports those owners directly.
+The Python implementation now has explicit source modules. New implementation code and tests should target the owners below. The CLI imports those owners directly.
 
 | Logical module | Responsibility | Implementation | Main output |
 | --- | --- | --- | --- |
@@ -29,7 +29,6 @@ The Python implementation now has explicit source modules. The previous `core.py
 | Session layouts | Expand a session folder the caller names into that agent's session files. SwitchIt does not search for sessions; the Pellet skill tells an agent how to find them | [importers/layouts.py](../switchit/importers/layouts.py) | Agent/path list |
 | File importers | Parse JSON/JSONL, OTLP, Langfuse-style exports, Parquet | [importers/files.py](../switchit/importers/files.py) | Raw call records |
 | Agent-session importers | Read each agent format; dispatch explicitly selected paths | [importers/](../switchit/importers), [registry.py](../switchit/importers/registry.py), [common.py](../switchit/importers/common.py) | Raw calls and source IDs |
-| Import orchestration | Run selected file importers, normalize records, assemble a store | [ingestion.py](../switchit/ingestion.py): `import_store` | Canonical store document |
 | Redaction | Redact messages, tool schemas, values, and bounded excerpts | [redaction.py](../switchit/redaction.py) | Sanitized content |
 | Normalization | Convert raw records into the existing canonical call format | [normalization.py](../switchit/normalization.py): `make_call` | Canonical calls |
 | Usage accounting | Normalize and aggregate recorded, estimated, and unknown usage separately | [usage.py](../switchit/usage.py) | Usage counters with provenance |
@@ -45,7 +44,6 @@ The Python implementation now has explicit source modules. The previous `core.py
 | Evaluation | Evaluate declared checks, compare tools, classify pass/fail/error/uncertain | [evaluation.py](../switchit/evaluation.py): `evaluate_check`, `compare_tools`, `finalize_case` | Per-case verdicts and findings |
 | Aggregation | Aggregate findings, usage and capability gaps; prioritize fixes | [aggregation.py](../switchit/aggregation.py): `aggregate` | Run summary |
 | Reporting | Assemble/persist reports and render self-contained HTML | [reporting.py](../switchit/reporting.py), [report_html.py](../switchit/report_html.py) | `report.json`, `report.html` |
-| MCP interface | Expose pipeline and inspection operations through stdio JSON-RPC | [mcp_server.py](../switchit/mcp_server.py) | Agent-callable tools |
 | Synthetic demonstration | Provide bundled records without reading personal traces | [demo_data.py](../switchit/demo_data.py), [examples](../examples) | Demonstration inputs |
 
 Local importer functions cover Claude Code, Codex, Cursor, OpenCode, Cline, Aider, Gemini CLI, Copilot CLI, Muse, and Grok Build. Discovery and source completeness vary by format. Catalog-only cloud/Dot records are title-level stubs: discovery evidence, not replayable transcripts.
@@ -54,7 +52,7 @@ Capability presence is not a correctness certification. The preceding review doc
 
 ## Independent workflow implementation
 
-The evidence-to-workflow path is available as independent modules and through `workflow`, `sources`, and `harness` CLI namespaces. The original replay pipeline remains available. See [module-contracts.md](module-contracts.md) for APIs, data contracts, individual test commands, the offline demo, and integration limits.
+The evidence-to-workflow path is available as independent modules and through `workflow`, `sources`, and `harness` CLI namespaces. The original replay pipeline remains available. See [module-contracts.md](module-contracts.md) for APIs, data contracts, individual test commands, and integration limits.
 
 ```text
 source_inventory → import_pipeline → events/event_store
@@ -74,9 +72,7 @@ The original `hierarchy.py` still provides legacy call/trace/session containment
 
 ```mermaid
 flowchart TD
-    Skill[Companion skill] -. guides agent .-> MCP[mcp_server.py]
-    MCP --> CLI[cli.py]
-    Skill -. finds session paths .-> CLI
+    Skill[Companion skill] -. finds session paths .-> CLI[cli.py]
     CLI --> Layouts[importers/layouts.py]
     CLI --> Import[importers/]
     Import --> Helpers[Shared parsing helpers]
@@ -90,18 +86,15 @@ flowchart TD
     Replay --> Checkpoints[checkpoints.py]
     CLI --> Reports[aggregation.py / reporting.py / report_html.py]
     CLI --> Demo[demo_data.py]
-    MCP --> Providers
     Replay -. calls supplied adapter .-> Providers
     Store --> Disk[Local JSON artifacts]
     Replay --> Store
     Reports --> Store
 ```
 
-The CLI is the orchestrator. The MCP server invokes command handlers for pipeline work and contains its own status/report-reading operations. The skill supplies agent instructions; it does not execute the harness by itself.
+The CLI is the orchestrator. The skill supplies agent instructions; it does not execute the harness by itself.
 
-Domain modules do not import the legacy facades. Importing a parser, discovery, hierarchy, workflow discovery, or evaluation module does not eagerly load the CLI, providers, replay, or reporting. Package-level `switchit.core`, `switchit.providers`, and `switchit.runner` attributes are resolved lazily for compatibility.
-
-Python exposes ten MCP tool names: `switchit_import`, `switchit_profile`, `switchit_map`, `switchit_cases`, `switchit_replay`, `switchit_report`, `switchit_run`, `switchit_status`, `switchit_read_report`, and `switchit_list_providers`. This is an inventory of declared tools, not a fresh functional test of every route.
+Importing a parser, discovery, hierarchy, workflow discovery, or evaluation module does not eagerly load the CLI, providers, replay, or reporting.
 
 ## Data artifacts and boundaries
 
@@ -133,7 +126,6 @@ The Node package is now a thin launcher for the single Python engine.
 | --- | --- |
 | [python-bridge.js](../harness-js/lib/python-bridge.js) | Validate the selected Python interpreter and forward arguments, streams, exit codes and signals |
 | [switchit.js](../harness-js/bin/switchit.js) | Launch `python -m switchit.cli` |
-| [switchit-mcp.js](../harness-js/bin/switchit-mcp.js) | Launch `python -m switchit.mcp_server` without contaminating protocol stdout |
 
 The duplicate TypeScript engine has been removed. Node users install the Python engine separately, and may select its executable through `SWITCHIT_PYTHON`. See [distribution](distribution.md) for packaging and installer checks.
 
@@ -169,33 +161,20 @@ The skill installer and the JavaScript harness are distinct npm packages with di
 
 The synthetic demo does not call providers or the harness. `marketing/index.html` and `docs/index.html` are additional static website files outside the Next.js app. Research Markdown and SVG architecture diagrams also live in `docs/`.
 
-## GitHub evidence source
-
-The adjacent Aegis integration is owned by [`aegis_source.py`](../switchit/aegis_source.py) (bounded local GET collection) and [`importers/aegis.py`](../switchit/importers/aegis.py) (bundle/snapshot normalization). `sources aegis` / `switchit_sources_aegis` feed revisioned stores and the existing graph/platform pipeline. [Aegis integration](aegis-integration.md) documents the evidence-only boundary and compatibility tests.
-
-[`github_source.py`](../switchit/github_source.py) performs bounded, explicitly scoped read-only REST collection. [`importers/github.py`](../switchit/importers/github.py) converts saved or collected bundles into canonical metadata-only events, hierarchy, noncausal references and coverage diagnostics. `sources github` and `switchit_sources_github` expose it. The platform accepts the emitted events as inspectable activity evidence; these records do not become replayable model/tool steps. See [GitHub evidence](github-evidence.md).
-
-[`evidence_correlation.py`](../switchit/evidence_correlation.py) resolves exact, repository-scoped references between agent and GitHub events. It preserves ambiguous/missing matches and emits noncausal links; the graph exposes them while workflow construction excludes them from execution dependencies. `sources correlate` / `switchit_sources_correlate` combine explicitly supplied event documents.
-
-## Local execution platform and development graph
+## Workflow command modules
 
 | Module | Responsibility |
 | --- | --- |
 | [workflow_commands.py](../switchit/workflow_commands.py) | Build, explicitly review, generate cases, execute and export workflows |
-| [workflow_mcp.py](../switchit/workflow_mcp.py), [control_mcp.py](../switchit/control_mcp.py) | Expose workflow/source/harness operations through MCP |
 | [source_commands.py](../switchit/source_commands.py) | Scoped inventory and revisioned ingestion |
 | [harness_commands.py](../switchit/harness_commands.py) | Bounded recipe proposals, comparisons, local promotions and rollback |
 | [skill_export.py](../switchit/skill_export.py) | Reviewed contract, optional cases, manifest and executable fixture verifier |
-| [orchestration/](../switchit/orchestration) | Durable command DAGs, bounded parallel workers and configured development plans |
-| [platform/](../switchit/platform) | Local HTTP API, persistent workflow jobs, same-origin evidence UI |
-
-The local platform is served by `switchit serve`; its assets are included in the Python wheel. The marketing site remains a separate static deployment. Development workers use explicitly configured commands and directories; importing a vendor's logs does not install or authorize a native worker for that vendor.
 
 ## Verification modules
 
-Python tests are organized around core import/analysis, provider conversion, runner behavior, CLI, MCP, catalog stubs, and Muse/Grok importers. See [tests](../tests). Sample JSON/JSONL/OTLP/config inputs live in [examples](../examples).
+Python tests are organized around core import/analysis, provider conversion, runner behavior, CLI, catalog stubs, and Muse/Grok importers. See [tests](../tests). Sample JSON/JSONL/OTLP/config inputs live in [examples](../examples).
 
-The suite covers independent module contracts, replay correctness, public commands, packaging, orchestration and platform jobs. Optional-format tests skip when their dependencies are unavailable. The extraction-only baseline matched before/after artifacts; subsequent intentional fixes change repeated-call comparison, chain accounting, and legacy fixture verdicts. See [module-contracts.md](module-contracts.md) for the current checks and limits.
+The suite covers independent module contracts, replay correctness, public commands and packaging. Optional-format tests skip when their dependencies are unavailable. The extraction-only baseline matched before/after artifacts; subsequent intentional fixes change repeated-call comparison, chain accounting, and legacy fixture verdicts. See [module-contracts.md](module-contracts.md) for the current checks and limits.
 
 The Node launcher and skill installer have substantive protocol, process, packaging and isolated-install tests. Business logic is shared by forwarding to Python.
 
@@ -207,7 +186,7 @@ The Node launcher and skill installer have substantive protocol, process, packag
 | App-specific workflow templates | `workflow_builder.py` and dependency manifests | Supply reviewed parameterization, business outcomes and representative cases |
 | Native agent runtime integrations | `runtime_adapters.py` and `composer.py` | Implement/test vendor-specific wrappers and live compatibility rather than assuming execution from importer support |
 | Hermes/OpenClaw capture adapters | Import boundary and canonical store | Capture host-specific actions, IDs, skills, configuration and outcomes |
-| Native Hermes plugin | MCP/CLI plus host hooks | Make selected capture and assessment available inside Hermes |
+| Native Hermes plugin | CLI plus host hooks | Make selected capture and assessment available inside Hermes |
 | Isolated environment runner | Replay engine | Prepare/reset memory and tool state; validate effects in staging |
 | Versioned workflow registry | Artifact persistence | Store reusable contracts, fixtures and test history |
 | CI/team reporting | Reports and run metadata | Apply reviewed thresholds and share change evidence |
@@ -216,7 +195,7 @@ Supermemory belongs at the business-tool/context boundary in this design. It sho
 
 ## Working on a module
 
-Edit the owner module, not the compatibility facade. Existing dictionary-based inputs/outputs and function signatures remain the contracts for this extraction. Importer dispatch accepts an explicit registry for isolated use.
+Edit the owner module. Existing dictionary-based inputs/outputs and function signatures remain the contracts for this extraction. Importer dispatch accepts an explicit registry for isolated use.
 
 Run the relevant existing tests and the module boundary tests, then the full offline suite with `python3 -m unittest discover -s tests`. Parser fixtures belong at the importer boundary; hierarchy fixtures should test recorded containment; workflow quality evals and richer causal-graph tests belong with the future implementations rather than being implied by this structural move.
 

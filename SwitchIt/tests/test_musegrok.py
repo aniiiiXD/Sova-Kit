@@ -4,7 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from switchit import core
+from switchit.normalization import make_call
+from switchit.storage import build_store
 from switchit.importers import grok_build, muse
 
 
@@ -50,8 +51,8 @@ class MuseGrokTests(unittest.TestCase):
         ]
         (session_dir / "session.jsonl").write_text("\n".join(lines), encoding="utf-8")
         raws = muse.import_muse(session_dir / "session.jsonl")
-        calls = [core.make_call(raw, "agents", "muse") for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", "muse") for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertEqual(trace["trace_id"], "muse:01a1040f")
         self.assertIn("Fix the flaky test", " ".join(trace["user_requests"]))
@@ -94,8 +95,8 @@ class MuseGrokTests(unittest.TestCase):
                                 "prompt": "my password: Sup3rSecret! and mail me@x.io"}}),
         ), encoding="utf-8")
         raws = muse.import_muse(session_dir / "session.jsonl")
-        calls = [core.make_call(raw, "agents", "muse") for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", "muse") for raw in raws]
+        store = build_store(calls)
         joined = json.dumps(store)
         self.assertNotIn("Sup3rSecret!", joined)
         self.assertIn("[EMAIL]", joined)
@@ -123,8 +124,8 @@ class MuseGrokTests(unittest.TestCase):
             "timestamp": 1, "method": "session/update",
             "params": {"update": {"sessionUpdate": "turn_completed", "stopReason": "end_turn"}}}), encoding="utf-8")
         raws = grok_build.import_grok_build(session_dir)
-        calls = [core.make_call(raw, "agents", "grok") for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", "grok") for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertEqual(trace["trace_id"], "grok-build:uuid-1")
         self.assertIn("Refactor the auth module", " ".join(trace["user_requests"]))

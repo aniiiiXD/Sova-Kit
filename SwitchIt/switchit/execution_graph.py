@@ -52,24 +52,12 @@ def build_execution_graph(events):
             value = event.get(field)
             if value:
                 link([value] if value in nodes else records[(trace, value)], eid, relation)
-        if event['source'].get('importer') == 'github' and event['evidence'] == 'metadata_only':
-            for reference in event['payload'].get('github_references', []):
-                require(isinstance(reference, dict) and reference.get('relation') in ('tested_commit', 'references_pull_request'),
-                        'invalid GitHub reference relation')
-                value = reference.get('event_id')
-                link([value] if value in nodes else [], eid, reference['relation'], causal=False)
         if event.get('parent_span_id'):
             link(spans[(trace, event['parent_span_id'])], eid, 'parent_span')
         if event.get('parent_agent_id'):
             link(agents[(event.get('session_id'), event['parent_agent_id'])], eid, 'subagent')
         if event['kind'] == 'tool_result':
             link(tools[(trace, event.get('tool_call_id'))], eid, 'tool_result')
-    from .evidence_correlation import correlate_github
-    correlation = correlate_github(events)
-    for reference in correlation['links']:
-        # Point from the referenced artifact to the mentioning event for display.
-        # The direction is not causal and never becomes a workflow dependency.
-        link([reference['target_event_id']], reference['source_event_id'], 'references_github', causal=False)
     traces = defaultdict(list)
     for event in events:
         traces[event['trace_id']].append(event['event_id'])
@@ -78,10 +66,8 @@ def build_execution_graph(events):
     for ids in traces.values():
         ids.sort(key=lambda key: (nodes[key]['index'], positions[key]))
         for left, right in zip(ids, ids[1:]):
-            if all(nodes[key]['source'].get('importer') == 'github' for key in (left, right)):
-                continue  # API collection order is not observed execution order.
             link([left], right, 'sequence', 'inferred')
-    return {'graph_version': 1, 'correlation': correlation, 'nodes': list(nodes.values()), 'edges': edges,
+    return {'graph_version': 1, 'nodes': list(nodes.values()), 'edges': edges,
             'traces': dict(traces), 'issues': issues,
             'order': topological_order(nodes, [(e['source'], e['target']) for e in edges]),
             'coverage': {'events': len(nodes), 'explicit_edges': sum(e['evidence'] == 'recorded' for e in edges),

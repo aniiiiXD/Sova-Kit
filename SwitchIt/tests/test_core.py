@@ -9,7 +9,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from switchit import core, demo_data
+from switchit import demo_data
+from switchit.cases import select_cases
+from switchit.importers.files import import_langfuse, import_otlp, import_parquet, parse_jsonl_lines
+from switchit.normalization import make_call
+from switchit.profiling import build_profile, infer_tool_schema
+from switchit.redaction import excerpt, redact_messages, redact_text
+from switchit.storage import atomic_write_json, build_store
+from switchit.usage import add_usage, empty_usage, merge_usage, normalize_basis, usage_from_record
+from switchit.workflow_discovery import group_workflows
+from switchit.workflow_review import apply_edits
 from switchit.importers import (aider, claude_code, cline, codex, copilot_cli, cursor, gemini_cli,
                                 layouts, opencode, registry)
 
@@ -17,38 +26,38 @@ from switchit.importers import (aider, claude_code, cline, codex, copilot_cli, c
 class RedactionTests(unittest.TestCase):
     def test_email_is_redacted(self):
         self.assertEqual(
-            core.redact_text("contact dana@example.com today"),
+            redact_text("contact dana@example.com today"),
             "contact [EMAIL] today",
         )
 
     def test_password_assignment_is_redacted(self):
-        text = core.redact_text("password: hunter2 please")
+        text = redact_text("password: hunter2 please")
         self.assertNotIn("hunter2", text)
         self.assertIn("[REDACTED]", text)
 
     def test_phone_number_is_redacted(self):
-        text = core.redact_text("call me at +1 (555) 010-9988 now")
+        text = redact_text("call me at +1 (555) 010-9988 now")
         self.assertNotIn("555", text.replace("[NUMBER]", ""))
         self.assertIn("[NUMBER]", text)
 
     def test_aws_and_sk_keys_are_redacted(self):
-        text = core.redact_text("keys AKIAIOSFODNN7EXAMPLE and sk-abcdefghijklmnop1234")
+        text = redact_text("keys AKIAIOSFODNN7EXAMPLE and sk-abcdefghijklmnop1234")
         self.assertNotIn("AKIAIOSFODNN7EXAMPLE", text)
         self.assertNotIn("sk-abcdefghijklmnop1234", text)
 
     def test_normal_text_survives(self):
-        self.assertEqual(core.redact_text("Where is my order 88412?"), "Where is my order 88412?")
+        self.assertEqual(redact_text("Where is my order 88412?"), "Where is my order 88412?")
 
     def test_excerpt_elides_head_and_tail(self):
         text = "x" * 5000 + "ENDMARK" + "y" * 5000
-        cut = core.excerpt(text, limit=200)
+        cut = excerpt(text, limit=200)
         self.assertLess(len(cut), 260)
         self.assertTrue(cut.startswith("x"))
         self.assertTrue(cut.endswith("y"))
         self.assertIn("…", cut)
 
     def test_redact_messages_never_leak_secrets(self):
-        cleaned = core.redact_messages([{"role": "user", "content": "email me at a@b.co or 1234567890"}])
+        cleaned = redact_messages([{"role": "user", "content": "email me at a@b.co or 1234567890"}])
         self.assertEqual(cleaned[0]["content"], "email me at [EMAIL] or [NUMBER]")
 
 
@@ -57,9 +66,9 @@ class JsonlImportTests(unittest.TestCase):
         self.lines = demo_data.demo_lines()
 
     def test_demo_dataset_imports_completely(self):
-        raw_calls = core.parse_jsonl_lines(self.lines, "demo")
-        calls = [core.make_call(raw, "demo", "demo") for raw in raw_calls]
-        store = core.build_store(calls)
+        raw_calls = parse_jsonl_lines(self.lines, "demo")
+        calls = [make_call(raw, "demo", "demo") for raw in raw_calls]
+        store = build_store(calls)
         # 16 calls, 9 traces; every call counted exactly once.
         self.assertEqual(store["totals"]["calls"], 16)
         self.assertEqual(store["totals"]["traces"], 9)
@@ -67,9 +76,9 @@ class JsonlImportTests(unittest.TestCase):
         self.assertEqual(counted, 16)
 
     def test_usage_provenance_stays_separate(self):
-        raw_calls = core.parse_jsonl_lines(self.lines, "demo")
-        calls = [core.make_call(raw, "demo", "demo") for raw in raw_calls]
-        store = core.build_store(calls)
+        raw_calls = parse_jsonl_lines(self.lines, "demo")
+        calls = [make_call(raw, "demo", "demo") for raw in raw_calls]
+        store = build_store(calls)
         usage = store["totals"]["usage"]
         self.assertEqual(usage["recorded"]["calls"], 12)
         self.assertEqual(usage["estimated"]["calls"], 2)
@@ -80,12 +89,12 @@ class JsonlImportTests(unittest.TestCase):
 
     def test_missing_trace_id_raises(self):
         with self.assertRaises(ValueError):
-            core.make_call({"messages": []}, "demo", "nowhere")
+            make_call({"messages": []}, "demo", "nowhere")
 
     def test_trace_aggregates_tools_and_errors(self):
-        raw_calls = core.parse_jsonl_lines(self.lines, "demo")
-        calls = [core.make_call(raw, "demo", "demo") for raw in raw_calls]
-        store = core.build_store(calls)
+        raw_calls = parse_jsonl_lines(self.lines, "demo")
+        calls = [make_call(raw, "demo", "demo") for raw in raw_calls]
+        store = build_store(calls)
         traces = {trace["trace_id"]: trace for trace in store["traces"]}
         self.assertEqual(traces["t-order-001"]["tool_names"], ["get_order_status"])
         self.assertEqual(traces["t-refund-001"]["call_count"], 2)
@@ -96,22 +105,22 @@ class JsonlImportTests(unittest.TestCase):
         self.assertIn("[EMAIL]", joined)
 
     def test_sessions_are_linked(self):
-        raw_calls = core.parse_jsonl_lines(self.lines, "demo")
-        calls = [core.make_call(raw, "demo", "demo") for raw in raw_calls]
-        store = core.build_store(calls)
+        raw_calls = parse_jsonl_lines(self.lines, "demo")
+        calls = [make_call(raw, "demo", "demo") for raw in raw_calls]
+        store = build_store(calls)
         sessions = {session["session_id"]: session for session in store["sessions"]}
         self.assertIn("s-100", sessions)
         self.assertEqual(sorted(sessions["s-100"]["trace_ids"]), ["t-order-001", "t-order-002"])
 
     def test_response_message_shape_keeps_tool_calls(self):
-        raw_calls = core.parse_jsonl_lines(self.lines, "demo")
-        calls = [core.make_call(raw, "demo", "demo") for raw in raw_calls]
+        raw_calls = parse_jsonl_lines(self.lines, "demo")
+        calls = [make_call(raw, "demo", "demo") for raw in raw_calls]
         first = [call for call in calls if call["call_id"] == "c-001"][0]
         self.assertEqual(first["response"]["tool_calls"][0]["name"], "get_order_status")
         self.assertEqual(first["response"]["tool_calls"][0]["arguments"], {"order_id": "88412"})
 
     def test_tool_call_arguments_as_json_string_are_parsed(self):
-        call = core.make_call(
+        call = make_call(
             {"trace_id": "t", "response": {"tool_calls": [{"name": "lookup", "arguments": '{"x": 1}'}]}},
             "test", "test",
         )
@@ -124,8 +133,8 @@ class OtlpImportTests(unittest.TestCase):
             path = os.path.join(tmp, "otlp.json")
             with open(path, "w", encoding="utf-8") as stream:
                 json.dump(demo_data.DEMO_OTLP, stream)
-            raw_calls = core.import_otlp(path)
-            calls = [core.make_call(raw, "otlp", path) for raw in raw_calls]
+            raw_calls = import_otlp(path)
+            calls = [make_call(raw, "otlp", path) for raw in raw_calls]
         self.assertEqual(len(calls), 1)  # the plain HTTP span must be skipped
         call = calls[0]
         self.assertEqual(call["provider"], "openai")
@@ -144,8 +153,8 @@ class LangfuseImportTests(unittest.TestCase):
             path = os.path.join(tmp, "langfuse.json")
             with open(path, "w", encoding="utf-8") as stream:
                 json.dump(demo_data.DEMO_LANGFUSE, stream)
-            raw_calls = core.import_langfuse(path)
-            calls = [core.make_call(raw, "langfuse", path) for raw in raw_calls]
+            raw_calls = import_langfuse(path)
+            calls = [make_call(raw, "langfuse", path) for raw in raw_calls]
         self.assertEqual(len(calls), 2)
         by_id = {call["call_id"]: call for call in calls}
         self.assertEqual(by_id["obs-1"]["usage"]["basis"], "recorded")
@@ -180,8 +189,8 @@ class ParquetImportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "traces.parquet")
             pq.write_table(table, path)
-            raw_calls = core.import_parquet(path)
-            calls = [core.make_call(raw, "parquet", path) for raw in raw_calls]
+            raw_calls = import_parquet(path)
+            calls = [make_call(raw, "parquet", path) for raw in raw_calls]
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0]["usage"]["basis"], "recorded")
         self.assertEqual(calls[1]["usage"]["basis"], "estimated")
@@ -200,15 +209,15 @@ class ParquetImportTests(unittest.TestCase):
             with zipfile.ZipFile(zip_path, "w") as archive:
                 archive.writestr("not_the_parquet.txt", "nope")
             with self.assertRaises(ValueError):
-                core.import_parquet(zip_path)
+                import_parquet(zip_path)
 
 
 class WorkflowGroupingTests(unittest.TestCase):
     def setUp(self):
-        raw_calls = core.parse_jsonl_lines(demo_data.demo_lines(), "demo")
-        calls = [core.make_call(raw, "demo", "demo") for raw in raw_calls]
-        self.store = core.build_store(calls)
-        self.workflow_map = core.group_workflows(self.store)
+        raw_calls = parse_jsonl_lines(demo_data.demo_lines(), "demo")
+        calls = [make_call(raw, "demo", "demo") for raw in raw_calls]
+        self.store = build_store(calls)
+        self.workflow_map = group_workflows(self.store)
 
     def test_related_traces_cluster_together(self):
         by_name = {}
@@ -248,8 +257,8 @@ class WorkflowGroupingTests(unittest.TestCase):
         target["edited"] = True
         target["name"] = "Order status lookups (reviewed)"
         target["trace_ids"] = ["t-order-001", "t-order-002", "t-order-003"]
-        refreshed = core.group_workflows(self.store)
-        merged = core.apply_edits(refreshed, edited)
+        refreshed = group_workflows(self.store)
+        merged = apply_edits(refreshed, edited)
         kept = [wf for wf in merged["workflows"] if wf.get("edited")]
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0]["name"], "Order status lookups (reviewed)")
@@ -264,9 +273,9 @@ class WorkflowGroupingTests(unittest.TestCase):
 
 class ProfileTests(unittest.TestCase):
     def setUp(self):
-        raw_calls = core.parse_jsonl_lines(demo_data.demo_lines(), "demo")
-        calls = [core.make_call(raw, "demo", "demo") for raw in raw_calls]
-        self.document = core.build_profile(core.build_store(calls))
+        raw_calls = parse_jsonl_lines(demo_data.demo_lines(), "demo")
+        calls = [make_call(raw, "demo", "demo") for raw in raw_calls]
+        self.document = build_profile(build_store(calls))
         self.profile = self.document["profile"]
 
     def test_totals_and_usage(self):
@@ -310,17 +319,17 @@ class ProfileTests(unittest.TestCase):
             self.assertIn("properties", tool["parameters"])
 
     def test_schema_inference_mixed_types_falls_back_to_string(self):
-        schema = core.infer_tool_schema([{"a": 1}, {"a": "x"}])
+        schema = infer_tool_schema([{"a": 1}, {"a": "x"}])
         self.assertEqual(schema["properties"]["a"]["type"], "string")
         self.assertIn("a", schema["required"])  # presence, not type, drives required
 
     def test_schema_inference_requires_only_persistent_keys(self):
-        schema = core.infer_tool_schema([{"a": 1, "optional": "x"}, {"a": 2}])
+        schema = infer_tool_schema([{"a": 1, "optional": "x"}, {"a": 2}])
         self.assertEqual(schema["required"], ["a"])
         self.assertIn("optional", schema["properties"])
 
     def test_schema_inference_empty_is_safe(self):
-        schema = core.infer_tool_schema([])
+        schema = infer_tool_schema([])
         self.assertEqual(schema["inferred_from"], 0)
 
 
@@ -359,8 +368,8 @@ class AgentSessionTests(unittest.TestCase):
         ]
         path = self.write("codex/rollout-test.jsonl", "\n".join(lines))
         raws = codex.import_codex(path)
-        calls = [core.make_call(raw, "agents", str(path)) for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", str(path)) for raw in raws]
+        store = build_store(calls)
         self.assertEqual(store["totals"]["calls"], 4)  # user turn, fn call, fn output, assistant
         by_model = {}
         for call in calls:
@@ -405,7 +414,7 @@ class AgentSessionTests(unittest.TestCase):
             with zstandard.open(path, "wt", encoding="utf-8") as stream:
                 stream.write(raw_text)
         raws = codex.import_codex(path)
-        calls = [core.make_call(raw, "agents", str(path)) for raw in raws]
+        calls = [make_call(raw, "agents", str(path)) for raw in raws]
         self.assertTrue(any(c["response"]["text"] == "compressed history" for c in calls))
 
     def test_claude_code_transcript_parses_tools_results_and_usage(self):
@@ -429,8 +438,8 @@ class AgentSessionTests(unittest.TestCase):
         ]
         path = self.write("claude/session-s1.jsonl", "\n".join(lines))
         raws = claude_code.import_claude_code(path)
-        calls = [core.make_call(raw, "agents", str(path)) for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", str(path)) for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertEqual(trace["trace_id"], "claude-code:s1")
         self.assertIn("Read", trace["tool_names"])
@@ -469,8 +478,8 @@ class AgentSessionTests(unittest.TestCase):
         connection.commit()
         connection.close()
         raws = opencode.import_opencode(db_path)
-        calls = [core.make_call(raw, "agents", str(db_path)) for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", str(db_path)) for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertEqual(trace["trace_id"], "opencode:ses1")
         self.assertIn("write", trace["tool_names"])
@@ -501,8 +510,8 @@ class AgentSessionTests(unittest.TestCase):
         connection.commit()
         connection.close()
         raws = cursor.import_cursor(chat_dir)
-        calls = [core.make_call(raw, "agents", str(chat_dir)) for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", str(chat_dir)) for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertEqual(trace["trace_id"], "cursor:chat1")
         self.assertIn("edit_file", trace["tool_names"])
@@ -552,8 +561,8 @@ class AgentSessionTests(unittest.TestCase):
                      "content": "def main(): pass"}]},
             ]}), encoding="utf-8")
         raws = cline.import_cline(Path(self.tmp) / "cline" / "data")
-        calls = [core.make_call(raw, "agents", "cline") for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", "cline") for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertEqual(trace["trace_id"], "cline:s1")
         self.assertIn("read_file", trace["tool_names"])
@@ -580,8 +589,8 @@ class AgentSessionTests(unittest.TestCase):
              "text": json.dumps({"request": "claude", "tokensIn": 300, "tokensOut": 70})},
         ]), encoding="utf-8")
         raws = cline.import_cline(task_dir)
-        calls = [core.make_call(raw, "agents", "cline-legacy") for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", "cline-legacy") for raw in raws]
+        store = build_store(calls)
         self.assertEqual(store["totals"]["calls"], 3)
         assistant = [c for c in calls if c["response"]["tool_calls"]][0]
         self.assertEqual(assistant["response"]["tool_calls"][0]["name"], "write_to_file")
@@ -599,8 +608,8 @@ class AgentSessionTests(unittest.TestCase):
             "",
         ]))
         raws = aider.import_aider(history)
-        calls = [core.make_call(raw, "agents", str(history)) for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", str(history)) for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertTrue(trace["trace_id"].startswith("aider:"))
         self.assertIn("rename foo to bar", " ".join(trace["user_requests"]))
@@ -627,8 +636,8 @@ class AgentSessionTests(unittest.TestCase):
                  "status": "success"}]}]}}),
         ]))
         raws = gemini_cli.import_gemini_cli(session_file)
-        calls = [core.make_call(raw, "agents", str(session_file)) for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", str(session_file)) for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertEqual(trace["trace_id"], "gemini-cli:gem-1")
         self.assertIn("list_directory", trace["tool_names"])
@@ -667,8 +676,8 @@ class AgentSessionTests(unittest.TestCase):
         (session_dir / "events.jsonl").write_text(
             "\n".join(json.dumps(event) for event in events), encoding="utf-8")
         raws = copilot_cli.import_copilot_cli(session_dir / "events.jsonl")
-        calls = [core.make_call(raw, "agents", "copilot") for raw in raws]
-        store = core.build_store(calls)
+        calls = [make_call(raw, "agents", "copilot") for raw in raws]
+        store = build_store(calls)
         trace = store["traces"][0]
         self.assertEqual(trace["trace_id"], "copilot-cli:cop-1")
         self.assertIn("apply_patch", trace["tool_names"])
@@ -681,11 +690,11 @@ class AgentSessionTests(unittest.TestCase):
 
 class CaseSelectionTests(unittest.TestCase):
     def setUp(self):
-        raw_calls = core.parse_jsonl_lines(demo_data.demo_lines(), "demo")
-        calls = [core.make_call(raw, "demo", "demo") for raw in raw_calls]
-        self.store = core.build_store(calls)
-        self.workflow_map = core.group_workflows(self.store)
-        self.cases_doc = core.select_cases(self.store, self.workflow_map, max_cases=24)
+        raw_calls = parse_jsonl_lines(demo_data.demo_lines(), "demo")
+        calls = [make_call(raw, "demo", "demo") for raw in raw_calls]
+        self.store = build_store(calls)
+        self.workflow_map = group_workflows(self.store)
+        self.cases_doc = select_cases(self.store, self.workflow_map, max_cases=24)
 
     def test_failed_trace_is_selected(self):
         failed = [case for case in self.cases_doc["cases"] if "failed" in case["origins"]]
@@ -706,7 +715,7 @@ class CaseSelectionTests(unittest.TestCase):
             self.assertTrue(case["checks"][0]["required"])
 
     def test_max_cases_is_respected_and_failed_cases_kept(self):
-        tiny = core.select_cases(self.store, self.workflow_map, max_cases=2)
+        tiny = select_cases(self.store, self.workflow_map, max_cases=2)
         self.assertLessEqual(len(tiny["cases"]), 2)
         self.assertTrue(any("failed" in case["origins"] for case in tiny["cases"]))
 
@@ -727,10 +736,10 @@ class CaseSelectionTests(unittest.TestCase):
 
 class UsageAccountingTests(unittest.TestCase):
     def test_add_usage_counts_missing_values_per_field(self):
-        usage = core.empty_usage()
-        core.add_usage(usage, 10, 20, "recorded")
-        core.add_usage(usage, None, 5, "recorded")
-        core.add_usage(usage, None, None, "unknown")
+        usage = empty_usage()
+        add_usage(usage, 10, 20, "recorded")
+        add_usage(usage, None, 5, "recorded")
+        add_usage(usage, None, None, "unknown")
         recorded = usage["recorded"]
         self.assertEqual(recorded["calls"], 2)
         self.assertEqual(recorded["input_tokens_known"], 10)
@@ -739,22 +748,22 @@ class UsageAccountingTests(unittest.TestCase):
         self.assertEqual(usage["unknown"]["calls"], 1)
 
     def test_merge_usage_sums_without_double_counting(self):
-        first = core.empty_usage()
-        second = core.empty_usage()
-        core.add_usage(first, 10, 10, "recorded")
-        core.add_usage(second, 5, None, "estimated")
-        merged = core.merge_usage(first, second)
+        first = empty_usage()
+        second = empty_usage()
+        add_usage(first, 10, 10, "recorded")
+        add_usage(second, 5, None, "estimated")
+        merged = merge_usage(first, second)
         self.assertEqual(merged["recorded"]["input_tokens_known"], 10)
         self.assertEqual(merged["estimated"]["calls"], 1)
         self.assertEqual(merged["estimated"]["output_missing_calls"], 1)
 
     def test_basis_normalization_maps_source_reported(self):
-        self.assertEqual(core.normalize_basis("source_reported")[0], "recorded")
-        self.assertEqual(core.normalize_basis("estimated_cl100k_base")[0], "estimated")
-        self.assertEqual(core.normalize_basis(None)[0], "unknown")
+        self.assertEqual(normalize_basis("source_reported")[0], "recorded")
+        self.assertEqual(normalize_basis("estimated_cl100k_base")[0], "estimated")
+        self.assertEqual(normalize_basis(None)[0], "unknown")
 
     def test_tokens_with_no_declared_basis_default_to_recorded(self):
-        _, _, basis, _ = core.usage_from_record({"input_tokens": 5, "output_tokens": 6})
+        _, _, basis, _ = usage_from_record({"input_tokens": 5, "output_tokens": 6})
         self.assertEqual(basis, "recorded")
 
 
@@ -762,7 +771,7 @@ class AtomicWriteTests(unittest.TestCase):
     def test_atomic_write_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "data", "store.json")
-            core.atomic_write_json(path, {"a": 1})
+            atomic_write_json(path, {"a": 1})
             with open(path, "r", encoding="utf-8") as stream:
                 self.assertEqual(json.load(stream), {"a": 1})
             self.assertEqual([name for name in os.listdir(os.path.dirname(path)) if name.endswith(".tmp")], [])

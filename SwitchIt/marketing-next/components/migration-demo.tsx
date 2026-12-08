@@ -297,7 +297,7 @@ export function InstallPanel() {
                 : tab === "Run demo"
                   ? "Runs locally with synthetic traces — no credentials, no network."
                   : tab === "npm"
-                    ? "Node 20+ and Python engine 0.2.0+. The npm package is now a CLI/MCP bridge."
+                    ? "Node 20+ and Python engine 0.2.0+. The npm package is now a CLI bridge."
                     : "Python 3.10+. Core is stdlib-only; extras (pyarrow, boto3) are opt-in."}
           </p>
         </div>

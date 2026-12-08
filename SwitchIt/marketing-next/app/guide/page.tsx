@@ -16,10 +16,9 @@ export default function Guide() {
           Install the Python package from the repository with <code>pip install .</code>.
           Register a model connection and reviewed checks, import traces, and pin a replay suite.
         </p>
-        <pre><code>{['switchup improve init --help', 'switchup serve'].join('\n')}</code></pre>
+        <pre><code>switchup improve init --help</code></pre>
         <p>
-          Open <code>http://127.0.0.1:8787/improvements</code> to review instruction changes,
-          replay evidence, and the active version. The repository guide in <code>docs/switchup.md</code>
+          The repository guide in <code>docs/switchup.md</code>
           describes capture, proposal, verification, activation, and rollback.
         </p>
       </section>
@@ -27,7 +26,7 @@ export default function Guide() {
         <h2>Install the replay harness</h2>
         <p>
           Install the Python harness first (Python 3.10+). The optional npm
-          package provides CLI and MCP launchers and requires Node 20+ plus the
+          package provides a CLI launcher and requires Node 20+ plus the
           Python harness. A virtual environment keeps the Python install
           separate from your other projects.
         </p>
@@ -114,23 +113,6 @@ export default function Guide() {
       </section>
       <section>
         <h2>Let your agent drive</h2>
-        <p>
-          Register the built-in MCP server in your agent’s configuration.
-          Version 0.2.0 exposes the original import, profile, map, cases, replay
-          and report tools alongside workflow, source and harness operations.
-          Inspect the server’s advertised tools for the installed version.
-        </p>
-        <pre>
-          <code>
-            {JSON.stringify(
-              {
-                mcpServers: { switchit: { command: "switchit-mcp", args: [] } },
-              },
-              null,
-              2,
-            )}
-          </code>
-        </pre>
         <p>
           The companion <code>$switchit</code> skill guides the review of
           workflows, success checks, and migration findings.

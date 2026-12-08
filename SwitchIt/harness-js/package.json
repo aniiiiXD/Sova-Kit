@@ -1,13 +1,12 @@
 {
   "name": "switchit-harness",
   "version": "0.2.0",
-  "description": "Node CLI and MCP launchers for the independently installed SwitchIt Python workflow engine.",
+  "description": "Node CLI launcher for the independently installed SwitchIt Python workflow engine.",
   "license": "MIT",
   "author": "SwitchIt! contributors",
   "type": "module",
   "bin": {
-    "switchit": "bin/switchit.js",
-    "switchit-mcp": "bin/switchit-mcp.js"
+    "switchit": "bin/switchit.js"
   },
   "files": [
     "bin/",
@@ -25,11 +24,10 @@
     "traces",
     "evaluation",
     "agents",
-    "mcp",
     "switchit"
   ],
   "scripts": {
-    "build": "node --check lib/python-bridge.js && node --check bin/switchit.js && node --check bin/switchit-mcp.js",
+    "build": "node --check lib/python-bridge.js && node --check bin/switchit.js",
     "test": "node --test test/*.test.js"
   },
   "repository": {

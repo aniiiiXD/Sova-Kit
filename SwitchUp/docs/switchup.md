@@ -4,7 +4,7 @@ SwitchUP runs a local improvement loop around a connected text model. Captures a
 
 ## Connect a model
 
-Install the Python package with `python -m pip install ./SwitchIt` from the Sova-Kit root. It exposes `switchup`, `switchup-mcp`, and the SwitchIt entry points. In Sova-Kit, the workspace defaults to `Sova-Kit-data/workspace/platform/switchup/` alongside the kit. Set `SOVA_KIT_DATA_DIR` to choose another data root. Use `--state-dir` on `improve` commands and `--switchup-dir` on `serve` to share a custom workspace.
+Install the Python package with `python -m pip install ./SwitchIt` from the Sova-Kit root. It exposes `switchup` and the SwitchIt entry points. In Sova-Kit, the workspace defaults to `Sova-Kit-data/workspace/platform/switchup/` alongside the kit. Set `SOVA_KIT_DATA_DIR` to choose another data root. Use `--state-dir` on `improve` commands to share a custom workspace.
 
 Save a target connection as `target.json`. The options are `openai`, `anthropic`, `bedrock`, or a SwitchIt provider preset such as `groq`, `ollama`, or `vllm`. For a custom OpenAI-compatible endpoint, use `kind` set to `openai` and give the API base URL. The model ID is pinned in the project.
 
@@ -28,14 +28,14 @@ To start with a reviewed, multi-step SwitchIt workflow, supply `--workflow WORKF
 
 ## Capture requests and corrections
 
-Import canonical events, a SwitchIt event store, or normalized calls. The CLI imports large files in batches and deduplicates stable event IDs. You can also append events from your application through the local API.
+Import canonical events, a SwitchIt event store, or normalized calls. The CLI imports large files in batches and deduplicates stable event IDs.
 
 ```sh
 switchup improve ingest --project support --events EVENTS.json
 switchup improve feedback --project support --trace TRACE_ID --correction 'Ask for confirmation before cancelling an order.'
 ```
 
-For connected requests, launch the workspace with `switchup serve --allow-live-models` and send a JSON POST to `/api/switchup/projects/support/invoke`. The CLI accepts the same request document through `switchup improve invoke --project support --request REQUEST.json --live`.
+For connected requests, pass a JSON request document to `switchup improve invoke --project support --request REQUEST.json --live`.
 
 ```json
 {
@@ -48,9 +48,9 @@ For connected requests, launch the workspace with `switchup serve --allow-live-m
 }
 ```
 
-Each request uses the active recipe at the time it is accepted. The response includes the recipe ID, generation, and normalized model result. Supply unique, opaque request, trace, and session IDs. A repeated request ID returns a conflict so a retry cannot silently repeat an upstream model call. Capture keeps redacted evidence of the input, reply, and tool proposals. The calling app executes its approved tools and can append observed tool results through `POST /api/switchup/projects/support/events` with `{"events":[...]}`. To record corrections from the app, post `trace_id`, `correction`, and optional `event_id` to `/api/switchup/projects/support/feedback`.
+Each request uses the active recipe at the time it is accepted. The response includes the recipe ID, generation, and normalized model result. Supply unique, opaque request, trace, and session IDs. A repeated request ID returns a conflict so a retry cannot silently repeat an upstream model call. Capture keeps redacted evidence of the input, reply, and tool proposals.
 
-The connected endpoint accepts canonical text messages and optional `tools` with `name`, `description`, and `parameters`. Tool history uses explicit `tool_call_id` values. Other agent runtimes can integrate through canonical evidence ingestion and read the active prompt from `GET /api/switchup/projects/support/active`.
+The request accepts canonical text messages and optional `tools` with `name`, `description`, and `parameters`. Tool history uses explicit `tool_call_id` values. Other agent runtimes can integrate through canonical evidence ingestion.
 
 ## Pin a replay suite
 
@@ -107,7 +107,7 @@ Supported operations are `read`, `set`, and `delete`. A branch can use `when.on_
 
 ## Activate and roll back
 
-Open `/improvements` on `switchup serve` to inspect the instruction diff, per-case results, and release controls. The status command shows the current generation. A generation check prevents activating an update after another operator changes the active recipe or suite.
+The status command shows the current generation. A generation check prevents activating an update after another operator changes the active recipe or suite.
 
 ```sh
 switchup improve status --project support

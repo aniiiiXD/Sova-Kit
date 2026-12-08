@@ -315,13 +315,6 @@
   .cinematic .links a:hover p { color: rgba(255, 255, 255, 0.9); }
   @media (max-width: 767px) { .cinematic { margin: 64px 0; } }
 
-  /* MCP band */
-  .toolchips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
-  .toolchips code {
-    font-size: 12px; padding: 5px 10px; border: 1px solid var(--line);
-    border-radius: 6px; background: var(--panel); color: var(--muted);
-  }
-
   /* Install band */
   .install-band { background: var(--accent-soft); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
   .install-inner { max-width: 640px; margin: 0 auto; text-align: center; }
@@ -377,7 +370,6 @@
       <a href="#verdicts">Verdicts</a>
       <a href="#sources">Sources</a>
       <a href="#providers">Providers</a>
-      <a href="#agents">Agents</a>
       <a href="#install" class="keep">Install</a>
     </div>
   </div>
@@ -620,29 +612,6 @@ switchit replay --target openai --target-model gpt-4o-mini --remote">copy</butto
           </div>
         </div>
       </div>
-    </div>
-  </div>
-</section>
-
-<section id="agents">
-  <div class="wrap split">
-    <div class="reveal">
-      <h2>Any agent can <span class="accent">drive it</span></h2>
-      <p class="lead">A built-in MCP server exposes the whole pipeline as ten tools, so Claude Code, Codex, OpenCode, Cursor, or your own agent can run imports, replays, and reports natively instead of shelling out.</p>
-      <p class="lead">The safety model carries over unchanged: everything is offline until the agent explicitly passes <code>remote: true</code> with a live target, and keys still come from the environment. An agent cannot talk a key out of you through a tool argument.</p>
-      <div class="toolchips">
-        <code>switchit_import</code><code>switchit_profile</code><code>switchit_map</code><code>switchit_cases</code><code>switchit_replay</code><code>switchit_report</code><code>switchit_run</code><code>switchit_status</code><code>switchit_read_report</code><code>switchit_list_providers</code>
-      </div>
-    </div>
-    <div class="copywrap reveal">
-      <div class="terminal" aria-label="Registering the SwitchIt MCP server">
-        <div class="terminal-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span>switchit-mcp · stdio · 10 tools</span></div>
-        <pre><span class="t-prompt">$</span> <span class="t-cmd">switchit-mcp</span>
-<span class="t-note"># register it in your client as:</span>
-{ <span class="t-dim">"switchit":</span> { <span class="t-dim">"command":</span> <span class="t-cmd">"switchit-mcp"</span>, <span class="t-dim">"args":</span> [] } }</pre>
-      </div>
-      <button class="copybtn float" style="right:10px; bottom:10px;" data-copy='switchit-mcp
-{ "switchit": { "command": "switchit-mcp", "args": [] } }'>copy</button>
     </div>
   </div>
 </section>

@@ -21,9 +21,12 @@ SwitchIt! helps a team move an existing AI workflow to another provider and veri
 
 ```text
 switchit/
-  core.py        import, normalize, redact, workflow map, replay selection
+  importers/     one reader per agent and export format; layouts.py expands named folders
+  proxy.py       Perch: live capture proxy
+  normalization.py, redaction.py, usage.py, storage.py   one call format, redacted store
+  profiling.py, workflow_discovery.py, cases.py          profile, group, pick cases
   providers.py   provider adapters and capability descriptions
-  runner.py      replay, compare, report, checkpoints
+  replay.py, evaluation.py, reporting.py                 replay, compare, report
   cli.py         import → map → cases → replay → report; one-command run
   demo_data.py   bundled synthetic dataset for --demo and offline tests
 tests/           synthetic end-to-end and connector-shape checks

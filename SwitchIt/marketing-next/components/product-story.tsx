@@ -89,10 +89,6 @@ export function SourceStrip() {
             <span key={name}>{name}</span>
           ))}
         </div>
-        <p className={styles.sourceNote}>
-          Also bring Aegis task history and GitHub activity. Metadata enriches
-          the evidence; executable replay needs model and tool traces.
-        </p>
       </div>
     </section>
   );

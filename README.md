@@ -30,22 +30,21 @@ A change has to earn its place. It must repair a failure you observed and pass e
 
 ## Try it
 
-Both demos run offline on synthetic data. They need Python 3.10 or later and no other packages. Run them from the kit root.
+These commands need Python 3.10 or later and no other packages. Run them from the kit root.
 
 ```sh
 python -m pip install ./SwitchIt
 switchit --version
-python -m switchit.module_demo --output ./switchit-demo
 ```
 
-The SwitchIt package provides both `switchit` and `switchup`. The demo replays two cases against two candidate recipes and writes the events, cases and experiment to `switchit-demo/`.
+The SwitchIt package provides both `switchit` and `switchup`.
 
 ```sh
 python -m pip install ./sova-cache-handoff
 python -m sova_cache_handoff.demo
 ```
 
-The cache demo processes 76 tokens cold. With a shared prefix of 53 tokens it processes the remaining 23.
+The cache demo runs offline on synthetic data and processes 76 tokens cold. With a shared prefix of 53 tokens it processes the remaining 23.
 
 Video Harness needs Node.js 22 or later. Its guide goes from `vh init` to an MP4. [Video Harness setup](video-harness/README.md#install-and-try)
 
@@ -65,7 +64,7 @@ If a support agent cancels an order before checking approval, use SwitchIt to fi
 
 ## Data directory
 
-SwitchIt and SwitchUp store generated data in the sibling `Sova-Kit-data/` directory. `traces/` holds the recorded evidence and audits. `runs/sagemaker/` holds the input bundle for each training job. `workspace/` holds local captures, improvement rounds, and workflow jobs. Set `SOVA_KIT_DATA_DIR` to use a different data root.
+SwitchIt and SwitchUp store generated data in the sibling `Sova-Kit-data/` directory. `traces/` holds the recorded evidence and audits. `runs/sagemaker/` holds the input bundle for each training job. `workspace/` holds local captures and improvement rounds. Set `SOVA_KIT_DATA_DIR` to use a different data root.
 
 ## Architecture
 

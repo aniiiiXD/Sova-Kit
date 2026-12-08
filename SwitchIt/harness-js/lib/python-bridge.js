@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { constants } from "node:os";
 
-const MODULES = new Set(["switchit.cli", "switchit.mcp_server"]);
+const MODULES = new Set(["switchit.cli"]);
 
 function engineError(python, reason) {
   process.stderr.write(

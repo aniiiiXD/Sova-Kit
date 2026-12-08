@@ -1,6 +1,6 @@
 # Independent workflow modules
 
-These modules are callable as Python APIs and through the new workflow CLI/MCP surface. The original `switchit run` replay pipeline and compatibility imports remain available. See [workflow quickstart](workflow-quickstart.md), [orchestration](orchestration.md), and [platform](platform.md) for integrated entry points.
+These modules are callable as Python APIs and through the new workflow CLI surface. The original `switchit run` replay pipeline remains available. See [workflow quickstart](workflow-quickstart.md) for integrated entry points.
 
 The new modules use versioned JSON dictionaries. Invalid versions, conflicting identities, dependency cycles, incompatible runtime versions, and changed workflow revisions are rejected explicitly. Use the public functions below rather than importing implementation helpers.
 
@@ -41,14 +41,6 @@ python3 -m unittest tests.test_composer
 python3 -m unittest tests.test_replay_correctness
 python3 -m unittest discover -s tests
 ```
-
-An offline composition example is available without credentials or personal session imports:
-
-```sh
-python3 -m switchit.module_demo --output /tmp/switchit-modules
-```
-
-It writes ten synthetic events, their graph, a dependency manifest, workflow candidates and draft, an explicitly reviewed fixture specification, two cases from separate sessions, two recipe candidates, four trials, and local recipe/promotion history. A deliberately incorrect control fails; the correct recorded control passes. This demonstrates the evaluation gate, not performance improvements in a real model or agent.
 
 For real authorized local sources, keep each stage explicit:
 
@@ -116,4 +108,4 @@ Legacy name-only fixtures remain available with an uncertain verdict. Exact fixt
 
 ## Validation limits
 
-The local suite covers the legacy pipeline, independent workflow modules, public CLI/MCP integration, exported-skill verification, orchestration, local platform, and npm packaging. Optional Parquet/zstd tests skip when their dependencies are unavailable. Wheel checks run both demo paths from isolated package contents. No live provider calls, real-agent executions, paid model runs, or production tool effects are part of these checks. Real vendor wrappers, app-specific fixtures and success criteria, larger labeled workflow evals, stronger process isolation, cross-process persistence for standalone event/promotion stores, and production deployment remain separate work. The local platform and orchestration coordinator enforce their own ownership boundaries; they do not turn every standalone JSON store into a multi-writer database.
+The local suite covers the legacy pipeline, independent workflow modules, public CLI integration, exported-skill verification, and npm packaging. Optional Parquet/zstd tests skip when their dependencies are unavailable. No live provider calls, real-agent executions, paid model runs, or production tool effects are part of these checks. Real vendor wrappers, app-specific fixtures and success criteria, larger labeled workflow evals, stronger process isolation, cross-process persistence for standalone event/promotion stores, and production deployment remain separate work.

@@ -1,24 +1,15 @@
-# Local workflow platform and packages
+# Workflow quickstart
 
-SwitchIt has one Python execution engine. The npm harness launches that engine; the npm skill installer installs agent instructions. Exported workflow skills carry a particular reviewed workflow contract. The platform uses the same Python workflow modules.
+SwitchIt has one Python execution engine. The npm harness launches that engine; the npm skill installer installs agent instructions. Exported workflow skills carry a particular reviewed workflow contract.
 
 These changes are local development work, not a claim that registry releases or the hosted site have been updated.
 
-## Run the platform
-
-```sh
-python3 -m switchit.cli serve --host 127.0.0.1 --port 8787 --data-dir .switchit/platform
-```
-
-Open http://127.0.0.1:8787. Import a JSON event/call document or start the synthetic example. Inspect the reconstructed evidence, supply a reviewer and outcome checks, then verify against recorded fixtures. The server persists jobs, progress and evidence. Fixture success measures consistency with recorded evidence; a live target requires a separate provider or configured command run.
-
 ## Complete workflow through the CLI
 
-The commands below use the bundled synthetic evidence. For real evidence, use an authorized export or the explicit source inventory commands below. The demo's reviewer and checks are synthetic test data.
+Start from a canonical events file: an authorized export or the output of the explicit source inventory commands below.
 
 ```sh
-python3 -m switchit.module_demo --output .switchit/example
-python3 -m switchit.cli workflow build --events .switchit/example/events.json --output .switchit/bundle
+python3 -m switchit.cli workflow build --events EVENTS.json --output .switchit/bundle
 ```
 
 `build` writes `events.json`, `graph.json`, `dependencies.json`, `candidates.json` and `drafts.json`. Select a draft if multiple candidates exist. Review its steps, bindings, tool permissions and output paths. Put meaningful business success checks into a JSON array file; no_error alone is insufficient.
@@ -65,19 +56,3 @@ python3 -m switchit.cli harness promote --experiment EXPERIMENT.json --store .sw
 ```
 
 Promotion validates the experiment and persists the recipe plus evaluation evidence before advancing a local pointer. It does not deploy an agent or publish a package. `harness status` reads the pointer; `harness rollback --workflow-id ID --expected-generation N` restores a prior local configuration. Cases keep the workflow-construction trace in training, but discovery sees the imported source corpus. Comparison reuses its supplied holdout: keep a separate release holdout outside iterative tuning.
-
-## Autonomous development graph
-
-See [orchestration](orchestration.md) for the durable DAG, configurable worker wrappers and local smoke plan. The scheduler runs independent commands in parallel, preserves successful artifacts, bounds failures and resumes interrupted work. Shared-cwd tasks serialize. Configure separate checkouts to allow coders to run concurrently.
-
-The workflow evidence graph and the development DAG are distinct. The scheduler supplies durable execution; configured investigators/coders/evaluators supply the reasoning. It does not invent business acceptance criteria or vendor credentials, automatically merge worktrees, or publish releases by default.
-
-Generate and run a credential-free fanout/join graph:
-
-```sh
-python3 -m switchit.cli orchestrate smoke-plan --workspace .switchit/graph-workers --output .switchit/smoke-plan.json
-python3 -m switchit.cli orchestrate run --plan .switchit/smoke-plan.json --output .switchit/graph-run
-python3 -m switchit.cli orchestrate run --plan .switchit/smoke-plan.json --output .switchit/graph-run --resume
-```
-
-For configured agents, `orchestrate plan --workers WORKERS.json --output PLAN.json` accepts a document containing `workers`, explicit `sources`, optional `max_parallel`, and optional per-lane `repairs` with fixed acceptance-file paths. Configured repair lanes execute coder/verifier rounds before the independent downstream test gate. It creates no publish task. `orchestrate repair --config REPAIR.json --output RUN_DIR` runs bounded coder/verifier rounds while checking frozen acceptance files. See the orchestration contract for worker roles and repair configuration.

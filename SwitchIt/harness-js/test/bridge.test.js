@@ -8,7 +8,6 @@ import test from "node:test";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const cli = path.join(packageRoot, "bin", "switchit.js");
-const mcp = path.join(packageRoot, "bin", "switchit-mcp.js");
 const python = process.env.SWITCHIT_TEST_PYTHON || "python3";
 
 function fixture(t, body, moduleName = "cli") {
@@ -35,15 +34,6 @@ test("CLI forwards the exact argument array without shell interpretation", t => 
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), args);
   assert.equal(result.stderr, "");
-});
-
-test("MCP preserves stdin/stdout bytes and keeps diagnostics on stderr", t => {
-  const setup = fixture(t, 'data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data); print("engine diagnostic",file=sys.stderr)', "mcp_server");
-  const input = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"text":"hello 🌍"}}\n';
-  const result = run(mcp, [], setup, input);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, input);
-  assert.equal(result.stderr, "engine diagnostic\n");
 });
 
 test("engine exit code is preserved", t => {
@@ -119,7 +109,6 @@ test("npm tarball contains only launchers, their library, skill and metadata", t
   const [artifact] = JSON.parse(packed.stdout);
   const files = artifact.files.map(item => item.path);
   assert.ok(files.includes("bin/switchit.js"));
-  assert.ok(files.includes("bin/switchit-mcp.js"));
   assert.ok(files.includes("lib/python-bridge.js"));
   assert.ok(files.includes("skills/switchit/SKILL.md"));
   assert.ok(files.every(name => !name.startsWith("src/") && !name.startsWith("dist/") && !name.startsWith("test/")));

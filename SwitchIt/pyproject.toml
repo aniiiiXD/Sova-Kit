@@ -12,7 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "SwitchIt! contributors" }]
 keywords = [
   "ai", "llm", "migration", "evaluation", "traces", "otel",
-  "openai", "anthropic", "bedrock", "agents", "replay", "mcp",
+  "openai", "anthropic", "bedrock", "agents", "replay",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -40,9 +40,7 @@ dev = ["pyarrow>=14"]
 
 [project.scripts]
 switchit = "switchit.cli:main"
-switchit-mcp = "switchit.mcp_server:main"
 switchup = "switchit.cli:main"
-switchup-mcp = "switchit.mcp_server:main"
 
 [project.urls]
 Homepage = "https://getswitchit.vercel.app"
@@ -52,6 +50,3 @@ Issues = "https://github.com/aniiiiXD/SwitchIt/issues"
 
 [tool.setuptools.packages.find]
 include = ["switchit", "switchit.*"]
-
-[tool.setuptools.package-data]
-"switchit.platform" = ["static/*"]
