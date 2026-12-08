@@ -118,9 +118,11 @@ def redact_messages(messages) -> list:
             "role": str(message.get("role") or "user"),
             "content": excerpt(message.get("content") if message.get("content") is not None else ""),
         }
-        for key in ("name", "tool_call_id"):
-            if message.get(key):
-                entry[key] = redact_text(str(message[key]))[:200]
+        if message.get("name"):
+            entry["name"] = redact_text(str(message["name"]))[:200]
+        if message.get("tool_call_id"):
+            # An identifier, kept as the tool call keeps its own id, so the two still match.
+            entry["tool_call_id"] = str(message["tool_call_id"])[:200]
         if message.get("tool_format") == "custom":
             entry["content"] = redact_literal_value(message.get("content"))
             entry["tool_format"] = "custom"

@@ -172,5 +172,24 @@ class ClaudeCodeTests(Fixture):
         self.assertEqual(trajectory['counts']['tool_calls'], 2)
         self.assertEqual(trajectory['steps'][0]['role'], 'user')
 
+    def test_image_and_tool_reference_results_are_kept_as_labels(self):
+        records = [
+            {"type": "assistant", "uuid": "a1", "sessionId": "s", "timestamp": "2026-12-01T10:00:00Z",
+             "message": {"id": "msg_1", "role": "assistant", "model": "claude-x", "content": [
+                 {"type": "tool_use", "id": "toolu_img", "name": "Read", "input": {"file_path": "shot.png"}},
+                 {"type": "tool_use", "id": "toolu_ts", "name": "ToolSearch", "input": {"query": "notebook"}}],
+                 "usage": {"input_tokens": 5, "output_tokens": 2}}},
+            {"type": "user", "uuid": "u1", "sessionId": "s", "timestamp": "2026-12-01T10:00:01Z",
+             "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "toolu_img",
+                  "content": [{"type": "image", "source": {"type": "base64", "data": "iVBORw0KGgo="}}]},
+                 {"type": "tool_result", "tool_use_id": "toolu_ts",
+                  "content": [{"type": "tool_reference", "tool_name": "NotebookEdit"}]}]}},
+        ]
+        path = self.write('claude/session-img.jsonl', records)
+        results = {c['request']['messages'][0]['tool_call_id']: c['request']['messages'][0]['content']
+                   for c in self.calls(import_claude_code, 'agents', path) if c['model'] == 'tool-result'}
+        self.assertEqual(results, {'toolu_img': '[image]', 'toolu_ts': '[tool NotebookEdit]'})
+
 if __name__ == '__main__':
     unittest.main()

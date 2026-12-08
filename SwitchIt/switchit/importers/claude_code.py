@@ -91,7 +91,7 @@ def import_claude_code(path) -> list:
             if isinstance(blocks, list):
                 for block in blocks:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
-                        result_text = _content_text(block.get("content"))
+                        result_text = _content_text(block.get("content")) or _non_text_result(block.get("content"))
                         if result_text:
                             raw_calls.append(_tool_result_call(
                                 f"claude-code:{session_id}", id_prefix, len(raw_calls),
@@ -116,3 +116,17 @@ def import_claude_code(path) -> list:
         for call in raw_calls[record_start:]:
             call["session_id"] = session_id
     return raw_calls
+
+
+def _non_text_result(content) -> str:
+    """Name what a result held when it held no text: an image a file read returned, or
+    the tools a tool search loaded. The image data itself is not kept."""
+    labels = []
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_reference" and block.get("tool_name"):
+            labels.append(f"[tool {block['tool_name']}]")
+        elif block.get("type") in ("image", "document"):
+            labels.append(f"[{block['type']}]")
+    return "\n".join(labels)

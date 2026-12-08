@@ -60,6 +60,15 @@ class TrajectoryTests(unittest.TestCase):
                                                 "tool_results": 1, "errors": 0})
         self.assertEqual(trajectory["steps"][1]["usage"]["input_tokens"], 10)
 
+    def test_tool_result_ids_survive_redaction(self):
+        tool_id = "3f2a9c1e-5d4b-4a7e-9123-456789012345"
+        calls = [agent_call("opencode:s", 0, "user-turn", {"messages": [{"role": "user", "content": "Run it"}]}),
+                 agent_call("opencode:s", 1, "m", response={"tool_calls": [{"id": tool_id, "name": "bash", "arguments": {}}]}),
+                 agent_call("opencode:s", 2, "tool-result", {"messages": [{"role": "tool", "name": "bash",
+                                                                           "tool_call_id": tool_id, "content": "ok"}]})]
+        [trajectory] = build_trajectories(store_of(calls))
+        self.assertEqual(trajectory["steps"][1]["tool_calls"][0]["id"], trajectory["steps"][2]["tool_call_id"])
+
     def test_proxy_history_is_not_repeated(self):
         [trajectory] = build_trajectories(store_of(proxy_session("t-proxy", "Find docs")))
         self.assertEqual([s["role"] for s in trajectory["steps"]], ["system", "user", "assistant", "tool", "assistant"])
