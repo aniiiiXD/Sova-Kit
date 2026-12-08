@@ -19,9 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from switchit.contracts import require
 from switchit.data_paths import kit_data_dir
-from switchit.events import normalize_event
-from switchit.execution_graph import build_execution_graph
-from switchit.fixtures import build_fixtures
+from switchit.switchup.events import normalize_event, tool_pairs
 from switchit.redaction import redact_literal, redact_literal_value
 from switchit.storage import atomic_write_json
 
@@ -258,8 +256,7 @@ def main():
     sources = {'transcript': transcript_source, 'task': {**task_source, 'config': 'oracle', 'split': 'teams', 'row_idx': 0}}
     events, links, rows = make_events(turns, task, sources, grade)
     checks = audit_checks(verifiers, rows)
-    graph = build_execution_graph(events)
-    fixtures = build_fixtures(graph)
+    pairs, issues = tool_pairs(events)
     evidence = redact_literal_value({
         'collected_at': datetime.now(timezone.utc).isoformat(),
         'sources': sources,
@@ -269,7 +266,7 @@ def main():
                            for db in json.loads(task['gym_servers_config'])],
         'transcript': turns, 'published_grade': grade, 'verifiers': verifiers,
         'call_receipt_links': links, 'receipt_projection': rows, 'receipt_checks': checks,
-        'graph_issues': graph['issues'], 'exact_fixture_count': len(fixtures['fixtures']),
+        'graph_issues': issues, 'exact_fixture_count': len(pairs),
     })
     evidence['task']['system_prompt'] = redact_literal(task['system_prompt'], limit=len(task['system_prompt']))
     require(audit_checks(evidence['verifiers'], evidence['receipt_projection']) == checks,
@@ -280,7 +277,7 @@ def main():
     (output / 'audit.md').write_text(report(evidence), encoding='utf-8')
     print(json.dumps({'output': str(output), 'events': len(events),
                       'receipt_checks': Counter(check['status'] for check in checks),
-                      'exact_fixtures': len(fixtures['fixtures'])}, indent=2))
+                      'exact_fixtures': len(pairs)}, indent=2))
 
 
 if __name__ == '__main__':

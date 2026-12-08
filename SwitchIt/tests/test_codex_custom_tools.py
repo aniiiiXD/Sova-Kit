@@ -4,15 +4,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from switchit.events import events_from_calls, validate_event
-from switchit.execution_graph import build_execution_graph
-from switchit.fixtures import build_fixtures
 from switchit.importers.codex import import_codex
 from switchit.normalization import make_call, normalize_tool_call
-from switchit.source_inventory import source_digest
-from switchit.workflow_patterns import discover_workflows
-from switchit.workflow_builder import build_workflow
-from switchit.import_pipeline import import_inventory, active_events
+from switchit.trajectories import build_trajectory
 
 FIXTURE = Path(__file__).parent / 'fixtures/codex-custom-tools.jsonl'
 
@@ -39,26 +33,12 @@ class CodexCustomToolTests(unittest.TestCase):
         self.assertEqual(message['content'], original_output)
         self.assertEqual(message['content_blocks'], original_output)
         self.assertEqual(message['output_format'], 'content_blocks')
-        events = events_from_calls(calls)
-        for event in events:
-            validate_event(event)
-        event = next(e for e in events if e['kind'] == 'tool_call')
-        self.assertEqual(event['payload']['input'], original)
-        self.assertEqual(event['payload']['tool_format'], 'custom')
-        self.assertIn('custom_tool_requires_adapter', event['uncertainty'])
-        graph = build_execution_graph(events)
-        pairs = [e for e in graph['edges'] if e['relation'] == 'tool_result']
-        self.assertEqual(len(pairs), 1)
-        self.assertEqual(pairs[0]['evidence'], 'recorded')
-        fixtures = build_fixtures(graph)
-        self.assertEqual(fixtures['issues'], [])
-        self.assertEqual(fixtures['fixtures'][0]['result'], original_output)
-        candidate = discover_workflows(graph)['candidates'][0]
-        workflow = build_workflow(candidate, graph)
-        custom_step = next(step for step in workflow['steps'] if step['kind'] == 'tool')
-        self.assertEqual(custom_step['tool_format'], 'custom')
-        self.assertEqual(custom_step['input'], original)
-        self.assertIn('custom_tools_require_runtime_adapter', workflow['uncertainty'])
+        steps = build_trajectory(calls)['steps']
+        call_step = next(step for step in steps if step['role'] == 'assistant' and step['tool_calls'])
+        self.assertEqual(call_step['tool_calls'][0]['input'], original)
+        result_step = next(step for step in steps if step['role'] == 'tool')
+        self.assertEqual(result_step['tool_call_id'], 'call-custom-1')
+        self.assertEqual(steps.index(result_step), steps.index(call_step) + 1)
 
     def test_custom_json_looking_input_remains_freeform_and_secrets_are_redacted(self):
         text = '{"command":"echo safe"}\n// api_key=sk-abcdefghijklmnop1234\nnext();\n'
@@ -71,15 +51,7 @@ class CodexCustomToolTests(unittest.TestCase):
         self.assertEqual(function['arguments'], {'account': 'A'})
         self.assertNotIn('type', function)
 
-    def test_inventory_import_preserves_custom_events_and_missing_identity_is_unknown(self):
-        inventory = {'inventory_version': 1, 'sources': [{'source_id': 'selected-custom', 'path': str(FIXTURE),
-                     'agent': 'codex', 'status': 'ready', 'digest': source_digest(FIXTURE)}]}
-        imported = import_inventory(inventory)
-        self.assertEqual(imported['diagnostics'][0]['status'], 'imported')
-        events = active_events(imported['store'])
-        self.assertEqual(len([e for e in events if e['kind'] == 'tool_call']), 1)
-        self.assertEqual(len([e for e in events if e['kind'] == 'tool_result']), 1)
-        self.assertTrue(any('\nconst result' in e['payload'].get('input', '') for e in events))
+    def test_missing_custom_input_and_identity_stay_unknown(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'unknown.jsonl'
             path.write_text(json.dumps({'type':'response_item','payload':{'type':'custom_tool_call','name':'exec'}})+'\n')

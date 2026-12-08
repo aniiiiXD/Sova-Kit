@@ -1,23 +1,20 @@
 """Public trace import and holdout APIs for SwitchUP."""
 from switchit.contracts import require
-from switchit.events import events_from_calls
-from switchit.import_pipeline import active_events
-from switchit.workflow_commands import read_json
+from switchit.switchup.events import events_from_calls
 
 from .capture import chat_suite, invoke
+from .contracts import read_json
 from .store import Workspace
 
 __all__ = ["Workspace", "read_events", "ingest_events", "pin_chat_suite", "invoke"]
 
 
 def read_events(path):
-    """Read a canonical event list, a SwitchIt event store, or normalized calls."""
+    """Read a canonical event list or a SwitchIt store of normalized calls."""
     document = read_json(path)
     if isinstance(document, list):
         return document
     require(isinstance(document, dict), "provide an events array or a SwitchIt evidence object")
-    if "event_store_version" in document:
-        return active_events(document)
     if "calls" in document:
         return events_from_calls(document["calls"])
     return document.get("events")

@@ -5,10 +5,9 @@ from pathlib import Path
 from switchit.contracts import require
 from switchit.data_paths import workspace_dir
 from switchit.storage import atomic_write_json
-from switchit.workflow_commands import read_json
 
 from . import loop, traces
-from .contracts import chat_workflow
+from .contracts import chat_workflow, read_json
 from .store import Workspace, project_summary, round_summary
 
 

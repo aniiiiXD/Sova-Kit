@@ -9,11 +9,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from switchit.import_pipeline import active_events, import_inventory
 from switchit.importers.claude_code import import_claude_code
 from switchit.importers.codex import import_codex
 from switchit.normalization import make_call
-from switchit.source_inventory import inventory_sources
+from switchit.trajectories import build_trajectory
 
 
 def usage(input_tokens, cached, output_tokens):
@@ -164,15 +163,14 @@ class ClaudeCodeTests(Fixture):
         self.assertEqual(first['usage']['cache_write_input_tokens'], 28385)
         self.assertEqual(sum(c['usage']['output_tokens'] or 0 for c in calls), 515 + 40)
 
-    def test_the_event_pipeline_accepts_a_real_shaped_session(self):
+    def test_a_real_shaped_session_becomes_one_trajectory(self):
         records, _ = claude_session()
-        self.write('claude/session-1.jsonl', records)
-        result = import_inventory(inventory_sources({'claude-code': [self.root / 'claude']}))
-        self.assertEqual([d['status'] for d in result['diagnostics']], ['imported'])
-        events = active_events(result['store'])
-        self.assertEqual(len({e['event_id'] for e in events}), len(events))
-        self.assertEqual(sum(e['kind'] == 'tool_call' for e in events), 2)
-
+        path = self.write('claude/session-1.jsonl', records)
+        calls = sorted(self.calls(import_claude_code, 'agents', path), key=lambda c: (c['call_index'], c['call_id']))
+        self.assertEqual(len({c['call_id'] for c in calls}), len(calls))
+        trajectory = build_trajectory(calls)
+        self.assertEqual(trajectory['counts']['tool_calls'], 2)
+        self.assertEqual(trajectory['steps'][0]['role'], 'user')
 
 if __name__ == '__main__':
     unittest.main()

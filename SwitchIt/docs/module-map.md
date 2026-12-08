@@ -48,27 +48,13 @@ The Python implementation now has explicit source modules. New implementation co
 | Reporting | Assemble/persist reports and render self-contained HTML | [reporting.py](../switchit/reporting.py), [report_html.py](../switchit/report_html.py) | `report.json`, `report.html` |
 | Synthetic demonstration | Provide bundled records without reading personal traces | [demo_data.py](../switchit/demo_data.py), [examples](../examples) | Demonstration inputs |
 
-Local importer functions cover Claude Code, Codex, Cursor, OpenCode, Cline, Aider, Gemini CLI, Copilot CLI, Muse, and Grok Build. Discovery and source completeness vary by format. Catalog-only cloud/Dot records are title-level stubs: discovery evidence, not replayable transcripts.
+Local importer functions cover Claude Code, Codex, Cursor (CLI and editor), OpenCode, OpenClaw, Cline, Aider, Gemini CLI, Copilot CLI, Muse, and Grok Build. Source completeness varies by format.
 
 Capability presence is not a correctness certification. The preceding review documented replay and adapter defects; see the [prospectus](switchit-prospectus-2026-11-09.md).
 
-## Independent workflow implementation
+## One pipeline
 
-The evidence-to-workflow path is available as independent modules and through `workflow`, `sources`, and `harness` CLI namespaces. The original replay pipeline remains available. See [module-contracts.md](module-contracts.md) for APIs, data contracts, individual test commands, and integration limits.
-
-```text
-source_inventory → import_pipeline → events/event_store
-                                     ↓
-execution_graph → dependencies + workflow_patterns
-                                     ↓
-workflow_builder → workflow_cases + fixtures
-                                     ↓
-recipes/composer → runtime_adapters + workflow_runner
-                                     ↓
-workflow_evaluation → promotions
-```
-
-The original `hierarchy.py` still provides legacy call/trace/session containment; `execution_graph.py` owns the richer event graph. Likewise, `workflow_review.py` handles legacy grouping edits while `workflow_builder.py` owns the new reviewed specification. These are different formats, not duplicate implementations of the same contract.
+SwitchIt has one data model, the call, and one pipeline over it: import → store → trajectories, with profile, map, cases, replay and report reading the same store. The reviewed-workflow replay gate that SwitchUp uses to verify a change before activating it lives in [`SwitchUp/Gate/`](../../SwitchUp/Gate) and is importable as `switchit.switchup.*`; see [the gate](../../SwitchUp/docs/gate.md).
 
 ## Actual dependency structure
 
@@ -81,7 +67,7 @@ flowchart TD
     CLI --> Normalize[normalization.py and redaction.py]
     CLI --> Store[storage.py]
     Store --> Hierarchy[hierarchy.py and usage.py]
-    CLI --> Analysis[profiling.py / workflow_discovery.py / workflow_review.py / cases.py]
+    CLI --> Analysis[profiling.py / trajectories.py / workflow_discovery.py / workflow_review.py / cases.py]
     CLI --> Providers[providers.py]
     CLI --> Replay[replay.py]
     Replay --> Evaluation[evaluation.py]
@@ -119,7 +105,7 @@ Importing a parser, discovery, hierarchy, workflow discovery, or evaluation modu
 
 This is local file persistence, not a hosted database or multi-tenant service. SQLite access in agent importers reads upstream agent stores; it does not make SQLite the SwitchIt application database.
 
-Live model replay requires explicit remote opt-in. Devin import is a separate explicitly requested network path. Recorded tool fixtures can be supplied during replay, but the harness does not execute actual Supermemory, messaging, payment, or other business tools. A live target model can still incur inference charges when tool results are recorded fixtures.
+Live model replay requires explicit remote opt-in. Recorded tool fixtures can be supplied during replay, but the harness does not execute actual Supermemory, messaging, payment, or other business tools. A live target model can still incur inference charges when tool results are recorded fixtures.
 
 ## TypeScript implementation: separate port
 
@@ -164,20 +150,11 @@ The skill installer and the JavaScript harness are distinct npm packages with di
 
 The synthetic demo does not call providers or the harness. `marketing/index.html` and `docs/index.html` are additional static website files outside the Next.js app. Research Markdown and SVG architecture diagrams also live in `docs/`.
 
-## Workflow command modules
-
-| Module | Responsibility |
-| --- | --- |
-| [workflow_commands.py](../switchit/workflow_commands.py) | Build, explicitly review, generate cases, execute and export workflows |
-| [source_commands.py](../switchit/source_commands.py) | Scoped inventory and revisioned ingestion |
-| [harness_commands.py](../switchit/harness_commands.py) | Bounded recipe proposals, comparisons, local promotions and rollback |
-| [skill_export.py](../switchit/skill_export.py) | Reviewed contract, optional cases, manifest and executable fixture verifier |
-
 ## Verification modules
 
-Python tests are organized around core import/analysis, provider conversion, runner behavior, CLI, catalog stubs, and Muse/Grok importers. See [tests](../tests). Sample JSON/JSONL/OTLP/config inputs live in [examples](../examples).
+Python tests are organized around core import/analysis, agent session shapes, trajectories, provider conversion, runner behavior, CLI, the SwitchUp gate, and Muse/Grok importers. See [tests](../tests). Sample JSON/JSONL/OTLP/config inputs live in [examples](../examples).
 
-The suite covers independent module contracts, replay correctness, public commands and packaging. Optional-format tests skip when their dependencies are unavailable. The extraction-only baseline matched before/after artifacts; subsequent intentional fixes change repeated-call comparison, chain accounting, and legacy fixture verdicts. See [module-contracts.md](module-contracts.md) for the current checks and limits.
+The suite covers importers, trajectories, replay correctness, public commands, the SwitchUp gate and packaging. Optional-format tests skip when their dependencies are unavailable.
 
 The Node launcher and skill installer have substantive protocol, process, packaging and isolated-install tests. Business logic is shared by forwarding to Python.
 
@@ -185,9 +162,9 @@ The Node launcher and skill installer have substantive protocol, process, packag
 
 | Proposed module — not implemented | Attaches to | Purpose |
 | --- | --- | --- |
-| Additional vendor relationship capture | Source importers and `execution_graph.py` | Extend tested source schemas and recover more explicitly recorded relationships |
-| App-specific workflow templates | `workflow_builder.py` and dependency manifests | Supply reviewed parameterization, business outcomes and representative cases |
-| Native agent runtime integrations | `runtime_adapters.py` and `composer.py` | Implement/test vendor-specific wrappers and live compatibility rather than assuming execution from importer support |
+| Additional vendor relationship capture | Source importers and `trajectories.py` | Extend tested source schemas and recover more explicitly recorded relationships |
+| App-specific workflow templates | SwitchUp's `workflow_builder.py` | Supply reviewed parameterization, business outcomes and representative cases |
+| Native agent runtime integrations | SwitchUp's `runtime_adapters.py` and `composer.py` | Implement/test vendor-specific wrappers and live compatibility rather than assuming execution from importer support |
 | Hermes/OpenClaw capture adapters | Import boundary and canonical store | Capture host-specific actions, IDs, skills, configuration and outcomes |
 | Native Hermes plugin | CLI plus host hooks | Make selected capture and assessment available inside Hermes |
 | Isolated environment runner | Replay engine | Prepare/reset memory and tool state; validate effects in staging |
@@ -200,6 +177,6 @@ Supermemory belongs at the business-tool/context boundary in this design. It sho
 
 Edit the owner module. Existing dictionary-based inputs/outputs and function signatures remain the contracts for this extraction. Importer dispatch accepts an explicit registry for isolated use.
 
-Run the relevant existing tests and the module boundary tests, then the full offline suite with `python3 -m unittest discover -s tests`. Parser fixtures belong at the importer boundary; hierarchy fixtures should test recorded containment; workflow quality evals and richer causal-graph tests belong with the future implementations rather than being implied by this structural move.
+Run the relevant existing tests and the module boundary tests, then the full offline suite with `python3 -m unittest discover -s tests`. Parser fixtures belong at the importer boundary; hierarchy fixtures should test recorded containment; workflow quality evals belong with the future implementations.
 
-Replay correctness fixes and independent workflow modules are now implemented. Their scope is documented explicitly: source coverage is uneven, workflow grouping remains heuristic, native agent wrappers are not supplied, and live workflow portability has not been established by synthetic tests.
+Source coverage is uneven, workflow grouping remains heuristic, native agent wrappers are not supplied, and live workflow portability has not been established by synthetic tests.

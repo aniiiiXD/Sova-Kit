@@ -4,7 +4,7 @@ Install the kit's Python distribution from the Sova-Kit root with `python -m pip
 
 ## Traces
 
-`switchit.switchup.traces` imports model and tool events into a local SQLite workspace, skips identical event IDs, and builds holdouts by session. Import [canonical evidence](module-contracts.md) from your application. Captured corrections reference the trace they correct.
+`switchit.switchup.traces` imports model and tool events into a local SQLite workspace, skips identical event IDs, and builds holdouts by session. `read_events` takes an events array or a SwitchIt `store.json` (its calls become events). The event format is in [the gate](../../SwitchUp/docs/gate.md). Captured corrections reference the trace they correct.
 
 ```python
 from switchit.switchup import traces
@@ -15,7 +15,7 @@ workspace.feedback("support", "train-001", "Ask for confirmation before cancelli
 project = traces.pin_chat_suite(workspace, "support", ["holdout-001"], expected_generation=0)
 ```
 
-Initialize the project first with `loop.initialize` and the reviewed workflow, model connection, and initial instructions. The sample trace IDs must exist in the supplied events. For raw event validation independent of a SwitchUP project, use `switchit.events.normalize_event` and `switchit.event_store.ingest_events`.
+Initialize the project first with `loop.initialize` and the reviewed workflow, model connection, and initial instructions. The sample trace IDs must exist in the supplied events. For raw event validation independent of a SwitchUP project, use `switchit.switchup.events.normalize_event`.
 
 ## Improvement Loop
 

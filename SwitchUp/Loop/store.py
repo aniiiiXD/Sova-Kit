@@ -7,7 +7,7 @@ import sqlite3
 from uuid import uuid4
 
 from switchit.contracts import fingerprint, require
-from switchit.events import normalize_event
+from switchit.switchup.events import normalize_event
 
 from .contracts import project_name, record_id, replay_suite, scrub_evidence
 

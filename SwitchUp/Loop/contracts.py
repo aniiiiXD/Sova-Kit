@@ -1,15 +1,17 @@
 """Versioned inputs for connected models and SwitchUP replay projects."""
 from copy import deepcopy
+import json
 import math
 import os
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from switchit import providers
-from switchit.composer import validate_suite
+from switchit.switchup.composer import validate_suite
 from switchit.contracts import fingerprint, require
 from switchit.redaction import redact_literal_value
-from switchit.workflow_builder import validate_workflow, workflow_revision
+from switchit.switchup.workflow_builder import validate_workflow, workflow_revision
 
 MAX_CASES = 100
 MAX_PROMPT_CHARS = 12_000
@@ -17,6 +19,10 @@ LOOPBACK = frozenset({'localhost', '127.0.0.1', '::1'})
 SECRET_FIELDS = frozenset({'authorization', 'proxy_authorization', 'api_key', 'apikey', 'password',
                            'access_token', 'refresh_token', 'token', 'secret', 'client_secret',
                            'cookie', 'set_cookie', 'private_key'})
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
 def project_name(value):

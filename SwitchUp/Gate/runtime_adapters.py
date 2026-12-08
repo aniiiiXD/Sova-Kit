@@ -1,9 +1,6 @@
 """Explicit runtime contracts. Agent log import support never implies execution support."""
 from copy import deepcopy
 import json
-import os
-import subprocess
-import tempfile
 import time
 
 from switchit.contracts import require
@@ -129,42 +126,6 @@ class ProviderRuntime(RuntimeAdapter):
             final[key] = sum(values) if all(v is not None for v in values) else None
         final['attempts'] = len(results)
         return final
-
-
-class CommandRuntime(RuntimeAdapter):
-    """Opt-in JSON subprocess bridge for a caller-supplied agent wrapper.
-
-    The subprocess receives {step, inputs, context} on stdin and returns one JSON
-    object on stdout. A temporary cwd is isolation for artifacts, NOT an OS sandbox.
-    No vendor CLI flags or undocumented APIs are guessed here.
-    """
-    step_kinds = frozenset({'model', 'tool', 'artifact', 'approval', 'handoff'})
-    executes_tools = True
-
-    def __init__(self, runtime_id, argv, *, version, allow_execution=False, remote=False,
-                 allow_remote=False, timeout=60, env=None, max_output_bytes=1_000_000, models=()):
-        require(allow_execution, 'command execution requires explicit opt-in')
-        require(not remote or allow_remote, 'remote runtime requires explicit opt-in')
-        require(isinstance(argv, list) and argv and all(isinstance(x, str) for x in argv), 'argv must be a nonempty string list')
-        require(timeout > 0 and max_output_bytes > 0, 'timeout/output limit must be positive')
-        self.runtime_id, self.argv, self.version = runtime_id, list(argv), version
-        self.remote, self.timeout, self.env, self.max_output_bytes = remote, timeout, dict(env or {}), max_output_bytes
-        self.models = frozenset(models)
-
-    def execute(self, step, inputs, context):
-        payload = json.dumps({'step': step, 'inputs': inputs, 'context': context}).encode()
-        environment = {'PATH': os.defpath, **self.env}
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            completed = subprocess.run(self.argv, input=payload, stdout=out, stderr=err,
-                                       cwd=context['workspace'], env=environment,
-                                       timeout=min(self.timeout, context.get('remaining_seconds', self.timeout)), check=False)
-            require(completed.returncode == 0, f'agent wrapper exited with status {completed.returncode}')
-            size = out.tell()
-            require(size <= self.max_output_bytes, 'agent wrapper exceeded output limit')
-            out.seek(0)
-            result = json.loads(out.read())
-            require(isinstance(result, dict), 'agent wrapper output must be a JSON object')
-            return result
 
 
 class RuntimeRegistry:

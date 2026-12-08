@@ -1,9 +1,6 @@
 """Immutable, content-addressed harness recipes with pinned runtime versions."""
 from copy import deepcopy
-from pathlib import Path
-import json
 from switchit.contracts import fingerprint, require, version
-from switchit.storage import atomic_write_json
 
 
 def validate_recipe(recipe):
@@ -27,24 +24,3 @@ def make_recipe(name, runtime, runtime_version, workflow_revision, allowed_tools
               'workflow_revision': workflow_revision, 'allowed_tools': list(allowed_tools), **deepcopy(options)}
     recipe['recipe_id'] = recipe_id(recipe)
     return validate_recipe(recipe)
-
-
-class RecipeRegistry:
-    def __init__(self, root):
-        self.root = Path(root)
-
-    def put(self, recipe):
-        validate_recipe(recipe)
-        path = self.root / (recipe['recipe_id'] + '.json')
-        if path.exists():
-            require(json.loads(path.read_text()) == recipe, 'immutable recipe collision')
-        else:
-            atomic_write_json(path, recipe)
-        return recipe['recipe_id']
-
-    def get(self, key):
-        require(len(key) == 64 and all(c in '0123456789abcdef' for c in key), 'invalid recipe ID')
-        recipe = json.loads((self.root / (key + '.json')).read_text())
-        validate_recipe(recipe)
-        require(recipe['recipe_id'] == key, 'registry content mismatch')
-        return recipe

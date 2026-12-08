@@ -3,10 +3,10 @@ from copy import deepcopy
 from itertools import zip_longest
 from statistics import mean
 from switchit.contracts import fingerprint, require, version
-from switchit.recipes import validate_recipe
-from switchit.workflow_builder import validate_workflow
-from switchit.workflow_evaluation import case_checks, evaluate_workflow
-from switchit.workflow_runner import run_workflow
+from switchit.switchup.recipes import validate_recipe
+from switchit.switchup.workflow_builder import validate_workflow
+from switchit.switchup.workflow_evaluation import case_checks, evaluate_workflow
+from switchit.switchup.workflow_runner import run_workflow
 
 
 def validate_suite(spec, suite, *, require_holdout=True):
@@ -116,44 +116,3 @@ def evaluate_candidates(spec, suite, recipes, runtimes, *, max_candidates=3, max
     experiment['trials_used'] = trials
     experiment['experiment_id'] = fingerprint(experiment)
     return experiment
-
-
-def propose_recipes(spec, baseline, variants, *, capabilities=None, limit=3):
-    """Compose a bounded set from explicit parameter variants, never changing checks.
-
-    Capabilities are keyed by runtime ID and supplied by the caller's registry.
-    Proposals are candidates only; they carry no claim of improved performance.
-    """
-    from switchit.recipes import recipe_id
-    validate_workflow(spec, require_reviewed=True)
-    validate_recipe(baseline)
-    require(isinstance(limit, int) and limit > 0, 'candidate limit must be positive')
-    require(baseline['workflow_revision'] == spec['revision'], 'baseline workflow revision mismatch')
-    candidates, rejected, seen = [], [], set()
-    for variant in [{}] + list(variants):
-        if len(candidates) >= limit:
-            break
-        try:
-            require(isinstance(variant, dict), 'variant must be an object')
-            require(set(variant) <= {'name', 'runtime', 'runtime_version', 'model', 'system_prompt', 'allowed_tools', 'config'},
-                    'variant attempts to modify protected recipe fields')
-            recipe = {**deepcopy(baseline), **deepcopy(variant)}
-            recipe['recipe_id'] = recipe_id(recipe)
-            validate_recipe(recipe)
-            require(set(recipe['allowed_tools']) <= set(spec['allowed_tools']), 'variant expands workflow permissions')
-            needed = {step['tool'] for step in spec['steps'] if step['kind'] == 'tool'}
-            require(needed <= set(recipe['allowed_tools']), 'variant omits required tools')
-            if capabilities is not None:
-                caps = capabilities.get(recipe['runtime'])
-                require(caps is not None, 'runtime capabilities unavailable')
-                require(caps['version'] == recipe['runtime_version'], 'runtime version mismatch')
-                require({s['kind'] for s in spec['steps']} <= set(caps['step_kinds']), 'runtime lacks workflow capabilities')
-                if recipe.get('model'):
-                    require(recipe['model'] in caps['models'], 'model unsupported by runtime')
-            if recipe['recipe_id'] not in seen:
-                candidates.append(recipe)
-                seen.add(recipe['recipe_id'])
-        except ValueError as error:
-            rejected.append({'variant': deepcopy(variant), 'reason': str(error)})
-    return {'recipe_proposals_version': 1, 'workflow_revision': spec['revision'],
-            'candidates': candidates, 'rejected': rejected}

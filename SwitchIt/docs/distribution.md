@@ -4,11 +4,10 @@ SwitchIt has one Python execution engine and separate delivery surfaces. The Nod
 
 | Artifact | Source | Responsibility | Runtime requirements |
 | --- | --- | --- | --- |
-| Python harness | `pyproject.toml`, `switchit/` | Canonical import, workflow, execution, evaluation and CLI code | Python 3.10+; optional extras for selected providers/formats |
+| Python harness | `pyproject.toml`, `switchit/` | Import, trajectories, replay, evaluation and CLI code | Python 3.10+; optional extras for selected providers/formats |
 | Node launcher | `harness-js/` (`switchit-harness`) | Forward `switchit` to the installed Python engine | Node 20+, separately installed Python engine |
 | Companion skill installer | `npm/` (`switchit-skill`) | Copy the bundled general SwitchIt skill into a supported agent's skill directory | Node 18+; engine installed separately |
-| Canonical companion skill | `skills/switchit/SKILL.md` | Guide discovery, workflow review and verification | A compatible host agent and harness access |
-| Exported workflow skill | `workflow export-skill` output | Package one reviewed workflow's instructions/artifacts | Requirements declared by that workflow |
+| Canonical companion skill | `skills/switchit/SKILL.md` | Guide import, trajectories, replay and verification | A compatible host agent and harness access |
 
 The static `marketing-next/` site is a separate marketing distribution. A successful marketing deployment is not evidence that a workflow execution service is running.
 
@@ -44,12 +43,12 @@ Without `--dest`, both retain the existing default `~/.agents/skills/switchit`. 
 The synchronized skill documents these engine interfaces:
 
 ```sh
-python3 -m switchit.cli workflow build --events events.json --output ./build
-python3 -m switchit.cli workflow run --workflow workflow.json --case case.json --output run.json --runtime fixture
-python3 -m switchit.cli workflow export-skill --workflow workflow.json --output ./exported-skill
+python3 -m switchit.cli import --agent codex=~/.codex/sessions --state-dir .switchit
+python3 -m switchit.cli trajectories --state-dir .switchit
+python3 -m switchit.cli run --demo --state-dir /tmp/switchit-demo
 ```
 
-Fixture execution is the documented default. Provider/command runtime details and authorization flags come from the engine's help output. The skill reuses existing session authorization rather than asking for it again, while respecting explicit no-push/no-publish instructions.
+Replay uses recorded fixtures by default. Live target details and authorization flags come from the engine's help output. The skill reuses existing session authorization rather than asking for it again, while respecting explicit no-push/no-publish instructions.
 
 ## Verification and release inputs
 

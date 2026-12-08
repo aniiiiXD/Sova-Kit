@@ -1,21 +1,16 @@
-from copy import deepcopy
-import json
-from pathlib import Path
-import sys
 import unittest
 
 from switchit.contracts import ContractError
-from switchit.runtime_adapters import CommandRuntime, FixtureRuntime, ProviderRuntime, RuntimeAdapter, RuntimeRegistry
-from switchit.recipes import make_recipe
-from switchit.workflow_builder import workflow_revision
-from switchit.workflow_evaluation import evaluate_workflow
-from switchit.workflow_runner import run_workflow
-from tests.workflow_support import pipeline
+from switchit.switchup.runtime_adapters import FixtureRuntime, ProviderRuntime
+from switchit.switchup.workflow_builder import workflow_revision
+from switchit.switchup.workflow_evaluation import evaluate_workflow
+from switchit.switchup.workflow_runner import run_workflow
+from tests.workflow_support import gate_fixture
 
 
 class WorkflowRuntimeTests(unittest.TestCase):
     def setUp(self):
-        _, _, _, self.spec, suite = pipeline()
+        self.spec, suite = gate_fixture()
         self.case = suite['cases'][0]
 
     def run_fixture(self, **options):
@@ -111,40 +106,9 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'fail')
 
 
-class CommandBridgeTests(unittest.TestCase):
-    def test_bridge_is_opt_in_and_unsupported_agents_are_explicit(self):
-        with self.assertRaises(ContractError):
-            CommandRuntime('codex', ['codex'], version='pinned')
-        registry = RuntimeRegistry()
-        recipe = make_recipe('test', 'devin', 'pinned', 'revision', [])
-        with self.assertRaisesRegex(ContractError, 'unsupported execution runtime'):
-            registry.create(recipe, {})
-
-    def test_json_bridge_uses_temporary_workspace(self):
-        import tempfile
-        with tempfile.TemporaryDirectory() as workspace:
-            script = 'import json,sys; x=json.load(sys.stdin); print(json.dumps({"text":x["inputs"]["task"]}))'
-            runtime = CommandRuntime('local-test', [sys.executable, '-c', script], version='1', allow_execution=True)
-            result = runtime.execute({'kind': 'model'}, {'task': 'hello'}, {'workspace': workspace})
-            self.assertEqual(result['text'], 'hello')
-
-    def test_bridge_timeout_and_output_bounds(self):
-        import tempfile
-        import subprocess
-        with tempfile.TemporaryDirectory() as workspace:
-            runtime = CommandRuntime('local-test', [sys.executable, '-c', 'import time; time.sleep(1)'],
-                                     version='1', allow_execution=True, timeout=0.05)
-            with self.assertRaises(subprocess.TimeoutExpired):
-                runtime.execute({}, {}, {'workspace': workspace})
-            runtime = CommandRuntime('local-test', [sys.executable, '-c', 'print("x"*100)'], version='1',
-                                     allow_execution=True, max_output_bytes=10)
-            with self.assertRaises(ContractError):
-                runtime.execute({}, {}, {'workspace': workspace})
-
-
 class ModelProposalTests(unittest.TestCase):
     def test_wrong_model_arguments_cannot_be_hidden_by_correct_fixture(self):
-        _, _, _, spec, suite = pipeline()
+        spec, suite = gate_fixture()
         case = suite['cases'][0]
         first_model = next(step['id'] for step in spec['steps'] if step['kind'] == 'model')
         case['step_outputs'][first_model]['tool_calls'] = [{'name': 'lookup', 'arguments': {'account': 'WRONG'}}]
@@ -154,7 +118,7 @@ class ModelProposalTests(unittest.TestCase):
         self.assertFalse(any(step['kind'] == 'tool' and step['status'] == 'completed' for step in run['steps']))
 
     def test_unconsumed_model_proposals_make_run_uncertain(self):
-        _, _, _, spec, suite = pipeline()
+        spec, suite = gate_fixture()
         case = suite['cases'][0]
         final_model = [step['id'] for step in spec['steps'] if step['kind'] == 'model'][-1]
         case['step_outputs'][final_model]['tool_calls'] = [{'name': 'lookup', 'arguments': {'account': 'A'}}]
@@ -181,7 +145,7 @@ class ProviderRecipeTests(unittest.TestCase):
 
 class StateCaptureTests(unittest.TestCase):
     def test_observed_state_can_be_evaluated_without_inference(self):
-        _, _, _, spec, suite = pipeline()
+        spec, suite = gate_fixture()
         case = suite['cases'][0]
         case['state_after'] = {'account': {'status': 'active'}}
         run = run_workflow(spec, case, FixtureRuntime(case))

@@ -17,8 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from switchit.contracts import require
 from switchit.data_paths import kit_data_dir
-from switchit.events import normalize_event
-from switchit.execution_graph import build_execution_graph
+from switchit.switchup.events import normalize_event, tool_pairs
 from switchit.storage import atomic_write_json, digest_file
 
 
@@ -219,8 +218,8 @@ def main():
         samples = list(pool.map(lambda case: collect_case(case, run, database, histories.get(case['call_id'], [])), selected))
     audits = [audit for audit, _ in samples]
     events = [event for _, trace in samples for event in trace]
-    graph = build_execution_graph(events)
-    require(not graph['issues'], 'collected trace graph has unresolved references')
+    _, issues = tool_pairs(events)
+    require(not issues, 'collected trace has unresolved tool references')
     atomic_write_json(args.output / 'events.json', {'events': events})
     atomic_write_json(args.output / 'outcomes.json', {'run': run, 'database_source': database, 'policy_source': policy_source,
                                                       'outcome_sql': OUTCOME_SQL, 'calls': calls, 'appointments': appointments,

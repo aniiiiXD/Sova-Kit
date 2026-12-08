@@ -1,14 +1,14 @@
 """Pin evidence, propose a prompt revision, replay it and verify promotion."""
 import json
 
-from switchit.composer import compare_trial, evaluate_candidates
+from switchit.switchup.composer import compare_trial, evaluate_candidates
 from switchit.contracts import fingerprint, require
-from switchit.promotions import validate_selection
-from switchit.recipes import make_recipe, validate_recipe
+from switchit.switchup.promotions import validate_selection
+from switchit.switchup.recipes import make_recipe, validate_recipe
 from switchit.redaction import redact_literal
-from switchit.runtime_adapters import ProviderRuntime, RuntimeRegistry
-from switchit.workflow_builder import validate_workflow
-from switchit.workflow_evaluation import case_checks, evaluate_workflow
+from switchit.switchup.runtime_adapters import ProviderRuntime, RuntimeRegistry
+from switchit.switchup.workflow_builder import validate_workflow
+from switchit.switchup.workflow_evaluation import case_checks, evaluate_workflow
 
 from .contracts import MAX_PROMPT_CHARS, connection_settings, live_timeout, model_adapter, replay_suite, scrub_evidence
 

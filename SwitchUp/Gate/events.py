@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from switchit.contracts import fingerprint, require, version
+from switchit.contracts import fingerprint, require
 from switchit.redaction import redact_value, redact_literal_value
 
 KINDS = {'user_input', 'model_call', 'tool_call', 'tool_result', 'artifact',
@@ -55,13 +55,6 @@ def normalize_event(raw: dict, source: dict | None = None) -> dict:
     return result
 
 
-def validate_event(event):
-    version(event, 'event_version')
-    normalized = normalize_event(event)
-    require(normalized == event, 'event is not canonical; normalize it before storing')
-    return event
-
-
 def events_from_calls(calls: list) -> list:
     """Bridge legacy calls to evidence events without fabricating causal edges."""
     events, seen_results = [], set()
@@ -108,3 +101,30 @@ def events_from_calls(calls: list) -> list:
                                                       if key in message} if message.get('tool_format') == 'custom' else {})},
                 'uncertainty': [] if tool_id else ['tool_call_identity_missing']}))
     return events
+
+
+def tool_pairs(events):
+    """Pair each tool call with its recorded result by tool_call_id within one trace.
+
+    Returns (pairs, issues): a pair is a call with exactly one result that did not
+    fail and was not truncated; every other call or result is an issue with a reason."""
+    calls, results = {}, {}
+    for event in events:
+        key = (event['trace_id'], event.get('tool_call_id'))
+        if event['kind'] == 'tool_call':
+            calls.setdefault(key, []).append(event)
+        elif event['kind'] == 'tool_result':
+            results.setdefault(key, []).append(event)
+    pairs, issues = [], []
+    for key, found in results.items():
+        if key[1] is None or len(calls.get(key, [])) != 1:
+            issues.extend({'event_id': e['event_id'], 'reason': 'result_without_one_call'} for e in found)
+    for key, found in calls.items():
+        matched = results.get(key, [])
+        if key[1] is None or len(found) != 1 or len(matched) != 1:
+            issues.extend({'event_id': e['event_id'], 'reason': 'missing_or_ambiguous_result'} for e in found)
+        elif matched[0]['payload'].get('error') or 'payload_truncated' in matched[0]['uncertainty']:
+            issues.append({'event_id': found[0]['event_id'], 'reason': 'failed_or_truncated_result'})
+        else:
+            pairs.append((found[0], matched[0]))
+    return pairs, issues

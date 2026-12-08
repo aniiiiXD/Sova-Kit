@@ -15,13 +15,13 @@ SWITCHUP_ROOT = Path(__file__).resolve().parents[1]
 SWITCHIT_ROOT = SWITCHUP_ROOT.parent / 'SwitchIt'
 sys.path.insert(0, str(SWITCHIT_ROOT))
 
-from switchit.composer import validate_suite
+from switchit.switchup.composer import validate_suite
 from switchit.contracts import require
 from switchit.data_paths import kit_data_dir, workspace_dir
-from switchit.promotions import validate_selection
+from switchit.switchup.promotions import validate_selection
 from switchit.switchup.loop import deep_dream_inputs
 from switchit.switchup.store import Workspace
-from switchit.workflow_builder import workflow_revision
+from switchit.switchup.workflow_builder import workflow_revision
 
 
 MODEL = 'Qwen/Qwen2.5-1.5B-Instruct'

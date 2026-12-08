@@ -6,10 +6,10 @@ import time
 
 from switchit.contracts import fingerprint, nonnegative, require, topological_order
 from switchit.redaction import redact_value
-from switchit.runtime_adapters import FixtureRuntime
-from switchit.tool_simulation import apply_tool_operation
-from switchit.workflow_builder import validate_workflow
-from switchit.workflow_evaluation import case_checks, lookup, lookup_observation
+from switchit.switchup.runtime_adapters import FixtureRuntime
+from switchit.switchup.tool_simulation import apply_tool_operation
+from switchit.switchup.workflow_builder import validate_workflow
+from switchit.switchup.workflow_evaluation import case_checks, lookup, lookup_observation
 
 
 def _path(root, relative):

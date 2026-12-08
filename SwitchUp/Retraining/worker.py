@@ -21,11 +21,11 @@ from huggingface_hub import snapshot_download
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from switchit.composer import compare_trial, evaluate_candidates
+from switchit.switchup.composer import compare_trial, evaluate_candidates
 from switchit.contracts import require
-from switchit.promotions import validate_selection
-from switchit.recipes import make_recipe
-from switchit.runtime_adapters import ProviderRuntime, RuntimeAdapter, RuntimeRegistry, model_request
+from switchit.switchup.promotions import validate_selection
+from switchit.switchup.recipes import make_recipe
+from switchit.switchup.runtime_adapters import ProviderRuntime, RuntimeAdapter, RuntimeRegistry, model_request
 
 
 TARGETS = ('q_proj', 'v_proj')

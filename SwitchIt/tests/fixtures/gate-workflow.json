@@ -1,0 +1,642 @@
+{
+ "suite": {
+  "cases": [
+   {
+    "case_id": "108b23b47ffaaccc8159e3da",
+    "checks": [
+     {
+      "type": "no_error"
+     },
+     {
+      "text": "active",
+      "type": "output_contains"
+     },
+     {
+      "calls": [
+       {
+        "arguments": {
+         "account": "A"
+        },
+        "name": "lookup"
+       }
+      ],
+      "type": "tool_sequence"
+     }
+    ],
+    "events": [
+     {
+      "agent_id": null,
+      "event_id": "trace-a-user",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 0,
+      "kind": "user_input",
+      "parent_agent_id": null,
+      "parent_id": null,
+      "parent_span_id": null,
+      "payload": {
+       "text": "Look up account status"
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-a",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": null,
+      "trace_id": "trace-a",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     },
+     {
+      "agent_id": null,
+      "event_id": "trace-a-model",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 1,
+      "kind": "model_call",
+      "parent_agent_id": null,
+      "parent_id": null,
+      "parent_span_id": null,
+      "payload": {
+       "response": {
+        "text": "Looking up account"
+       },
+       "usage": {
+        "basis": "recorded",
+        "input_tokens": 10,
+        "output_tokens": 2
+       }
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-a",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": null,
+      "trace_id": "trace-a",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     },
+     {
+      "agent_id": null,
+      "event_id": "trace-a-call",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 2,
+      "kind": "tool_call",
+      "parent_agent_id": null,
+      "parent_id": "trace-a-model",
+      "parent_span_id": null,
+      "payload": {
+       "arguments": {
+        "account": "A"
+       },
+       "name": "lookup"
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-a",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": "lookup-1",
+      "trace_id": "trace-a",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     },
+     {
+      "agent_id": null,
+      "event_id": "trace-a-result",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 3,
+      "kind": "tool_result",
+      "parent_agent_id": null,
+      "parent_id": null,
+      "parent_span_id": null,
+      "payload": {
+       "content": "active"
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-a",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": "lookup-1",
+      "trace_id": "trace-a",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     },
+     {
+      "agent_id": null,
+      "event_id": "trace-a-final",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 4,
+      "kind": "model_call",
+      "parent_agent_id": null,
+      "parent_id": null,
+      "parent_span_id": null,
+      "payload": {
+       "response": {
+        "text": "Account is active"
+       },
+       "usage": {
+        "basis": "recorded",
+        "input_tokens": 14,
+        "output_tokens": 4
+       }
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-a",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": null,
+      "trace_id": "trace-a",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     }
+    ],
+    "fixtures": {
+     "fixtures": [
+      {
+       "arguments": {
+        "account": "A"
+       },
+       "evidence": [
+        "trace-a-call",
+        "trace-a-result"
+       ],
+       "fixture_id": "7706f3c3ec9d313977087430",
+       "name": "lookup",
+       "occurrence": 0,
+       "result": "active",
+       "tool_call_id": "lookup-1",
+       "trace_id": "trace-a"
+      }
+     ],
+     "fixtures_version": 1,
+     "issues": []
+    },
+    "inputs": {
+     "task": "Look up account status"
+    },
+    "split": "train",
+    "split_group": "trace-a",
+    "step_outputs": {
+     "step_3853f7612d15": {
+      "cost": 0,
+      "text": "Looking up account",
+      "usage": {
+       "basis": "recorded",
+       "input_tokens": 10,
+       "output_tokens": 2
+      }
+     },
+     "step_50a305e51842": {
+      "cost": 0,
+      "text": "Account is active",
+      "usage": {
+       "basis": "recorded",
+       "input_tokens": 14,
+       "output_tokens": 4
+      }
+     }
+    },
+    "tags": [
+     "observed"
+    ],
+    "trace_id": "trace-a",
+    "workflow_id": "workflow_18986592d7705e81",
+    "workflow_revision": "726d5f5317c7e74c783ced283a542ccdd97e310c9fbabc8afba8496c6b785424"
+   },
+   {
+    "case_id": "8e12705c960bf78807dd01a7",
+    "checks": [
+     {
+      "type": "no_error"
+     },
+     {
+      "text": "active",
+      "type": "output_contains"
+     },
+     {
+      "calls": [
+       {
+        "arguments": {
+         "account": "A"
+        },
+        "name": "lookup"
+       }
+      ],
+      "type": "tool_sequence"
+     }
+    ],
+    "events": [
+     {
+      "agent_id": null,
+      "event_id": "trace-b-user",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 0,
+      "kind": "user_input",
+      "parent_agent_id": null,
+      "parent_id": null,
+      "parent_span_id": null,
+      "payload": {
+       "text": "Look up account status"
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-b",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": null,
+      "trace_id": "trace-b",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     },
+     {
+      "agent_id": null,
+      "event_id": "trace-b-model",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 1,
+      "kind": "model_call",
+      "parent_agent_id": null,
+      "parent_id": null,
+      "parent_span_id": null,
+      "payload": {
+       "response": {
+        "text": "Looking up account"
+       },
+       "usage": {
+        "basis": "recorded",
+        "input_tokens": 10,
+        "output_tokens": 2
+       }
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-b",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": null,
+      "trace_id": "trace-b",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     },
+     {
+      "agent_id": null,
+      "event_id": "trace-b-call",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 2,
+      "kind": "tool_call",
+      "parent_agent_id": null,
+      "parent_id": "trace-b-model",
+      "parent_span_id": null,
+      "payload": {
+       "arguments": {
+        "account": "A"
+       },
+       "name": "lookup"
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-b",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": "lookup-1",
+      "trace_id": "trace-b",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     },
+     {
+      "agent_id": null,
+      "event_id": "trace-b-result",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 3,
+      "kind": "tool_result",
+      "parent_agent_id": null,
+      "parent_id": null,
+      "parent_span_id": null,
+      "payload": {
+       "content": "active"
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-b",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": "lookup-1",
+      "trace_id": "trace-b",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     },
+     {
+      "agent_id": null,
+      "event_id": "trace-b-final",
+      "event_version": 1,
+      "evidence": "recorded",
+      "handoff_from": null,
+      "index": 4,
+      "kind": "model_call",
+      "parent_agent_id": null,
+      "parent_id": null,
+      "parent_span_id": null,
+      "payload": {
+       "response": {
+        "text": "Account is active"
+       },
+       "usage": {
+        "basis": "recorded",
+        "input_tokens": 14,
+        "output_tokens": 4
+       }
+      },
+      "record_id": null,
+      "retry_of": null,
+      "session_id": "trace-b",
+      "source": {
+       "importer": "synthetic",
+       "location": "fixture"
+      },
+      "span_id": null,
+      "timestamp": null,
+      "tool_call_id": null,
+      "trace_id": "trace-b",
+      "uncertainty": [
+       "timestamp_missing"
+      ]
+     }
+    ],
+    "fixtures": {
+     "fixtures": [
+      {
+       "arguments": {
+        "account": "A"
+       },
+       "evidence": [
+        "trace-b-call",
+        "trace-b-result"
+       ],
+       "fixture_id": "659e8e2bfc992f8409e2c9ef",
+       "name": "lookup",
+       "occurrence": 0,
+       "result": "active",
+       "tool_call_id": "lookup-1",
+       "trace_id": "trace-b"
+      }
+     ],
+     "fixtures_version": 1,
+     "issues": []
+    },
+    "inputs": {
+     "task": "Look up account status"
+    },
+    "split": "holdout",
+    "split_group": "trace-b",
+    "step_outputs": {
+     "step_3853f7612d15": {
+      "cost": 0,
+      "text": "Looking up account",
+      "usage": {
+       "basis": "recorded",
+       "input_tokens": 10,
+       "output_tokens": 2
+      }
+     },
+     "step_50a305e51842": {
+      "cost": 0,
+      "text": "Account is active",
+      "usage": {
+       "basis": "recorded",
+       "input_tokens": 14,
+       "output_tokens": 4
+      }
+     }
+    },
+    "tags": [
+     "observed"
+    ],
+    "trace_id": "trace-b",
+    "workflow_id": "workflow_18986592d7705e81",
+    "workflow_revision": "726d5f5317c7e74c783ced283a542ccdd97e310c9fbabc8afba8496c6b785424"
+   }
+  ],
+  "excluded_metadata_segments": [],
+  "uncertainty": [
+   "discovery_used_source_corpus"
+  ],
+  "workflow_cases_version": 1,
+  "workflow_revision": "726d5f5317c7e74c783ced283a542ccdd97e310c9fbabc8afba8496c6b785424"
+ },
+ "workflow": {
+  "allowed_tools": [
+   "lookup"
+  ],
+  "dependencies": {
+   "dependencies": [
+    {
+     "confidence": "recorded",
+     "evidence": [
+      "trace-a-call"
+     ],
+     "kind": "tool",
+     "value": "lookup"
+    }
+   ],
+   "manifest_version": 1,
+   "unknown": [
+    "environment_requirements_unobserved",
+    "permission_requirements_unobserved",
+    "service_requirements_unobserved",
+    "skill_requirements_unobserved"
+   ]
+  },
+  "dependency_evidence": [
+   {
+    "event_path": [
+     "trace-a-model",
+     "trace-a-call"
+    ],
+    "evidence": "inferred",
+    "relation": "sequence",
+    "source": "step_3853f7612d15",
+    "target": "step_16eb88195537"
+   },
+   {
+    "event_path": [
+     "trace-a-call",
+     "trace-a-result",
+     "trace-a-final"
+    ],
+    "evidence": "inferred",
+    "relation": "via_events",
+    "source": "step_16eb88195537",
+    "target": "step_50a305e51842"
+   }
+  ],
+  "evidence": [
+   "trace-a-user",
+   "trace-a-model",
+   "trace-a-call",
+   "trace-a-result",
+   "trace-a-final"
+  ],
+  "graph_issues": [],
+  "inputs": {
+   "task": {
+    "description": "Task for this recorded workflow; review tool bindings before reuse.",
+    "type": "string"
+   }
+  },
+  "name": "Look up account status",
+  "observed_variants": [
+   [
+    "lookup"
+   ]
+  ],
+  "outputs": [],
+  "reviewed_by": "fixture-owner",
+  "revision": "726d5f5317c7e74c783ced283a542ccdd97e310c9fbabc8afba8496c6b785424",
+  "source_segment": "e0d8ac514278409e0fda746e",
+  "status": "reviewed",
+  "steps": [
+   {
+    "depends_on": [],
+    "evidence": [
+     "trace-a-model"
+    ],
+    "id": "step_3853f7612d15",
+    "kind": "model",
+    "request": {
+     "messages": [
+      {
+       "content": {
+        "$ref": "inputs.task"
+       },
+       "role": "user"
+      }
+     ]
+    },
+    "when": null
+   },
+   {
+    "arguments": {
+     "account": "A"
+    },
+    "depends_on": [
+     "step_3853f7612d15"
+    ],
+    "evidence": [
+     "trace-a-call"
+    ],
+    "id": "step_16eb88195537",
+    "kind": "tool",
+    "tool": "lookup",
+    "when": null
+   },
+   {
+    "depends_on": [
+     "step_16eb88195537"
+    ],
+    "evidence": [
+     "trace-a-final"
+    ],
+    "id": "step_50a305e51842",
+    "kind": "model",
+    "request": {
+     "messages": [
+      {
+       "content": {
+        "$ref": "inputs.task"
+       },
+       "role": "user"
+      }
+     ]
+    },
+    "when": null
+   }
+  ],
+  "success_checks": [
+   {
+    "type": "no_error"
+   },
+   {
+    "text": "active",
+    "type": "output_contains"
+   },
+   {
+    "calls": [
+     {
+      "arguments": {
+       "account": "A"
+      },
+      "name": "lookup"
+     }
+    ],
+    "type": "tool_sequence"
+   }
+  ],
+  "uncertainty": [],
+  "workflow_id": "workflow_18986592d7705e81",
+  "workflow_version": 1
+ }
+}

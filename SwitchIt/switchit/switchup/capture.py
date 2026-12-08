@@ -3,7 +3,7 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 
 from switchit.contracts import ContractError, fingerprint, require
-from switchit.runtime_adapters import model_request
+from switchit.switchup.runtime_adapters import model_request
 
 from .contracts import MAX_CASES, live_timeout, model_adapter, model_input, record_id, scrub_evidence
 from .store import capture_event

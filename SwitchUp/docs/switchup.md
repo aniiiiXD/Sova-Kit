@@ -24,7 +24,7 @@ A new chat project takes an explicit, reviewed `checks.json` array. For a suppor
 switchup improve init --project support --connection target.json --checks checks.json --reviewer USER --prompt instructions.txt
 ```
 
-To start with a reviewed, multi-step SwitchIt workflow, supply `--workflow WORKFLOW.json --cases CASES.json` in place of `--checks` and `--reviewer`. Bind model requests and tool arguments to the case inputs or prior steps so the replay uses each case’s actual inputs. See [the workflow quickstart](../../SwitchIt/docs/workflow-quickstart.md).
+To start with a reviewed, multi-step SwitchIt workflow, supply `--workflow WORKFLOW.json --cases CASES.json` in place of `--checks` and `--reviewer`. Bind model requests and tool arguments to the case inputs or prior steps so the replay uses each case’s actual inputs. See [the gate](gate.md) for the workflow and suite format.
 
 ## Capture requests and corrections
 

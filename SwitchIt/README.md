@@ -7,17 +7,17 @@ SwitchIt is Sova-Kit's trace module. Follow an agent run from the original reque
 ## Use cases
 
 - **Investigate a missed appointment.** A published TradesBench run accepted a booking that later ended in a company no-show. The call and appointment IDs connect the booking receipt to the final simulator state. [Published run](https://huggingface.co/datasets/adityabressl/trades-bench/tree/0c3983bb519c9885a63f3085818ca516e3ec2067/runs/seed5/gpt-6.1-sol-xhigh-a2)
-- **Prepare a provider switch.** Import a representative workflow, inspect its tool dependencies, and write checks for the outcomes the new provider needs to preserve. [Workflow quickstart](docs/workflow-quickstart.md)
+- **Prepare a provider switch.** Import representative sessions, select cases, and write checks for the outcomes the new provider needs to preserve. [Module map](docs/module-map.md)
 
 ## Review a trace
 
-Start with a canonical events file or a supported agent export. SwitchIt shows recorded tool relationships and flags links inferred from order. Keep trace and event IDs when passing reviewed evidence to SwitchUp. [Evidence contracts](docs/module-contracts.md) · [SwitchUp](../SwitchUp/README.md)
+Start with a supported agent export or trace file. `switchit trajectories` lays each trace out in order: the request, each reply and tool call, and the tool result that came back. Keep trace IDs when passing reviewed evidence to SwitchUp. [Module map](docs/module-map.md) · [SwitchUp](../SwitchUp/README.md)
 
 ## Migration and replay
 
 Use `switchup improve` to operate a SwitchUp project. [SwitchUp guide](../SwitchUp/docs/switchup.md)
 
-**Codex, Claude Code, Devin, Grok, and Muse remain the agents SwitchIt helps you move between: it captures workflows from their sessions, maps dependencies, and tests whether another agent can reproduce the required outcomes; the dynamic harness would adapt tools, context, and execution settings to make that transition work, wherever each agent’s APIs allow.**
+**Codex, Claude Code, OpenCode, Cursor, Grok, and Muse are the agents SwitchIt reads: it captures their sessions, lays them out as trajectories, and tests whether another agent or provider can reproduce the required outcomes.**
 
 SwitchIt! helps teams move AI workflows from one provider to another with evidence that the important behavior survives the move.
 
@@ -27,9 +27,7 @@ The companion skill guides an agent through reviewing the evidence, resolving am
 
 First milestone — shipped in `switchit/`: JSON/JSONL, OTLP, Langfuse-style, and Parquet importers; one recorded baseline adapter; mock and live (OpenAI-compatible, Anthropic, Bedrock Converse) target adapters; and a complete offline replay loop with JSON + HTML reports on synthetic traces.
 
-For module ownership and the independently testable workflow APIs, see the [module map](docs/module-map.md) and [module contracts](docs/module-contracts.md). The new modules are connected through `workflow`, `sources`, and `harness` CLI commands. The original replay commands remain available.
-
-See the [workflow quickstart](docs/workflow-quickstart.md) for trace discovery, reviewed execution, exported skills, and recipe comparison.
+For module ownership, see the [module map](docs/module-map.md). SwitchIt is one pipeline over one data model, the call. The replay gate SwitchUp uses before activating a change lives in SwitchUp: see [the gate](../SwitchUp/docs/gate.md).
 
 Version 0.2.0 includes the modular workflow engine and the Python-backed npm launcher. See [release notes](docs/releases/0.2.0.md) for the npm migration and verification boundaries.
 
