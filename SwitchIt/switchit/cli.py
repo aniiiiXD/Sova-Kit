@@ -513,6 +513,8 @@ def build_parser() -> argparse.ArgumentParser:
     from .source_commands import register as register_sources
     from .harness_commands import register as register_harness
     from .switchup.commands import register as register_switchup
+    from .proxy import register as register_proxy
+    register_proxy(subparsers)
     register_sources(subparsers)
     register_harness(subparsers)
     register_switchup(subparsers)

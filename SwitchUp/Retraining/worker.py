@@ -1,4 +1,9 @@
-"""Train and replay a small LoRA adapter on one SageMaker instance."""
+"""Train and replay a small LoRA adapter on one SageMaker instance.
+
+main() is the SageMaker entrypoint. run() holds everything after the checkpoint
+loads and takes its paths and model as arguments, so a Daydream can rehearse a
+staged bundle on a CPU with a small model.
+"""
 from pathlib import Path
 import hashlib
 import json
@@ -8,8 +13,6 @@ import sys
 
 INPUT = Path('/opt/ml/input/data/payload')
 OUTPUT = Path('/opt/ml/model')
-if not INPUT.is_dir() or not Path('/opt/ml/input/config/resourceconfig.json').is_file():
-    raise SystemExit('Run the weights pilot as a SageMaker training job.')
 
 sys.path.insert(0, str(INPUT / 'switchit.zip'))
 
@@ -91,12 +94,12 @@ def train(model, tokenizer, rows, config):
         for start in range(0, len(encoded), config['batch_size']):
             batch = encoded[start:start + config['batch_size']]
             width = max(len(ids) for ids, _ in batch)
-            inputs = torch.full((len(batch), width), tokenizer.pad_token_id, dtype=torch.long, device='cuda')
+            inputs = torch.full((len(batch), width), tokenizer.pad_token_id, dtype=torch.long, device=model.device)
             attention = torch.zeros_like(inputs)
             labels = torch.full_like(inputs, -100)
             for index, (ids, targets) in enumerate(batch):
-                inputs[index, :len(ids)] = torch.tensor(ids, device='cuda')
-                labels[index, :len(ids)] = torch.tensor(targets, device='cuda')
+                inputs[index, :len(ids)] = torch.tensor(ids, device=model.device)
+                labels[index, :len(ids)] = torch.tensor(targets, device=model.device)
                 attention[index, :len(ids)] = 1
             optimizer.zero_grad(set_to_none=True)
             loss = model(input_ids=inputs, attention_mask=attention, labels=labels, use_cache=False).loss
@@ -136,14 +139,14 @@ def load_reference(adapters, path):
         adapter.reference = (adapter.lora_A.weight.detach().clone(), adapter.lora_B.weight.detach().clone())
 
 
-def save_adapter(adapters, config):
+def save_adapter(adapters, config, output):
     destinations = adapter_weights(adapters)
     tensors = {key: value.detach().cpu().contiguous() for key, value in destinations.items()}
     if not any(torch.count_nonzero(value).item() for key, value in tensors.items() if '.lora_B.' in key):
         raise ValueError('adapter updates are all zero')
-    adapter_path = OUTPUT / 'adapter_model.safetensors'
+    adapter_path = output / 'adapter_model.safetensors'
     save_file(tensors, adapter_path, metadata={'format': 'pt'})
-    _write(OUTPUT / 'adapter_config.json', {
+    _write(output / 'adapter_config.json', {
         'base_model_name_or_path': config['model'], 'revision': config['revision'],
         'peft_type': 'LORA', 'task_type': 'CAUSAL_LM', 'target_modules': list(TARGETS),
         'r': config['rank'], 'lora_alpha': config['alpha'], 'lora_dropout': 0.0,
@@ -174,7 +177,7 @@ class ReplayRuntime(RuntimeAdapter):
             adapter.enabled = self.use_adapter
         request = model_request(step['request'], {**context['recipe'], 'config': {}})
         ids = _prompt_ids(self.tokenizer, request['messages'])
-        tokens = torch.tensor([ids], device='cuda')
+        tokens = torch.tensor([ids], device=self.model.device)
         with torch.inference_mode():
             output = self.model.generate(input_ids=tokens, attention_mask=torch.ones_like(tokens), do_sample=False,
                                          max_new_tokens=8, pad_token_id=self.tokenizer.pad_token_id)
@@ -233,24 +236,16 @@ def replay(model, tokenizer, adapters, workflow, suite, config, adapter_digest):
     return experiment, report
 
 
-def main():
-    if not torch.cuda.is_available():
-        raise ValueError('a CUDA instance is required')
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    config = json.loads((INPUT / 'manifest.json').read_text())
+def verify_inputs(config, source):
     for name, expected in config['files'].items():
-        actual = hashlib.sha256((INPUT / name).read_bytes()).hexdigest()
+        actual = hashlib.sha256((source / name).read_bytes()).hexdigest()
         if actual != expected:
             raise ValueError(f'pilot input changed: {name}')
-    torch.manual_seed(config['seed'])
-    torch.cuda.manual_seed_all(config['seed'])
-    checkpoint = snapshot_download(config['model'], revision=config['revision'],
-                                   allow_patterns=['*.json', '*.safetensors', 'merges.txt', '*.jinja'])
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True, trust_remote_code=False)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token = tokenizer.eos_token
-    model = AutoModelForCausalLM.from_pretrained(checkpoint, torch_dtype=torch.bfloat16,
-                                                local_files_only=True, trust_remote_code=False).to('cuda')
+
+
+def run(model, tokenizer, config, source, output):
+    """Train the adapter, replay it against the cycle-start weights and write the artifacts."""
+    output.mkdir(parents=True, exist_ok=True)
     adapters = install_adapters(model, config['rank'], config['alpha'])
     frozen_versions = {name: p._version for name, p in model.named_parameters() if not p.requires_grad}
     method = config.get('training_method', 'supervised-lora')
@@ -260,30 +255,51 @@ def main():
         if config.get('parent_adapter_sha256'):
             require(config['parent_adapter_sha256'] == config['files']['parent-adapter.safetensors'],
                     'parent adapter digest differs from the staged file')
-            load_reference(adapters, INPUT / 'parent-adapter.safetensors')
+            load_reference(adapters, source / 'parent-adapter.safetensors')
         model.eval()
-        sources = json.loads((INPUT / 'lessons.json').read_text())
+        sources = json.loads((source / 'lessons.json').read_text())
         practice = practice_cases(model, tokenizer, adapters, sources, config)
-        _write(OUTPUT / 'practice.json', practice)
+        _write(output / 'practice.json', practice)
         losses, row_count = distill(model, tokenizer, adapters, practice, config)
     elif method == 'supervised-lora':
-        rows = json.loads((INPUT / 'training.json').read_text())
+        rows = json.loads((source / 'training.json').read_text())
         losses, row_count = train(model, tokenizer, rows, config), len(rows)
     else:
         raise ValueError(f'unsupported checkpoint training method: {method}')
     if frozen_versions != {name: p._version for name, p in model.named_parameters() if not p.requires_grad}:
         raise ValueError('the base model changed during adapter training')
-    adapter_digest = save_adapter(adapters, config)
-    workflow = json.loads((INPUT / 'workflow.json').read_text())
-    suite = json.loads((INPUT / 'suite.json').read_text())
+    adapter_digest = save_adapter(adapters, config, output)
+    workflow = json.loads((source / 'workflow.json').read_text())
+    suite = json.loads((source / 'suite.json').read_text())
     experiment, report = replay(model, tokenizer, adapters, workflow, suite, config, adapter_digest)
     report.update(model=config['model'], revision=config['revision'], adapter_sha256=adapter_digest,
                   training_method=method, training_rows=row_count, epoch_losses=losses,
                   trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),
-                  peak_gpu_bytes=torch.cuda.max_memory_allocated(), experiment_id=experiment['experiment_id'])
-    _write(OUTPUT / 'experiment.json', experiment)
-    _write(OUTPUT / 'manifest.json', config)
-    _write(OUTPUT / 'report.json', report)
+                  peak_gpu_bytes=torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0,
+                  experiment_id=experiment['experiment_id'])
+    _write(output / 'experiment.json', experiment)
+    _write(output / 'manifest.json', config)
+    _write(output / 'report.json', report)
+    return report
+
+
+def main():
+    if not INPUT.is_dir() or not Path('/opt/ml/input/config/resourceconfig.json').is_file():
+        raise SystemExit('Run the weights pilot as a SageMaker training job.')
+    if not torch.cuda.is_available():
+        raise ValueError('a CUDA instance is required')
+    config = json.loads((INPUT / 'manifest.json').read_text())
+    verify_inputs(config, INPUT)
+    torch.manual_seed(config['seed'])
+    torch.cuda.manual_seed_all(config['seed'])
+    checkpoint = snapshot_download(config['model'], revision=config['revision'],
+                                   allow_patterns=['*.json', '*.safetensors', 'merges.txt', '*.jinja'])
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True, trust_remote_code=False)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model = AutoModelForCausalLM.from_pretrained(checkpoint, torch_dtype=torch.bfloat16,
+                                                local_files_only=True, trust_remote_code=False).to('cuda')
+    report = run(model, tokenizer, config, INPUT, OUTPUT)
     print(json.dumps(report, sort_keys=True), flush=True)
 
 

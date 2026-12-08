@@ -12,10 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class PackagingTests(unittest.TestCase):
     def test_packaged_skills_match_canonical_source(self):
-        canonical = (ROOT / 'skills/switchit/SKILL.md').read_bytes()
-        for relative in ('npm/skills/switchit/SKILL.md', 'harness-js/skills/switchit/SKILL.md'):
-            with self.subTest(path=relative):
-                self.assertEqual((ROOT / relative).read_bytes(), canonical)
+        for skill in ('switchit', 'perch', 'pellet'):
+            canonical = (ROOT / f'skills/{skill}/SKILL.md').read_bytes()
+            for package in ('npm', 'harness-js'):
+                relative = f'{package}/skills/{skill}/SKILL.md'
+                with self.subTest(path=relative):
+                    self.assertEqual((ROOT / relative).read_bytes(), canonical)
 
     @unittest.skipUnless(shutil.which('sh'), 'shell installer requires a POSIX shell')
     def test_shell_installer_uses_explicit_isolated_destination(self):

@@ -1,4 +1,4 @@
-# SwitchUp
+<h1><img src="docs/banner.svg" alt="SwitchUp" width="100%"></h1>
 
 SwitchUp is Sova-Kit's improvement module. Start with a reviewed correction, then compare the active and proposed behavior on the same cases. An instruction change becomes eligible for activation after it repairs an observed failure and passes every required check. [SwitchUp guide](docs/switchup.md)
 

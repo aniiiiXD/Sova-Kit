@@ -1,4 +1,4 @@
-# Video Harness
+<h1><img src="docs/banner.svg" alt="Video Harness" width="100%"></h1>
 
 Video Harness is Sova-Kit's toolkit for editable product journeys, wireframe walkthroughs and launch films. Bring a product brief, design files, brand and assets, then work with your preferred agent to build and revise the film. MCP exposes the same tools over local stdio or authenticated HTTP.
 
@@ -59,6 +59,7 @@ See the video guide for examples, the full editing workflow, font ideas, and the
 | Footage cleanup | `vh silences` and `vh cut` remove pauses into a new file. `vh captions` builds speech-timed captions, re-timed onto the cut clip from a Whisper-style transcript. `vh transcribe` uses MLX Whisper when installed |
 | Visual review | Motion Review skill and JPEG frames from the exported cut over CLI or MCP. `vh slideshow` renders a continuity contact sheet and clickable slideshow of every scene's start, middle and end |
 | LTX footage | [Direct, import, and review shots](skills/ltx-footage/SKILL.md) using an available LTX runner |
+| Hoot | [A 30-second film of what every Orca terminal is doing](skills/hoot/SKILL.md) and what needs you, made from a read-only look at the terminals |
 | Narration | Smallest.ai Pro voices, prepared generation plans, persisted receipts and independent voice cues |
 | Suno | Official MCP setup plus a host adapter; sign-in and live tool mapping remain separate |
 

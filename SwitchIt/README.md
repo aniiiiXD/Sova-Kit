@@ -1,4 +1,4 @@
-# SwitchIt
+<h1><img src="docs/banner.svg" alt="SwitchIt" width="100%"></h1>
 
 SwitchIt is Sova-Kit's trace module. Follow an agent run from the original request through its decisions, tool receipts, and eventual outcome. Review the source evidence before deciding what to replay or improve. [Trace collectors](Traces/README.md)
 

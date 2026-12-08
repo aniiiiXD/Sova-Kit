@@ -33,7 +33,9 @@ def select_weights(adapters, mode):
 
 def generate(model, tokenizer, prefix, max_tokens, *, sample=False):
     tokens = torch.tensor([prefix], device=model.device)
-    settings = {'temperature': 1.0, 'top_k': 0, 'top_p': 1.0} if sample else {}
+    # A rollout must come from the student's own distribution, so every default the checkpoint
+    # ships in generation_config.json is neutralised. Qwen's sets repetition_penalty to 1.1.
+    settings = {'temperature': 1.0, 'top_k': 0, 'top_p': 1.0, 'repetition_penalty': 1.0} if sample else {}
     with torch.no_grad():
         output = model.generate(input_ids=tokens, attention_mask=torch.ones_like(tokens), do_sample=sample,
                                 max_new_tokens=max_tokens, pad_token_id=tokenizer.pad_token_id, **settings)

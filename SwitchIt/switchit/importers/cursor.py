@@ -6,7 +6,7 @@ from pathlib import Path
 import json
 import sqlite3
 
-from switchit.importers.common import _content_text, _safe_json
+from switchit.importers.common import _content_text, _safe_json, _sqlite_snapshot
 
 
 def import_cursor(path) -> list:
@@ -23,10 +23,15 @@ def import_cursor(path) -> list:
         return []
     chat_id = store_db.parent.name
     trace_id = f"cursor:{chat_id}"
+    with _sqlite_snapshot(store_db) as connection:
+        return _read_blobs(connection, chat_id, trace_id)
+
+
+def _read_blobs(connection, chat_id, trace_id) -> list:
     raw_calls = []
     system_text = None
     index = 0
-    connection = sqlite3.connect(f"file:{store_db}?mode=ro", uri=True)
+    seen_ids = set()
     try:
         rows = connection.execute("SELECT data FROM blobs ORDER BY rowid")
         for (blob,) in rows:
@@ -47,10 +52,18 @@ def import_cursor(path) -> list:
                 if system_text:
                     request_messages.append({"role": "system", "content": system_text})
                     system_text = None  # attach once, to the first assistant call
+                # Cursor message ids can repeat inside one chat (every reply "1"),
+                # so a repeated id falls back to the reply's position.
+                message_id = message.get("id")
+                if message_id and message_id not in seen_ids:
+                    seen_ids.add(message_id)
+                    call_id = f"{chat_id}:{message_id}"
+                else:
+                    call_id = f"{chat_id}:assistant:{index}"
                 raw_calls.append(
                     {
                         "trace_id": trace_id,
-                        "call_id": message.get("id") or f"{chat_id}:assistant:{index}",
+                        "call_id": call_id,
                         "session_id": chat_id,
                         "call_index": index,
                         "provider": "cursor",
@@ -84,8 +97,6 @@ def import_cursor(path) -> list:
                     index += 1
     except sqlite3.Error:
         return raw_calls
-    finally:
-        connection.close()
     return raw_calls
 
 

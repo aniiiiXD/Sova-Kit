@@ -11,14 +11,30 @@ _VSCODE_GLOBAL_STORAGE_CANDIDATES = [
 ]
 
 
+_CLAUDE_DESKTOP = Path.home() / "Library" / "Application Support" / "Claude"
+_CURSOR_EDITOR_DBS = [
+    Path.home() / "Library" / "Application Support" / "Cursor" / "User" / "globalStorage" / "state.vscdb",
+    Path.home() / ".config" / "Cursor" / "User" / "globalStorage" / "state.vscdb",
+]
+
+
 AGENT_DEFAULTS = {
     "codex": [Path.home() / ".codex" / "sessions"],
-    "claude-code": [Path.home() / ".claude" / "projects"],
+    "claude-code": [
+        Path.home() / ".claude" / "projects",
+        # Claude desktop runs Claude Code in local agent mode with its own
+        # config folder per session: .../local_<id>/.claude/projects/...
+        _CLAUDE_DESKTOP / "local-agent-mode-sessions",
+    ],
     "opencode": [
         Path.home() / ".local" / "share" / "opencode" / "opencode.db",
         Path.home() / ".local" / "share" / "opencode" / "storage",
+        # Hyde OpenCode is OpenCode with its own data folder.
+        Path.home() / ".hyde-opencode" / "data" / "opencode" / "opencode.db",
     ],
     "cursor": [Path.home() / ".cursor" / "chats"],
+    "cursor-editor": _CURSOR_EDITOR_DBS,
+    "openclaw": [Path.home() / ".openclaw" / "agents"],
     "cline": _VSCODE_GLOBAL_STORAGE_CANDIDATES,
     "gemini-cli": [Path.home() / ".gemini" / "tmp"],
     "copilot-cli": [Path.home() / ".copilot" / "session-state"],
@@ -41,8 +57,8 @@ def discover_agent_sessions(kinds=None, limit: int = 200, *, defaults=None) -> l
         for base in defaults.get(kind, []):
             if not base.exists():
                 continue
-            if kind == "opencode":
-                if base.suffix == ".db":
+            if kind in ("opencode", "cursor-editor"):
+                if base.is_file():
                     sessions.append({"agent": kind, "path": str(base)})
                 continue
             if kind == "cursor":
@@ -52,7 +68,11 @@ def discover_agent_sessions(kinds=None, limit: int = 200, *, defaults=None) -> l
                 )
             elif kind == "claude-code":
                 files = [p for p in base.glob("**/*.jsonl")
-                         if not p.name.startswith("skill-")]
+                         if not p.name.startswith("skill-")
+                         # in a desktop session folder only .claude/projects holds
+                         # transcripts; audit.jsonl beside it repeats them
+                         and (base.name != "local-agent-mode-sessions"
+                              or "/.claude/projects/" in p.as_posix())]
             elif kind == "codex":
                 files = sorted(
                     (p for p in base.glob("**/*.jsonl*") if p.suffix in (".jsonl", ".zst")),
@@ -66,6 +86,11 @@ def discover_agent_sessions(kinds=None, limit: int = 200, *, defaults=None) -> l
                                key=lambda p: p.stat().st_mtime, reverse=True)
             elif kind == "muse":
                 files = sorted(base.glob("**/session.jsonl"),
+                               key=lambda p: p.stat().st_mtime, reverse=True)
+            elif kind == "openclaw":
+                # <agent>/sessions/<id>.jsonl, and <id>.jsonl.reset.<time> for reset sessions
+                files = sorted((p for p in base.glob("*/sessions/*.jsonl*")
+                                if p.name.endswith(".jsonl") or ".jsonl.reset." in p.name),
                                key=lambda p: p.stat().st_mtime, reverse=True)
             elif kind == "grok-build":
                 files = sorted((d for d in base.glob("*/*") if d.is_dir() and ((d / "events.jsonl").exists() or (d / "chat_history.jsonl").exists())),

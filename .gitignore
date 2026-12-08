@@ -38,6 +38,15 @@ venv/
 /sova-cache-handoff/kv-cache-transfer/research/failure-analysis-v2-data.json
 /sova-cache-handoff/kv-cache-transfer/research/quality-continuation-missing.json
 
+# Films and generated data live in the sibling Sova-Kit-data/ — never commit them
+*.mp4
+*.mov
+*.webm
+*.m4a
+*.wav
+Sova-Kit-data/
+/temp/
+
 # Datasets and keys — never commit these
 *.parquet
 *.zip

@@ -20,6 +20,7 @@ def import_claude_code(path) -> list:
     session_id = Path(path).stem
     pending_tools = []  # tool_use proposals awaiting their results
     tools_by_id = {}
+    messages = {}  # reply id -> its call, to merge the lines of one reply
     last_time = None
     for line in _iter_jsonl(Path(path)):
         record_start = len(raw_calls)
@@ -27,6 +28,8 @@ def import_claude_code(path) -> list:
         if line_type not in ("user", "assistant"):
             continue
         session_id = line.get("sessionId") or session_id
+        # Subagent transcripts share the parent's sessionId; agentId tells them apart.
+        id_prefix = f"{session_id}:{line['agentId']}" if line.get("agentId") else session_id
         message = line.get("message") or {}
         role = message.get("role") or line_type
         timestamp = _parse_time(line.get("timestamp"))
@@ -44,12 +47,27 @@ def import_claude_code(path) -> list:
                 {"id": block.get("id"), "name": block.get("name", ""), "arguments": block.get("input") or {}}
                 for block in tool_blocks
             ]
-            pending_tools = [call["name"] for call in tool_calls if call["name"]]
             tools_by_id.update({call["id"]: call["name"] for call in tool_calls if call.get("id")})
+            usage = _usage_recorded(message.get("usage"))
+            message_id = message.get("id")
+            earlier = messages.get(message_id) if message_id else None
+            if earlier is not None:
+                # Claude Code writes one line per content block of a reply, each
+                # repeating the reply's id and usage. They are one model call.
+                response = earlier["response"]
+                if text:
+                    response["text"] = "\n".join(part for part in (response["text"], text) if part)
+                response["tool_calls"].extend(tool_calls)
+                response["finish_reason"] = message.get("stop_reason") or response["finish_reason"]
+                if usage is not None:
+                    earlier["usage"] = usage
+                pending_tools.extend(call["name"] for call in tool_calls if call["name"])
+                continue
+            pending_tools = [call["name"] for call in tool_calls if call["name"]]
             raw_calls.append(
                 {
                     "trace_id": f"claude-code:{session_id}",
-                    "call_id": message.get("id"),
+                    "call_id": message_id,
                     "session_id": session_id,
                     "call_index": len(raw_calls),
                     "provider": "anthropic",
@@ -62,9 +80,11 @@ def import_claude_code(path) -> list:
                     },
                     "latency_ms": int((timestamp - last_time) * 1000)
                     if timestamp and last_time and timestamp > last_time else None,
-                    "usage": _usage_recorded(message.get("usage")),
+                    "usage": usage,
                 }
             )
+            if message_id:
+                messages[message_id] = raw_calls[-1]
             last_time = timestamp or last_time
         elif role == "user":
             blocks = message.get("content")
@@ -74,7 +94,7 @@ def import_claude_code(path) -> list:
                         result_text = _content_text(block.get("content"))
                         if result_text:
                             raw_calls.append(_tool_result_call(
-                                f"claude-code:{session_id}", session_id, len(raw_calls),
+                                f"claude-code:{session_id}", id_prefix, len(raw_calls),
                                 tools_by_id.get(block.get("tool_use_id")) or (pending_tools.pop(0) if pending_tools else None), result_text,
                                 block.get("tool_use_id"),
                             ))
@@ -82,7 +102,7 @@ def import_claude_code(path) -> list:
                 raw_calls.append(
                     {
                         "trace_id": f"claude-code:{session_id}",
-                        "call_id": f"{session_id}:user:{len(raw_calls)}",
+                        "call_id": f"{id_prefix}:user:{len(raw_calls)}",
                         "session_id": session_id,
                         "call_index": len(raw_calls),
                         "provider": "anthropic",
@@ -93,4 +113,6 @@ def import_claude_code(path) -> list:
                     }
                 )
         attach_record_metadata(raw_calls[record_start:], line)
+        for call in raw_calls[record_start:]:
+            call["session_id"] = session_id
     return raw_calls

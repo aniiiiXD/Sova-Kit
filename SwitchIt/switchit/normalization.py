@@ -186,6 +186,10 @@ def make_call(raw: dict, importer: str, source_location: str) -> dict:
         },
         "source": {"importer": importer, "location": str(source_location)},
     }
+    raw_usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+    for key in ("cache_read_input_tokens", "cache_write_input_tokens"):
+        if _coerce_int(raw_usage.get(key)) is not None:
+            result["usage"][key] = _coerce_int(raw_usage[key])  # already inside input_tokens
     aliases = {"timestamp": ("timestamp", "start_time", "startTimeUnixNano"),
                "parent_id": ("parent_id", "parentId", "parentUuid"),
                "parent_span_id": ("parent_span_id", "parentSpanId"),

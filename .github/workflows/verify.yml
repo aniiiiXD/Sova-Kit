@@ -33,3 +33,42 @@ jobs:
         working-directory: SwitchIt/harness-js
       - run: npm test
         working-directory: SwitchIt/npm
+  daydream:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: SwitchIt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install . transformers==5.26.0 safetensors
+      # The Daydream tests skip themselves when these are missing, so fail here instead.
+      - run: python -c "import torch, transformers, safetensors"
+      - run: python -m unittest tests.test_deep_dream -v
+  cache-handoff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install ./sova-cache-handoff
+      - run: python -m sova_cache_handoff.demo
+      - run: python -m unittest discover -s tests -q
+        working-directory: sova-cache-handoff/kv-cache-transfer
+  video-harness:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: video-harness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - run: npm test

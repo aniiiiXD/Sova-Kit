@@ -1,4 +1,4 @@
-# SOVA Cache Handoff
+<h1><img src="docs/banner.svg" alt="Sova Cache Handoff" width="100%"></h1>
 
 Cache Handoff is Sova-Kit's module for reusing shared model context. Workers using the same model can reuse KV state for an identical starting sequence of tokens. Share chat history, source files, or tool results, then append a worker-specific task. Each worker gets an independent cache copy. An uncached request starts from position zero.
 

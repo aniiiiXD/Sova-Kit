@@ -23,6 +23,10 @@ Use Python switchit-harness 0.2.0 or later for the workflow commands below. The 
 
 For MCP-capable agents, register `switchit-mcp` and inspect its advertised tools. Its stdout is reserved for protocol messages. Use the CLI when a required operation is not exposed by the connected MCP server. The examples below run the Python engine directly from a checkout or installed environment.
 
+## Live capture with Perch
+
+To record an agent's or app's model calls as they happen, route it through Perch, the local capture proxy: `python3 -m switchit.cli perch`, then point the client's base URL at it. The `perch` skill (`skills/perch/SKILL.md`) has the full method: finding the base URL switch, wiring one process, and proving a real call was captured with `perch --status`.
+
 ## SwitchUP improvement projects
 
 Use `improve status` to inspect the active recipe, generation, and recent rounds. `improve prepare --project PROJECT --output learning.json` exports recorded learning evidence for a pinned round. Use only that packet to author an instruction update. Submit JSON with `system_prompt`, `rationale`, and `evidence_ids` through `improve propose --proposal`. Cite actual event IDs and preserve the reviewed tool scope and outcomes.

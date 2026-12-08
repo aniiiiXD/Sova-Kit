@@ -1,26 +1,72 @@
-# Sova-Kit
+<h1 align="center">
+  <img src="docs/brand/hero.svg" alt="Sova-Kit. From recorded agent work to a change you can verify and ship." width="100%">
+</h1>
 
 Sova-Kit is a toolkit for teams building agents. Inspect how an agent handled a task, verify a change against the outcomes that matter, reuse model context across workers, and make editable films that show the product in action.
 
-![Sova-Kit architecture showing how captured events become reviewed evidence, how SwitchUp replays a change, and where trace and run data are stored.](docs/sova-kit-modules.svg)
+## The loop
+
+<img src="docs/brand/loop.svg" alt="The Sova-Kit loop. A run is traced by SwitchIt. SwitchUp proposes one change from a reviewed correction, replays the active and proposed versions on the same pinned cases, and you activate it. The next run carries the new version." width="100%">
+
+A change has to earn its place. It must repair a failure you observed and pass every required check, on cases that were pinned before the change was written. You decide when it goes live, and `switchup improve rollback` takes it back.
 
 ## Modules
 
-| Module | Use it when | What you get |
-| --- | --- | --- |
-| [SwitchIt](SwitchIt/README.md) | You need to understand an agent run or prepare to switch providers. | A trace with the request, model and tool steps, and the outcomes the source can verify. |
-| [SwitchUp](SwitchUp/README.md) | You have a failed decision and a reviewed correction to try. | A comparison on fixed cases, versioned instruction changes, and a separate LoRA training pilot. |
-| [Video Harness](video-harness/README.md) | You need to show a real workflow for a launch, onboarding, or a design review. | An editable film project, a local preview, and an MP4 export. |
-| [Cache Handoff](sova-cache-handoff/README.md) | Workers using the same model start from a common block of context. | Native KV state that the engine can copy and reuse for a matching token prefix. |
+<a href="SwitchIt/README.md"><img src="SwitchIt/docs/banner.svg" alt="SwitchIt. Follow an agent run from the request to its outcome." width="100%"></a>
+
+**Use it when** you need to understand an agent run or prepare to switch providers. **You get** a trace with the request, model and tool steps, and the outcomes the source can verify. [SwitchIt guide](SwitchIt/README.md)
+
+<a href="SwitchUp/README.md"><img src="SwitchUp/docs/banner.svg" alt="SwitchUp. Replay a change on the same cases before it ships." width="100%"></a>
+
+**Use it when** you have a failed decision and a reviewed correction to try. **You get** a comparison on fixed cases, versioned instruction changes, and a separate LoRA training pilot. [SwitchUp guide](SwitchUp/README.md)
+
+<a href="video-harness/README.md"><img src="video-harness/docs/banner.svg" alt="Video Harness. Editable product films, built with your agent." width="100%"></a>
+
+**Use it when** you need to show a real workflow for a launch, onboarding, or a design review. **You get** an editable film project, a local preview, and an MP4 export. [Video Harness guide](video-harness/README.md)
+
+<a href="sova-cache-handoff/README.md"><img src="sova-cache-handoff/docs/banner.svg" alt="Cache Handoff. Reuse the context your workers share." width="100%"></a>
+
+**Use it when** workers using the same model start from a common block of context. **You get** native KV state that the engine can copy and reuse for a matching token prefix. [Cache Handoff guide](sova-cache-handoff/README.md)
+
+## Try it
+
+Both demos run offline on synthetic data. They need Python 3.10 or later and no other packages. Run them from the kit root.
+
+```sh
+python -m pip install ./SwitchIt
+switchit --version
+python -m switchit.module_demo --output ./switchit-demo
+```
+
+The SwitchIt package provides both `switchit` and `switchup`. The demo replays two cases against two candidate recipes and writes the events, cases and experiment to `switchit-demo/`.
+
+```sh
+python -m pip install ./sova-cache-handoff
+python -m sova_cache_handoff.demo
+```
+
+The cache demo processes 76 tokens cold. With a shared prefix of 53 tokens it processes the remaining 23.
+
+Video Harness needs Node.js 22 or later. Its guide goes from `vh init` to an MP4. [Video Harness setup](video-harness/README.md#install-and-try)
 
 ## From a trace to an improvement
 
 If a support agent cancels an order before checking approval, use SwitchIt to find the request, the cancellation call, and its effect. Give SwitchUp the reviewed correction and compare the active and proposed instructions on the same cases. After verifying the change, use Video Harness to show the approval step in a product walkthrough. [Trace guide](SwitchIt/Traces/README.md) · [Improvement guide](SwitchUp/docs/switchup.md) · [Film workflow](video-harness/README.md)
 
-## Start locally
+## Where it stands
 
-The SwitchIt Python package provides both `switchit` and `switchup`. Install it from the kit root with `python -m pip install ./SwitchIt`. The Video Harness and Cache Handoff guides have their own installation steps.
+| Part | State |
+| --- | --- |
+| SwitchIt | Version 0.3.0. The core runs on the Python standard library alone. |
+| SwitchUp, instruction changes | Works locally: prepare a round, propose, replay, activate and roll back. |
+| SwitchUp, weight changes | The training code and launch bundle are in the kit. Daydream, a laptop rehearsal with a small random model, passes. No GPU training run has happened yet. [Deep Dream setup](SwitchUp/LoRA-Route/README.md#deep-dream-from-traces) |
+| Video Harness | Early developer release. There is no hosted service. |
+| Cache Handoff | Developer preview. It runs inside one Python process, and the offline demo uses synthetic state. |
 
 ## Data directory
 
 SwitchIt and SwitchUp store generated data in the sibling `Sova-Kit-data/` directory. `traces/` holds the recorded evidence and audits. `runs/sagemaker/` holds the input bundle for each training job. `workspace/` holds local captures, improvement rounds, and workflow jobs. Set `SOVA_KIT_DATA_DIR` to use a different data root.
+
+## Architecture
+
+![Sova-Kit architecture showing how captured events become reviewed evidence, how SwitchUp replays a change, and where trace and run data are stored.](docs/sova-kit-modules.svg)

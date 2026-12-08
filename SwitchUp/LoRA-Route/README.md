@@ -20,6 +20,8 @@ python3 SwitchUp/LoRA-Route/prepare.py \
 
 Use `--state-dir` if the project uses a separate SwitchUp workspace. Review `payload/lessons.json` and the pinned replay inputs before staging the bundle to S3. The first cycle starts from the base weights. Pass `--parent-artifact` with the extracted output of a Deep Dream that passed replay to continue from its adapter. The frozen teacher and baseline then use that adapter as it was at the start of the new cycle. Keep a held-out suite that exercises previous behavior when evaluating later cycles.
 
+Daydream before asking for compute. A Daydream is a laptop rehearsal of Deep Dream. From `SwitchIt`, run `python -m unittest tests.test_deep_dream -v`. With `torch`, `transformers` and `safetensors` installed, the tests build a real bundle and run the worker on a CPU with a two-layer random model, through two cycles and the parent-adapter check. Greedy replies are scripted, so a Daydream checks that the bundle, training step, replay gate and artifacts fit together. It does not show that the real checkpoint learns. Without those packages only the bundle and evidence-partition tests run.
+
 Deep Dream outputs also include `practice.json`, which links each generated scenario back to its evidence. The worker replays model steps and tool proposals through the same fixture-backed runner SwitchUp uses for instruction edits. The candidate must repair a baseline failure and pass every required check.
 
 ## Launch bundle
