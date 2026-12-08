@@ -6,7 +6,7 @@ import unittest
 
 from switchit import cli, storage
 from switchit.normalization import make_call
-from switchit.trajectories import build_trajectories, check_separation, segregate
+from switchit.trajectories import build_trajectories, check_separation, segregate, split_store_file
 
 
 def agent_call(trace, index, model, request=None, response=None, session=None, usage=None):
@@ -155,7 +155,7 @@ class CommandTests(unittest.TestCase):
         for index in range(10):
             calls += logged_session(f"codex:s{index}", f"Task {index}")
         with tempfile.TemporaryDirectory() as folder:
-            storage.save_store(store_of(calls), Path(folder) / "store.json")
+            storage.save_store(store_of(calls), Path(folder) / "store.db")
             self.assertEqual(cli.main(["trajectories", "--state-dir", folder, "--holdout", "0.3"]), 0)
             out = Path(folder) / "trajectories"
             self.assertEqual(sorted(p.name for p in out.iterdir()),
@@ -165,6 +165,43 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(len(rows), 10)
             summary = json.loads((out / "summary.json").read_text())
             self.assertEqual(summary["by_agent"]["codex"]["train"] + summary["by_agent"]["codex"]["holdout"], 10)
+
+
+class StoreFileTests(unittest.TestCase):
+    def calls(self):
+        return (logged_session("codex:b", "Second") + logged_session("claude-code:a", "First")
+                + proxy_session("t-proxy", "Third"))
+
+    def test_sqlite_store_round_trips_and_streams_by_trace(self):
+        store = store_of(self.calls())
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "store.db"
+            storage.save_store(store, path)
+            self.assertEqual(json.loads(json.dumps(storage.load_store(path))), json.loads(json.dumps(store)))
+            traces = [[c["call_id"] for c in calls] for calls in storage.iter_trace_calls(path)]
+            self.assertEqual([ids[0].rsplit(":", 1)[0] for ids in traces], ["claude-code:a", "codex:b", "t-proxy"])
+            self.assertEqual(traces[1], [f"codex:b:{i}" for i in range(4)])
+            only = [calls[0]["trace_id"] for calls in storage.iter_trace_calls(path, {"perch", "codex"})]
+            self.assertEqual(only, ["codex:b", "t-proxy"])
+            self.assertEqual([p.name for p in Path(folder).iterdir()], ["store.db"])  # no temp file left
+
+    def test_streamed_split_matches_the_in_memory_split(self):
+        calls = []
+        for index in range(12):
+            calls += logged_session(f"codex:s{index}", f"Task {index}")
+        store = store_of(calls)
+        expected = segregate(build_trajectories(store), holdout_fraction=0.3)
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("store.db", "store.json"):  # an older JSON store still works
+                path = Path(folder) / name
+                storage.save_store(store, path)
+                out = Path(folder) / ("out-" + name)
+                result = split_store_file(path, out, holdout_fraction=0.3)
+                self.assertEqual(result["summary"], expected["summary"])
+                written = [json.loads(line) for split in ("train", "holdout")
+                           for line in (out / f"{split}.jsonl").read_text().splitlines()]
+                self.assertEqual(sorted(written, key=lambda t: t["trajectory_id"]),
+                                 sorted(expected["usable"], key=lambda t: t["trajectory_id"]))
 
 
 if __name__ == "__main__":

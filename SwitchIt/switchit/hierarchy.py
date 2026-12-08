@@ -12,6 +12,14 @@ from switchit.usage import add_usage, empty_usage
 MAX_USER_REQUESTS_PER_TRACE = 4
 
 
+def agent_of(call: dict) -> str:
+    """The agent for coding-agent sessions (trace ids start with it), else the importer."""
+    importer = (call.get("source") or {}).get("importer") or "unknown"
+    if importer == "agents" and ":" in call["trace_id"]:
+        return call["trace_id"].split(":", 1)[0]
+    return importer
+
+
 def build_traces(calls: list, session_meta: dict | None = None) -> list:
     """Aggregate canonical calls into traces with usage and evidence summaries."""
     grouped = defaultdict(list)

@@ -1,5 +1,6 @@
 """Public trace import and holdout APIs for SwitchUP."""
 from switchit.contracts import require
+from switchit.storage import load_store
 from switchit.switchup.events import events_from_calls
 
 from .capture import chat_suite, invoke
@@ -10,7 +11,9 @@ __all__ = ["Workspace", "read_events", "ingest_events", "pin_chat_suite", "invok
 
 
 def read_events(path):
-    """Read a canonical event list or a SwitchIt store of normalized calls."""
+    """Read a canonical event list or a SwitchIt store of normalized calls (store.db or JSON)."""
+    if str(path).endswith(".db"):
+        return events_from_calls(load_store(path)["calls"])
     document = read_json(path)
     if isinstance(document, list):
         return document

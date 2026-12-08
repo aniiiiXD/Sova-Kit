@@ -1,4 +1,8 @@
-"""Canonical store assembly and local JSON persistence."""
+"""Canonical store assembly and local persistence.
+
+The store is a SQLite file (`store.db`): one row per call, indexed by trace,
+so a reader can walk it one trace at a time instead of loading every call.
+A `.json` path still reads and writes the older single-document store."""
 
 from __future__ import annotations
 
@@ -6,13 +10,24 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 
-from switchit.hierarchy import build_sessions, build_traces
+from switchit.hierarchy import agent_of, build_sessions, build_traces
 from switchit.redaction import redact_value
 from switchit.usage import merge_usage
 
 STORE_VERSION = 1
+STORE_FILE = "store.db"
+META_KEYS = ("store_version", "app_config", "totals", "source_files", "notes")
+SCHEMA = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE calls (seq INTEGER PRIMARY KEY, trace_id TEXT NOT NULL, call_index INTEGER NOT NULL,
+                    call_id TEXT NOT NULL, agent TEXT NOT NULL, document TEXT NOT NULL);
+CREATE INDEX calls_by_trace ON calls (trace_id, call_index, call_id);
+CREATE TABLE traces (trace_id TEXT PRIMARY KEY, session_id TEXT, document TEXT NOT NULL);
+CREATE TABLE sessions (session_id TEXT PRIMARY KEY, document TEXT NOT NULL);
+"""
 
 
 def build_store(calls: list, app_config=None, source_files=None, notes=None,
@@ -53,13 +68,97 @@ def atomic_write_json(path, data) -> None:
         raise
 
 
+def _dump(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def save_store(store: dict, path) -> None:
-    atomic_write_json(path, store)
+    """Write the store; a `.db` path is SQLite, replaced in one step when complete."""
+    path = Path(path)
+    if path.suffix != ".db":
+        atomic_write_json(path, store)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp_path = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    os.close(handle)
+    try:
+        connection = sqlite3.connect(tmp_path)
+        try:
+            connection.execute("PRAGMA journal_mode = OFF")
+            connection.executescript(SCHEMA)
+            connection.executemany("INSERT INTO meta VALUES (?, ?)",
+                                   [(key, _dump(store.get(key))) for key in META_KEYS])
+            connection.executemany(
+                "INSERT INTO calls (trace_id, call_index, call_id, agent, document) VALUES (?, ?, ?, ?, ?)",
+                ((c["trace_id"], c["call_index"], c["call_id"], agent_of(c), _dump(c)) for c in store["calls"]))
+            connection.executemany("INSERT INTO traces VALUES (?, ?, ?)",
+                                   ((t["trace_id"], t.get("session_id"), _dump(t)) for t in store["traces"]))
+            connection.executemany("INSERT INTO sessions VALUES (?, ?)",
+                                   ((x["session_id"], _dump(x)) for x in store["sessions"]))
+            connection.commit()
+        finally:
+            connection.close()
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _connect(path):
+    connection = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
+    return connection
 
 
 def load_store(path) -> dict:
-    with open(path, "r", encoding="utf-8") as stream:
-        return json.load(stream)
+    """The whole store as one dictionary, from either format."""
+    path = Path(path)
+    if path.suffix != ".db":
+        with open(path, "r", encoding="utf-8") as stream:
+            return json.load(stream)
+    connection = _connect(path)
+    try:
+        store = {key: json.loads(value) for key, value in connection.execute("SELECT key, value FROM meta")}
+        store["sessions"] = [json.loads(row[0]) for row in connection.execute(
+            "SELECT document FROM sessions ORDER BY session_id")]
+        store["traces"] = [json.loads(row[0]) for row in connection.execute(
+            "SELECT document FROM traces ORDER BY trace_id")]
+        store["calls"] = [json.loads(row[0]) for row in connection.execute("SELECT document FROM calls ORDER BY seq")]
+    finally:
+        connection.close()
+    return {key: store.get(key) for key in ("store_version", "app_config", "sessions", "traces", "calls",
+                                            "totals", "source_files", "notes")}
+
+
+def iter_trace_calls(path, agents=None):
+    """Yield each trace's calls in call order, one trace at a time."""
+    path = Path(path)
+    if path.suffix != ".db":
+        grouped = {}
+        for call in load_store(path)["calls"]:
+            if not agents or agent_of(call) in agents:
+                grouped.setdefault(call["trace_id"], []).append(call)
+        for trace_id in sorted(grouped):
+            yield sorted(grouped[trace_id], key=lambda c: (c["call_index"], c["call_id"]))
+        return
+    connection = _connect(path)
+    try:
+        query = "SELECT trace_id, document FROM calls"
+        parameters = []
+        if agents:
+            query += f" WHERE agent IN ({','.join('?' * len(agents))})"
+            parameters = sorted(agents)
+        current, calls = None, []
+        for trace_id, document in connection.execute(query + " ORDER BY trace_id, call_index, call_id", parameters):
+            if trace_id != current and calls:
+                yield calls
+                calls = []
+            current = trace_id
+            calls.append(json.loads(document))
+        if calls:
+            yield calls
+    finally:
+        connection.close()
 
 
 def digest_file(path) -> str:

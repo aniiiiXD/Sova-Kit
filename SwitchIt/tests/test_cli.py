@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from switchit import cli, demo_data
+from switchit.storage import load_store
 
 
 class CliEndToEndTests(unittest.TestCase):
@@ -27,14 +28,13 @@ class CliEndToEndTests(unittest.TestCase):
         exit_code = self.run_cli("run", "--demo", "--state-dir", self.state_dir)
         self.assertEqual(exit_code, 0)
         for relative in (
-            "store.json", "workflows.json", "cases.json",
+            "store.db", "workflows.json", "cases.json",
             os.path.join("run", "results.json"), os.path.join("run", "run_state.json"),
             os.path.join("run", "report.json"), os.path.join("run", "report.html"),
         ):
             self.assertTrue(os.path.exists(os.path.join(self.state_dir, relative)), relative)
 
-        with open(os.path.join(self.state_dir, "store.json"), "r", encoding="utf-8") as stream:
-            store = json.load(stream)
+        store = load_store(os.path.join(self.state_dir, "store.db"))
         self.assertEqual(store["totals"]["calls"], 16)
         self.assertEqual(store["totals"]["traces"], 9)
         # Every call counted exactly once across the three usage bases.
@@ -54,13 +54,15 @@ class CliEndToEndTests(unittest.TestCase):
         secrets = ("dana@example.com", "+1 (555) 010-9988", "555) 010-9988")
         for root, _dirs, files in os.walk(self.state_dir):
             for name in files:
-                with open(os.path.join(root, name), "r", encoding="utf-8") as stream:
-                    content = stream.read()
+                if name.endswith(".db"):
+                    content = json.dumps(load_store(os.path.join(root, name)), ensure_ascii=False)
+                else:
+                    with open(os.path.join(root, name), "r", encoding="utf-8") as stream:
+                        content = stream.read()
                 for secret in secrets:
                     self.assertNotIn(secret, content, f"{name} leaked {secret}")
         # Redaction markers prove the redactor actually ran.
-        with open(os.path.join(self.state_dir, "store.json"), "r", encoding="utf-8") as stream:
-            self.assertIn("[EMAIL]", stream.read())
+        self.assertIn("[EMAIL]", json.dumps(load_store(os.path.join(self.state_dir, "store.db"))))
 
     def test_stepwise_pipeline_with_example_files(self):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -77,8 +79,7 @@ class CliEndToEndTests(unittest.TestCase):
         self.run_cli("cases", "--state-dir", self.state_dir)
         self.run_cli("replay", "--state-dir", self.state_dir)
         self.run_cli("report", "--state-dir", self.state_dir)
-        with open(os.path.join(self.state_dir, "store.json"), "r", encoding="utf-8") as stream:
-            store = json.load(stream)
+        store = load_store(os.path.join(self.state_dir, "store.db"))
         # 16 jsonl + 2 otlp gen_ai spans + 2 langfuse generations = 20 calls.
         self.assertEqual(store["totals"]["calls"], 20)
 

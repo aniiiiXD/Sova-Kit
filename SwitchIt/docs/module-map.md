@@ -34,7 +34,7 @@ The Python implementation now has explicit source modules. New implementation co
 | Normalization | Convert raw records into the existing canonical call format | [normalization.py](../switchit/normalization.py): `make_call` | Canonical calls |
 | Usage accounting | Normalize and aggregate recorded, estimated, and unknown usage separately | [usage.py](../switchit/usage.py) | Usage counters with provenance |
 | Trace/session hierarchy | Aggregate ordered calls into traces and group traces into sessions | [hierarchy.py](../switchit/hierarchy.py): `build_traces`, `build_sessions` | Existing containment hierarchy, not a causal execution graph |
-| Store and persistence | Assemble the store and atomically write local JSON artifacts | [storage.py](../switchit/storage.py) | `store.json` and shared persistence helpers |
+| Store and persistence | Assemble the store, write it as SQLite, read it whole or one trace at a time, and atomically write JSON artifacts | [storage.py](../switchit/storage.py): `save_store`, `load_store`, `iter_trace_calls` | `store.db` and shared persistence helpers |
 | Profile analysis | Extract prompts, tool inventory, inferred argument schemas, provider mix, usage and errors | [profiling.py](../switchit/profiling.py): `build_profile`, `infer_tool_schema` | `profile.json`, `app_config.inferred.json` |
 | Trajectories | Order each trace's calls into steps and split them into train and holdout by session and opening request | [trajectories.py](../switchit/trajectories.py): `build_trajectories`, `segregate`, `write_split` | `trajectories/` folder |
 | Workflow discovery | Group traces using text similarity and tool overlap | [workflow_discovery.py](../switchit/workflow_discovery.py): `group_workflows` | Provisional workflow groups |
@@ -88,7 +88,7 @@ Importing a parser, discovery, hierarchy, workflow discovery, or evaluation modu
 
 ```text
 .switchit/                     default configurable state directory
-├── store.json                 normalized calls, traces, sessions, provenance
+├── store.db                   normalized calls, traces, sessions, provenance (SQLite)
 ├── profile.json               optional analysis of imported usage
 ├── app_config.inferred.json   optional editable inferred configuration
 ├── trajectories/              train.jsonl, holdout.jsonl, set_aside.json, summary.json
@@ -101,9 +101,9 @@ Importing a parser, discovery, hierarchy, workflow discovery, or evaluation modu
     └── report.html           self-contained human-readable report
 ```
 
-`store.json` organizes source material into calls → traces → sessions. Workflow grouping operates on traces. Case selection uses both the store and workflow map. Replay consumes cases; reporting consumes cases and completed results, plus adapter capability information.
+`store.db` organizes source material into calls → traces → sessions. `trajectories` reads it one trace at a time; the other stages load it whole. Workflow grouping operates on traces. Case selection uses both the store and workflow map. Replay consumes cases; reporting consumes cases and completed results, plus adapter capability information.
 
-This is local file persistence, not a hosted database or multi-tenant service. SQLite access in agent importers reads upstream agent stores; it does not make SQLite the SwitchIt application database.
+This is local file persistence, not a hosted database or multi-tenant service. The store is a single-writer SQLite file, replaced in one step on each import.
 
 Live model replay requires explicit remote opt-in. Recorded tool fixtures can be supplied during replay, but the harness does not execute actual Supermemory, messaging, payment, or other business tools. A live target model can still incur inference charges when tool results are recorded fixtures.
 

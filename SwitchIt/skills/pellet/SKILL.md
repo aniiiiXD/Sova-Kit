@@ -93,7 +93,13 @@ python3 -m switchit import --state-dir <scratch>/state \
 
 `switchit import --help` lists the agent names it can read. A wrong path or an unknown agent stops the import with an error, never silently. Each folder is expanded by `switchit/importers/layouts.py`, which knows only which files inside a folder are sessions. Codex alone can be gigabytes; give the import time.
 
-The result is `<scratch>/state/store.json`. Its `calls` list holds model replies and, beside them, entries that are not replies: `model` set to `user-turn`, `tool-result`, `tool-call` or `custom-tool-call`, and `<synthetic>` error placeholders. Leave those out of the count. Each call has `trace_id` (prefixed by agent, such as `opencode:` or `codex:`), `session_id`, `provider`, `model` and `usage`. Count replies and sessions per agent and put them next to your source counts. The store can be over 1 GB; stream it or load it once and save per-agent counts.
+The result is `<scratch>/state/store.db`, a SQLite file. Its `calls` table has one row per call, with `trace_id` (prefixed by agent, such as `opencode:` or `codex:`), `agent`, and the whole call as JSON in `document`. Calls hold model replies and, beside them, entries that are not replies: `model` set to `user-turn`, `tool-result`, `tool-call` or `custom-tool-call`, and `<synthetic>` error placeholders. Leave those out of the count. Count replies and sessions per agent with SQL and put them next to your source counts:
+
+```sh
+sqlite3 <scratch>/state/store.db "SELECT agent, count(*), count(DISTINCT json_extract(document, '$.session_id'))
+  FROM calls WHERE json_extract(document, '$.model') NOT IN
+  ('user-turn','tool-result','tool-call','custom-tool-call','<synthetic>') GROUP BY agent"
+```
 
 Also check quality, not only the count:
 

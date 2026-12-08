@@ -49,7 +49,15 @@ def _state_dir(args) -> Path:
 
 
 def _store_path(args) -> Path:
-    return _state_dir(args) / "store.json"
+    return _state_dir(args) / storage.STORE_FILE
+
+
+def _existing_store_or_exit(args) -> Path:
+    """The saved store: store.db, or a store.json written by an older version."""
+    for path in (_store_path(args), _state_dir(args) / "store.json"):
+        if path.exists():
+            return path
+    sys.exit(f"No store at {_store_path(args)}. Run 'import' first.")
 
 
 def _workflows_path(args) -> Path:
@@ -66,10 +74,7 @@ def _run_dir(args) -> Path:
 
 
 def _load_store_or_exit(args) -> dict:
-    path = _store_path(args)
-    if not path.exists():
-        sys.exit(f"No store at {path}. Run 'import' first.")
-    return storage.load_store(path)
+    return storage.load_store(_existing_store_or_exit(args))
 
 
 def _load_workflows_or_exit(args) -> dict:
@@ -308,11 +313,10 @@ def cmd_profile(args) -> int:
 
 def cmd_trajectories(args) -> int:
     """Build ordered trajectories from the store and split them into train and holdout."""
-    store = _load_store_or_exit(args)
-    found = trajectories.build_trajectories(store, agents=set(args.only) if args.only else None)
-    result = trajectories.segregate(found, holdout_fraction=args.holdout, seed=args.seed)
+    path = _existing_store_or_exit(args)
     out_dir = Path(args.out) if args.out else _state_dir(args) / "trajectories"
-    trajectories.write_split(result, out_dir)
+    result = trajectories.split_store_file(path, out_dir, holdout_fraction=args.holdout, seed=args.seed,
+                                           agents=set(args.only) if args.only else None)
     summary = result["summary"]
     print(f"Trajectories written to {out_dir}")
     print(f"  train: {summary['trajectories']['train']} ({summary['groups']['train']} groups)"
@@ -410,7 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_state_args(sub):
         sub.add_argument("--state-dir", default=state_dir,
-                         help="Directory for store.json, workflows.json, cases.json, and the run (default: %(default)s)")
+                         help="Directory for store.db, workflows.json, cases.json, and the run (default: %(default)s)")
 
     common_import = argparse.ArgumentParser(add_help=False)
     common_import.add_argument("--jsonl", nargs="*", help="JSON/JSONL call exports to import")

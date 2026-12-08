@@ -17,20 +17,14 @@ from collections import Counter, defaultdict
 import json
 from pathlib import Path
 
+from switchit import storage
 from switchit.contracts import fingerprint
+from switchit.hierarchy import agent_of
 
 TRAJECTORIES_VERSION = 1
 SPLITS = ("train", "holdout")
 TOOL_CALL_MARKERS = ("tool-call", "custom-tool-call")
 SYNTHETIC_MODELS = ("<synthetic>",)
-
-
-def agent_of(call: dict) -> str:
-    """The agent for coding-agent sessions (trace ids start with it), else the importer."""
-    importer = (call.get("source") or {}).get("importer") or "unknown"
-    if importer == "agents" and ":" in call["trace_id"]:
-        return call["trace_id"].split(":", 1)[0]
-    return importer
 
 
 def _text(content) -> str:
@@ -260,20 +254,46 @@ def summarize(usable: list, set_aside: list, holdout_fraction: float, seed: str)
     }
 
 
-def write_split(result: dict, out_dir) -> dict:
-    """Write train.jsonl, holdout.jsonl, set_aside.json and summary.json; return the paths."""
+def write_split(result: dict, out_dir, trajectories=None) -> dict:
+    """Write train.jsonl, holdout.jsonl, set_aside.json and summary.json; return the paths.
+
+    `trajectories`, when given, is an iterable of full trajectories (such as
+    `from_store_file`) written to the side `result` assigned them; this lets
+    the split be decided on summaries without holding every step in memory."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = {name: out_dir / name for name in ("train.jsonl", "holdout.jsonl", "set_aside.json", "summary.json")}
+    assigned = {t["trajectory_id"]: (t["split_group"], t["split"]) for t in result["usable"]}
+    tmp = {split: paths[f"{split}.jsonl"].with_suffix(".jsonl.tmp") for split in SPLITS}
+    streams = {split: open(tmp[split], "w", encoding="utf-8") for split in SPLITS}
+    try:
+        for trajectory in result["usable"] if trajectories is None else trajectories:
+            if trajectory["trajectory_id"] not in assigned:
+                continue
+            trajectory["split_group"], trajectory["split"] = assigned[trajectory["trajectory_id"]]
+            streams[trajectory["split"]].write(json.dumps(trajectory, ensure_ascii=False) + "\n")
+    finally:
+        for stream in streams.values():
+            stream.close()
     for split in SPLITS:
-        tmp = paths[f"{split}.jsonl"].with_suffix(".jsonl.tmp")
-        with open(tmp, "w", encoding="utf-8") as stream:
-            for trajectory in result["usable"]:
-                if trajectory["split"] == split:
-                    stream.write(json.dumps(trajectory, ensure_ascii=False) + "\n")
-        tmp.replace(paths[f"{split}.jsonl"])
+        tmp[split].replace(paths[f"{split}.jsonl"])
     for name, document in (("set_aside.json", result["set_aside"]), ("summary.json", result["summary"])):
-        tmp = paths[name].with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(document, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-        tmp.replace(paths[name])
+        tmp_path = paths[name].with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(document, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        tmp_path.replace(paths[name])
     return paths
+
+
+def from_store_file(path, agents=None):
+    """Trajectories read from a saved store one trace at a time."""
+    for calls in storage.iter_trace_calls(path, agents):
+        yield build_trajectory(calls)
+
+
+def split_store_file(path, out_dir, holdout_fraction: float = 0.2, seed: str = "switchit", agents=None) -> dict:
+    """Build and split a saved store's trajectories in two passes, holding only one trace's steps at a time."""
+    summaries = [{key: value for key, value in trajectory.items() if key != "steps"}
+                 for trajectory in from_store_file(path, agents)]
+    result = segregate(summaries, holdout_fraction=holdout_fraction, seed=seed)
+    write_split(result, out_dir, from_store_file(path, agents))
+    return result

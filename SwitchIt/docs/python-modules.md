@@ -4,7 +4,7 @@ Install the kit's Python distribution from the Sova-Kit root with `python -m pip
 
 ## Traces
 
-`switchit.switchup.traces` imports model and tool events into a local SQLite workspace, skips identical event IDs, and builds holdouts by session. `read_events` takes an events array or a SwitchIt `store.json` (its calls become events). The event format is in [the gate](../../SwitchUp/docs/gate.md). Captured corrections reference the trace they correct.
+`switchit.switchup.traces` imports model and tool events into a local SQLite workspace, skips identical event IDs, and builds holdouts by session. `read_events` takes an events array or a SwitchIt store, `store.db` or an older `store.json` (its calls become events). The event format is in [the gate](../../SwitchUp/docs/gate.md). Captured corrections reference the trace they correct.
 
 ```python
 from switchit.switchup import traces
