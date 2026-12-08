@@ -94,13 +94,6 @@ class ExecutionGraphTests(unittest.TestCase):
 
 
 class MetadataBoundaryTests(unittest.TestCase):
-    def test_devin_metadata_remains_non_executable_evidence(self):
-        from switchit.devin import import_devin
-        calls = [make_call(raw, 'devin', 'synthetic') for raw in import_devin([{'session_id': 's', 'title': 'A task', 'status': 'finished'}])]
-        events = events_from_calls(calls)
-        self.assertTrue(events)
-        self.assertTrue(all(e['evidence'] == 'metadata_only' for e in events))
-
     def test_new_event_schema_versions_are_not_silently_downgraded(self):
         with self.assertRaises(ContractError):
             normalize_event({**event('x'), 'event_version': 99})

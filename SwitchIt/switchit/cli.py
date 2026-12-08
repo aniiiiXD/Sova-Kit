@@ -22,20 +22,17 @@ from . import (
     aggregation,
     cases,
     demo_data,
-    devin,
     normalization,
     profiling,
     providers as pv,
     replay,
     reporting,
-    session_catalog,
-    source_discovery,
     storage,
     workflow_discovery,
     workflow_review,
 )
 from .data_paths import workspace_dir
-from .importers import aider, files as file_importers, registry as agent_importers
+from .importers import files as file_importers, layouts, registry as agent_importers
 
 OFFLINE_TARGETS = ("mock",)
 
@@ -177,13 +174,13 @@ def _build_adapters(args):
 def cmd_import(args) -> int:
     inputs = _collect_import_inputs(args)
     demo = bool(getattr(args, "demo", False))
-    agents = getattr(args, "agents", False)
-    if not inputs and not demo and not agents and not getattr(args, "devin", False) and not getattr(args, "aider", None):
-        sys.exit("Nothing to import. Pass one of --jsonl, --otlp, --langfuse, --parquet, --agents, --devin, --aider (or use 'run --demo').")
+    agent_sources = getattr(args, "agent", None) or []
+    if not inputs and not demo and not agent_sources:
+        sys.exit("Nothing to import. Pass --agent AGENT=PATH, or one of --jsonl, --otlp, --langfuse, --parquet "
+                 "(or use 'run --demo').")
     calls = []
     source_files = []
     notes = []
-    session_meta = None
     if demo:
         demo_calls = [
             normalization.make_call(raw, "demo", "demo_data.py")
@@ -192,66 +189,26 @@ def cmd_import(args) -> int:
         calls.extend(demo_calls)
         source_files.append({"importer": "demo", "path": "demo_data.py", "records": len(demo_calls)})
         notes.append("Includes the bundled synthetic demo dataset (demo_data.py).")
-    if agents:
-        discovered = source_discovery.discover_agent_sessions(limit=args.agent_limit)
-        if discovered:
-            by_agent = {}
-            for entry in discovered:
-                by_agent[entry["agent"]] = by_agent.get(entry["agent"], 0) + 1
-            summary = ", ".join(f"{agent}: {count}" for agent, count in sorted(by_agent.items()))
-            print(f"Discovered coding-agent sessions ({summary}); importing…")
-            agent_calls = agent_importers.import_agent_sessions(discovered)
-            calls.extend(
-                normalization.make_call(raw, "agents", "local-session-folders") for raw in agent_calls
-            )
-            session_meta = session_catalog.collect_session_meta(discovered)
-            catalog = session_catalog.codex_thread_catalog()
-            existing = {call["trace_id"] for call in calls}
-            stub_calls = session_catalog.catalog_stub_calls(catalog, existing)
-            if stub_calls:
-                calls.extend(normalization.make_call(raw, "agents", "codex-thread-catalog") for raw in stub_calls)
-                session_meta = session_meta or {}
-                for raw in stub_calls:
-                    if raw.get("origin"):
-                        session_meta[raw["trace_id"]] = {"origin": raw["origin"], "title": raw.get("title")}
-                source_files.append({"importer": "agents", "path": "codex-dev.db thread catalog",
-                                     "records": len(stub_calls)})
-                notes.append(
-                    "Cloud-side ChatGPT/Dot threads appear as title-only task stubs from the local "
-                    "thread catalog — transcripts are stored server-side by OpenAI, so these support "
-                    "workflow discovery, not replay."
-                )
-            source_files.append({"importer": "agents", "path": "auto-discovered local session folders",
-                                 "records": len(agent_calls)})
-            notes.append(
-                "Includes locally recorded coding-agent sessions (Codex, Claude Code, OpenCode); "
-                "same redaction and provenance rules as every other source."
-            )
-        else:
-            print("No coding-agent session folders found.")
-    for aider_path in getattr(args, "aider", None) or []:
-        aider_calls = aider.import_aider(aider_path)
-        calls.extend(normalization.make_call(raw, "agents", str(aider_path)) for raw in aider_calls)
-        source_files.append({"importer": "agents", "path": str(aider_path), "records": len(aider_calls)})
-        if aider_calls:
-            notes.append(
-                "Aider histories are task-level evidence (no model-level calls or usage); "
-                "their traces carry assistant/task text and tool output but no replayable calls."
-            )
-    if getattr(args, "devin", False):
-        print("Devin import opted in: querying the official Devin API (api.devin.ai)…")
-        devin_calls = devin.import_devin_remote(limit=getattr(args, "agent_limit", 50))
-        calls.extend(normalization.make_call(raw, "devin", "api.devin.ai") for raw in devin_calls)
-        source_files.append({"importer": "devin", "path": "api.devin.ai/v3 sessions", "records": len(devin_calls)})
-        notes.append(
-            "Devin cloud sessions are task-level metadata from the official API "
-            "(prompt, status, pull requests); message-level transcripts are not exposed, "
-            "and these traces support workflow discovery, not replay."
-        )
-        session_meta = session_meta or {}
-        for raw in devin_calls:
-            if raw.get("origin"):
-                session_meta[raw["trace_id"]] = {"origin": raw["origin"]}
+    if agent_sources:
+        sessions = []
+        for spec in agent_sources:
+            try:
+                agent, path = layouts.parse_source(spec)
+                found = layouts.session_files(agent, Path(path).expanduser())
+            except (ValueError, OSError) as error:
+                sys.exit(f"--agent {spec}: {error}")
+            print(f"{agent}: {len(found)} session files at {path}")
+            sessions.extend(found)
+            source_files.append({"importer": f"agent:{agent}", "path": path, "session_files": len(found)})
+        # Imported together, so copies of one session across folders or agents are dropped once.
+        agent_calls = agent_importers.import_agent_sessions(sessions)
+        calls.extend(normalization.make_call(raw, "agents", "agent-sessions") for raw in agent_calls)
+        source_files.append({"importer": "agents", "path": "all --agent paths", "records": len(agent_calls)})
+        notes.append("Includes coding-agent sessions from the paths given with --agent; "
+                     "same redaction and provenance rules as every other source.")
+        if any(spec.startswith("aider=") for spec in agent_sources):
+            notes.append("Aider histories are task-level evidence (no model-level calls or usage); "
+                         "their traces carry assistant/task text and tool output but no replayable calls.")
     for kind, paths in inputs.items():
         importer = file_importers.IMPORTERS[kind]
         for path in paths:
@@ -274,7 +231,7 @@ def cmd_import(args) -> int:
             "App configuration supplies prompts and tool definitions; it is descriptive, not evidence of behavior."
         )
     store = storage.build_store(calls, app_config=app_config, source_files=source_files,
-                             notes=all_notes, session_meta=session_meta if agents else None)
+                             notes=all_notes)
     storage.save_store(store, _store_path(args))
     print(f"Imported to {_store_path(args)}")
     _print_usage_totals(store)
@@ -440,15 +397,11 @@ def build_parser() -> argparse.ArgumentParser:
     common_import.add_argument("--langfuse", nargs="*", help="Langfuse-style JSON exports to import")
     common_import.add_argument("--parquet", nargs="*", help="Parquet (or ZIP of traces.parquet) exports; needs pyarrow")
     common_import.add_argument("--app-config", help="App configuration JSON: prompts, tool definitions, provider options")
-    common_import.add_argument("--agents", action="store_true",
-                               help="Also import locally recorded coding-agent sessions (Codex, Claude Code, OpenCode, Cursor, Cline, Gemini CLI, Copilot CLI) from their default folders")
-    common_import.add_argument("--agent-limit", type=int, default=200,
-                               help="Maximum agent session files per agent (newest first, default: %(default)s)")
-    common_import.add_argument("--aider", nargs="*", metavar="HISTORY_MD",
-                               help="Aider chat-history files (.aider.chat.history.md) — project-local, so paths must be explicit")
-    common_import.add_argument("--devin", action="store_true",
-                               help="EXPLICIT opt-in: import Devin cloud sessions via the official API. "
-                                    "Requires DEVIN_API_KEY and DEVIN_ORG_ID in the environment; task-level metadata only")
+    common_import.add_argument("--agent", action="append", metavar="AGENT=PATH",
+                               help="Coding-agent sessions to import: a session file or folder for one agent, "
+                                    "e.g. codex=~/.codex/sessions. Repeat for more. Agents: "
+                                    + ", ".join(sorted(layouts.FOLDER_LAYOUTS)) + ". "
+                                    "SwitchIt never looks for sessions itself; the Pellet skill finds them.")
 
     sub = subparsers.add_parser("import", parents=[common_import], help="Import and normalize traces into the canonical store")
     add_state_args(sub)

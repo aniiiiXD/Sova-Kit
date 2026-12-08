@@ -19,7 +19,7 @@ from switchit.importers.openclaw import import_openclaw
 from switchit.importers.opencode import import_opencode
 from switchit.importers.registry import drop_copied_traces, import_agent_sessions
 from switchit.normalization import make_call
-from switchit.source_discovery import discover_agent_sessions
+from switchit.importers.layouts import session_files
 
 
 def replies(calls):
@@ -380,7 +380,7 @@ class OpenClawTest(unittest.TestCase):
         _write_jsonl(folder / "s-live.jsonl", session("s-live", 1, 10))
         _write_jsonl(folder / "s-old.jsonl.reset.2026-03-26T23-59-49.043Z", session("s-old", 2, 20))
         (folder / "sessions.json").write_text("{}", encoding="utf-8")
-        found = discover_agent_sessions(["openclaw"], defaults={"openclaw": [folder.parent.parent]})
+        found = session_files("openclaw", folder.parent.parent)
         self.assertEqual(len(found), 2)
         calls = import_agent_sessions(found)
         self.assertEqual({c["trace_id"] for c in calls}, {"openclaw:s-live", "openclaw:s-old"})
@@ -391,23 +391,23 @@ class OpenClawTest(unittest.TestCase):
         self.assertEqual(len([c for c in calls if c["model"] == "tool-result"]), 3)
 
 
-class DiscoveryTest(unittest.TestCase):
+class LayoutTest(unittest.TestCase):
     def test_claude_desktop_sessions_skip_audit_copies(self):
         root = Path(tempfile.mkdtemp()) / "local-agent-mode-sessions"
         session = root / "org" / "acct" / "local_1"
         _write_jsonl(session / "audit.jsonl", [{"type": "user"}])
         _write_jsonl(session / ".claude" / "projects" / "-sessions-x" / "s1.jsonl", [{"type": "user"}])
-        found = discover_agent_sessions(["claude-code"], defaults={"claude-code": [root]})
+        found = session_files("claude-code", root)
         self.assertEqual([Path(e["path"]).name for e in found], ["s1.jsonl"])
 
     def test_database_agents_are_found_as_single_files(self):
         folder = Path(tempfile.mkdtemp())
         (folder / "opencode.db").write_bytes(b"")
         (folder / "state.vscdb").write_bytes(b"")
-        found = discover_agent_sessions(["opencode", "cursor-editor"], defaults={
-            "opencode": [folder / "opencode.db", folder / "missing.db"],
-            "cursor-editor": [folder / "state.vscdb"]})
+        found = session_files("opencode", folder / "opencode.db") + session_files("cursor-editor", folder)
         self.assertEqual(sorted(e["agent"] for e in found), ["cursor-editor", "opencode"])
+        with self.assertRaises(FileNotFoundError):
+            session_files("opencode", folder / "missing.db")
 
 
 if __name__ == "__main__":

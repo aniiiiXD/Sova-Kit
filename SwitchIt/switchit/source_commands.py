@@ -13,7 +13,7 @@ def cmd_inventory(args):
     from .importers.registry import IMPORTERS_BY_AGENT
     if not roots or set(roots) - set(IMPORTERS_BY_AGENT):
         raise ValueError('roots must use supported agent importer names')
-    inventory = inventory_sources(defaults=roots, limit=args.limit, previous=read_json(args.previous) if args.previous else None)
+    inventory = inventory_sources(roots, limit=args.limit, previous=read_json(args.previous) if args.previous else None)
     atomic_write_json(args.output, inventory)
     print(json.dumps({'sources': len(inventory['sources']), 'complete': inventory['complete'], 'output':args.output}))
     return 0

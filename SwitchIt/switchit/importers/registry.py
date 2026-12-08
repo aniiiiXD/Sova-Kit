@@ -7,6 +7,7 @@ import json
 import sqlite3
 import sys
 
+from switchit.importers.aider import import_aider
 from switchit.importers.claude_code import import_claude_code
 from switchit.importers.cline import import_cline
 from switchit.importers.codex import import_codex
@@ -31,11 +32,12 @@ IMPORTERS_BY_AGENT = {
     "muse": import_muse_tree,
     "grok-build": import_grok_build,
     "openclaw": import_openclaw,
+    "aider": import_aider,
 }
 
 
 def import_agent_sessions(sessions: list, *, importers=None) -> list:
-    """Run the per-agent importers over discovered or explicitly given sessions."""
+    """Run the per-agent importers over the session files the caller named."""
     importers = IMPORTERS_BY_AGENT if importers is None else importers
     raw_calls = []
     for entry in sessions:

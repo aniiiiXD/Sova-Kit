@@ -1,13 +1,11 @@
 import json
-import os
 import shutil
-import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from switchit import agent_sessions, core, demo_data, devin
+from switchit import core
+from switchit.importers import grok_build, muse
 
 
 class MuseGrokTests(unittest.TestCase):
@@ -51,7 +49,7 @@ class MuseGrokTests(unittest.TestCase):
                           "usage": {"input_tokens": 900, "output_tokens": 120}}}))
         ]
         (session_dir / "session.jsonl").write_text("\n".join(lines), encoding="utf-8")
-        raws = agent_sessions.import_muse(session_dir / "session.jsonl")
+        raws = muse.import_muse(session_dir / "session.jsonl")
         calls = [core.make_call(raw, "agents", "muse") for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -82,7 +80,7 @@ class MuseGrokTests(unittest.TestCase):
                          session_id="child-1")),
         ]
         (child / "session.jsonl").write_text("\n".join(child_log), encoding="utf-8")
-        raws = agent_sessions.import_muse_tree(Path(self.tmp) / "muse" / "s")
+        raws = muse.import_muse_tree(Path(self.tmp) / "muse" / "s")
         trace_ids = {raw["trace_id"] for raw in raws}
         self.assertIn("muse:sess-1", trace_ids)
         self.assertIn("muse:child-1", trace_ids)
@@ -95,7 +93,7 @@ class MuseGrokTests(unittest.TestCase):
                                {"kind": "run", "run_id": "r", "event": {"kind": "started",
                                 "prompt": "my password: Sup3rSecret! and mail me@x.io"}}),
         ), encoding="utf-8")
-        raws = agent_sessions.import_muse(session_dir / "session.jsonl")
+        raws = muse.import_muse(session_dir / "session.jsonl")
         calls = [core.make_call(raw, "agents", "muse") for raw in raws]
         store = core.build_store(calls)
         joined = json.dumps(store)
@@ -124,7 +122,7 @@ class MuseGrokTests(unittest.TestCase):
         (session_dir / "updates.jsonl").write_text(json.dumps({
             "timestamp": 1, "method": "session/update",
             "params": {"update": {"sessionUpdate": "turn_completed", "stopReason": "end_turn"}}}), encoding="utf-8")
-        raws = agent_sessions.import_grok_build(session_dir)
+        raws = grok_build.import_grok_build(session_dir)
         calls = [core.make_call(raw, "agents", "grok") for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -145,7 +143,7 @@ class MuseGrokTests(unittest.TestCase):
         self.assertTrue(any("file edited" in c["request"]["messages"][0]["content"] for c in tool_result))
 
     def test_grok_build_missing_directory_returns_empty(self):
-        self.assertEqual(agent_sessions.import_grok_build(Path(self.tmp) / "nope"), [])
+        self.assertEqual(grok_build.import_grok_build(Path(self.tmp) / "nope"), [])
 
 
 if __name__ == "__main__":

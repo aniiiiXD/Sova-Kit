@@ -3,7 +3,7 @@ from pathlib import Path
 import hashlib
 
 from switchit.contracts import fingerprint, require
-from switchit.source_discovery import AGENT_DEFAULTS, discover_agent_sessions
+from switchit.importers.layouts import session_files
 
 
 def source_digest(path):
@@ -20,21 +20,22 @@ def source_digest(path):
     return digest.hexdigest()
 
 
-def inventory_sources(defaults=None, limit=200, previous=None):
+def inventory_sources(roots, limit=200, previous=None):
+    """Inventory the session folders the caller names: {agent: [path, ...]}."""
     require(isinstance(limit, int) and limit > 0, 'limit must be positive')
-    defaults = AGENT_DEFAULTS if defaults is None else defaults
+    require(isinstance(roots, dict) and roots, 'roots must name at least one agent folder')
     previous = {item['source_id']: item for item in (previous or {}).get('sources', [])}
     sources, coverage, seen = [], [], {}
-    for agent, roots in defaults.items():
-        for root in roots:
+    for agent, agent_roots in roots.items():
+        for root in ([agent_roots] if isinstance(agent_roots, (str, Path)) else agent_roots):
             root = Path(root).expanduser()
             status = {'agent': agent, 'root': str(root), 'status': 'complete', 'discovered': 0}
             if not root.exists():
                 coverage.append({**status, 'status': 'missing'})
                 continue
             try:
-                entries = discover_agent_sessions([agent], limit + 1, defaults={agent: [root]})
-            except OSError as error:
+                entries = session_files(agent, root, limit + 1)
+            except (OSError, ValueError) as error:
                 coverage.append({**status, 'status': 'unreadable', 'error': type(error).__name__})
                 continue
             status['discovered'] = len(entries[:limit])

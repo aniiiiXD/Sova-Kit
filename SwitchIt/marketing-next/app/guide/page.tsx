@@ -79,7 +79,7 @@ export default function Guide() {
         <pre>
           <code>
             {[
-              "switchit import --agents --state-dir .switchit",
+              "switchit import --agent codex=~/.codex/sessions --agent claude-code=~/.claude/projects --state-dir .switchit",
               "switchit profile --state-dir .switchit",
               "switchit map --state-dir .switchit",
               "switchit cases --state-dir .switchit",

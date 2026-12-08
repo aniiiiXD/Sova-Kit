@@ -8,9 +8,10 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
-from switchit import agent_sessions, core, demo_data, devin
+from switchit import core, demo_data
+from switchit.importers import (aider, claude_code, cline, codex, copilot_cli, cursor, gemini_cli,
+                                layouts, opencode, registry)
 
 
 class RedactionTests(unittest.TestCase):
@@ -357,7 +358,7 @@ class AgentSessionTests(unittest.TestCase):
             "not json at all",
         ]
         path = self.write("codex/rollout-test.jsonl", "\n".join(lines))
-        raws = agent_sessions.import_codex(path)
+        raws = codex.import_codex(path)
         calls = [core.make_call(raw, "agents", str(path)) for raw in raws]
         store = core.build_store(calls)
         self.assertEqual(store["totals"]["calls"], 4)  # user turn, fn call, fn output, assistant
@@ -403,49 +404,9 @@ class AgentSessionTests(unittest.TestCase):
 
             with zstandard.open(path, "wt", encoding="utf-8") as stream:
                 stream.write(raw_text)
-        raws = agent_sessions.import_codex(path)
+        raws = codex.import_codex(path)
         calls = [core.make_call(raw, "agents", str(path)) for raw in raws]
         self.assertTrue(any(c["response"]["text"] == "compressed history" for c in calls))
-
-    def test_codex_thread_catalog_tags_cloud_vs_local(self):
-        catalog_db = Path(self.tmp) / "codex-dev.db"
-        connection = sqlite3.connect(catalog_db)
-        connection.execute(
-            "CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT,"
-            " display_title TEXT, source_created_at REAL, source_updated_at REAL,"
-            " cwd TEXT, source_kind TEXT, source_detail TEXT, model_provider TEXT,"
-            " git_branch TEXT)"
-        )
-        connection.execute(
-            "INSERT INTO local_thread_catalog VALUES ('h', 'abc-123', 'Refactor auth flow',"
-            " 1.0, 2.0, '/repo', 'codex-cli', NULL, 'openai', 'main')"
-        )
-        connection.commit()
-        connection.close()
-        rollout = self.write(
-            "codex/rollout-abc.jsonl",
-            "\n".join([
-                json.dumps({"type": "session_meta", "payload": {"session_id": "abc-123"}}),
-                json.dumps({"type": "response_item", "payload": {
-                    "type": "message", "role": "assistant",
-                    "content": [{"type": "output_text", "text": "Refactored the auth flow."}]}}),
-            ]),
-        )
-        sessions = [{"agent": "codex", "path": str(rollout)}]
-        try:
-            meta = agent_sessions.collect_session_meta(sessions, catalog_db=catalog_db)
-            self.assertEqual(meta["codex:abc-123"]["title"], "Refactor auth flow")
-            self.assertEqual(meta["codex:abc-123"]["origin"], "local")
-            self.assertEqual(meta["codex:abc-123"]["cwd"], "/repo")
-            # build_store merges the metadata into the trace.
-            raws = agent_sessions.import_agent_sessions(sessions)
-            calls = [core.make_call(raw, "agents", "codex") for raw in raws]
-            store = core.build_store(calls, session_meta=meta)
-            trace = store["traces"][0]
-            self.assertEqual(trace["title"], "Refactor auth flow")
-            self.assertEqual(trace["origin"], "local")
-        finally:
-            pass
 
     def test_claude_code_transcript_parses_tools_results_and_usage(self):
         lines = [
@@ -467,7 +428,7 @@ class AgentSessionTests(unittest.TestCase):
             json.dumps({"type": "file-history-snapshot", "sessionId": "s1"}),
         ]
         path = self.write("claude/session-s1.jsonl", "\n".join(lines))
-        raws = agent_sessions.import_claude_code(path)
+        raws = claude_code.import_claude_code(path)
         calls = [core.make_call(raw, "agents", str(path)) for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -507,7 +468,7 @@ class AgentSessionTests(unittest.TestCase):
                                         "state": {"input": {"path": "README.md"}}}),))
         connection.commit()
         connection.close()
-        raws = agent_sessions.import_opencode(db_path)
+        raws = opencode.import_opencode(db_path)
         calls = [core.make_call(raw, "agents", str(db_path)) for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -539,7 +500,7 @@ class AgentSessionTests(unittest.TestCase):
             connection.execute("INSERT INTO blobs VALUES (?, ?)", (os.urandom(16).hex(), blob))
         connection.commit()
         connection.close()
-        raws = agent_sessions.import_cursor(chat_dir)
+        raws = cursor.import_cursor(chat_dir)
         calls = [core.make_call(raw, "agents", str(chat_dir)) for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -552,28 +513,20 @@ class AgentSessionTests(unittest.TestCase):
         self.assertEqual(calls[-1]["usage"]["basis"], "unknown")  # Cursor reports no usage
         self.assertNotIn("boss@corp.io", json.dumps(store))
 
-    def test_discovery_finds_fixture_folders_and_skips_missing_agents(self):
-        self.write("codex/rollout-x.jsonl", json.dumps(
+    def test_layouts_expand_only_the_folder_given(self):
+        self.write("codex/2026/12/08/rollout-x.jsonl", json.dumps(
             {"type": "session_meta", "payload": {"session_id": "x"}}))
-        sessions = agent_sessions.discover_agent_sessions(
-            kinds=["codex"], limit=10)
-        # Discovery reads real home folders; point it at the fixture via monkeypatching.
-        original = agent_sessions.AGENT_DEFAULTS
-        try:
-            agent_sessions.AGENT_DEFAULTS = {
-                "codex": [Path(self.tmp) / "codex"],
-                "claude-code": [Path(self.tmp) / "claude"],
-                "opencode": [Path(self.tmp) / "opencode.db"],
-                "cursor": [Path(self.tmp) / "chats"],
-            }
-            sessions = agent_sessions.discover_agent_sessions(limit=10)
-            self.assertEqual([entry["agent"] for entry in sessions], ["codex"])
-            self.assertIn("rollout-x", sessions[0]["path"])
-        finally:
-            agent_sessions.AGENT_DEFAULTS = original
+        self.write("codex/notes.txt", "not a session")
+        sessions = layouts.session_files("codex", Path(self.tmp) / "codex")
+        self.assertEqual([entry["agent"] for entry in sessions], ["codex"])
+        self.assertIn("rollout-x", sessions[0]["path"])
+        with self.assertRaises(FileNotFoundError):
+            layouts.session_files("codex", Path(self.tmp) / "missing")
+        with self.assertRaises(ValueError):
+            layouts.session_files("not-an-agent", Path(self.tmp))
 
     def test_import_agent_sessions_skips_unreadable_files(self):
-        raws = agent_sessions.import_agent_sessions([
+        raws = registry.import_agent_sessions([
             {"agent": "claude-code", "path": str(Path(self.tmp) / "does-not-exist.jsonl")},
             {"agent": "unknown-agent", "path": "whatever"},
         ])
@@ -598,7 +551,7 @@ class AgentSessionTests(unittest.TestCase):
                     {"type": "tool_result", "tool_use_id": "t1", "name": "read_file",
                      "content": "def main(): pass"}]},
             ]}), encoding="utf-8")
-        raws = agent_sessions.import_cline(Path(self.tmp) / "cline" / "data")
+        raws = cline.import_cline(Path(self.tmp) / "cline" / "data")
         calls = [core.make_call(raw, "agents", "cline") for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -626,7 +579,7 @@ class AgentSessionTests(unittest.TestCase):
             {"ts": 1, "type": "say", "say": "api_req_started",
              "text": json.dumps({"request": "claude", "tokensIn": 300, "tokensOut": 70})},
         ]), encoding="utf-8")
-        raws = agent_sessions.import_cline(task_dir)
+        raws = cline.import_cline(task_dir)
         calls = [core.make_call(raw, "agents", "cline-legacy") for raw in raws]
         store = core.build_store(calls)
         self.assertEqual(store["totals"]["calls"], 3)
@@ -645,7 +598,7 @@ class AgentSessionTests(unittest.TestCase):
             "> Commit abc1234 refactor  ",
             "",
         ]))
-        raws = agent_sessions.import_aider(history)
+        raws = aider.import_aider(history)
         calls = [core.make_call(raw, "agents", str(history)) for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -673,7 +626,7 @@ class AgentSessionTests(unittest.TestCase):
                  "result": [{"functionResponse": {"response": {"output": "index.ts"}}}],
                  "status": "success"}]}]}}),
         ]))
-        raws = agent_sessions.import_gemini_cli(session_file)
+        raws = gemini_cli.import_gemini_cli(session_file)
         calls = [core.make_call(raw, "agents", str(session_file)) for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -713,7 +666,7 @@ class AgentSessionTests(unittest.TestCase):
         session_dir.mkdir(parents=True)
         (session_dir / "events.jsonl").write_text(
             "\n".join(json.dumps(event) for event in events), encoding="utf-8")
-        raws = agent_sessions.import_copilot_cli(session_dir / "events.jsonl")
+        raws = copilot_cli.import_copilot_cli(session_dir / "events.jsonl")
         calls = [core.make_call(raw, "agents", "copilot") for raw in raws]
         store = core.build_store(calls)
         trace = store["traces"][0]
@@ -724,62 +677,6 @@ class AgentSessionTests(unittest.TestCase):
         self.assertEqual(final["usage"]["output_tokens"], 120)
         system = [m for m in calls[1]["request"]["messages"] if m["role"] == "system"]
         self.assertTrue(system and "Copilot" in system[0]["content"])
-
-
-class DevinTests(unittest.TestCase):
-    """Tests for the Devin cloud importer (mocked API, no network)."""
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="switchit-devin-")
-        self.addCleanup(shutil.rmtree, self.tmp)
-
-    def test_session_objects_become_task_level_traces(self):
-        sessions = [
-            {"session_id": "dev-1", "prompt": "Migrate the auth module", "status": "exit",
-             "pull_requests": [{"pr_url": "https://github.com/x/y/pull/9"}],
-             "acus_consumed": 12},
-            {"session_id": "dev-2", "title": "Add tests", "status": "running"},
-        ]
-        raws = devin.import_devin(sessions)
-        calls = [core.make_call(raw, "devin", "api.devin.ai") for raw in raws]
-        store = core.build_store(
-            calls,
-            session_meta={"devin:dev-1": {"origin": "cloud (Devin)"},
-                          "devin:dev-2": {"origin": "cloud (Devin)"}},
-        )
-        traces = {t["trace_id"]: t for t in store["traces"]}
-        self.assertIn("devin:dev-1", traces)
-        self.assertEqual(traces["devin:dev-1"]["origin"], "cloud (Devin)")
-        self.assertIn("Migrate the auth module", " ".join(traces["devin:dev-1"]["user_requests"]))
-        # The outcome summary lives on the call's response, derived from metadata.
-        outcome_call = [c for c in calls if c["trace_id"] == "devin:dev-1"][0]
-        self.assertIn("pull_requests=1", outcome_call["response"]["text"])
-        self.assertIn("status=exit", outcome_call["response"]["text"])
-        # ACUs are compute units, not tokens: they must never enter token totals.
-        self.assertNotIn("acus_consumed=12".split("=")[1], json.dumps(traces["devin:dev-1"]["usage"]))
-
-    def test_remote_import_requires_env_credentials(self):
-        saved = {key: os.environ.get(key) for key in ("DEVIN_API_KEY", "DEVIN_ORG_ID")}
-        try:
-            for key in saved:
-                os.environ.pop(key, None)
-            with self.assertRaises(devin.DevinError) as caught:
-                devin.import_devin_remote()
-            self.assertIn("DEVIN_API_KEY", str(caught.exception))
-        finally:
-            for key, value in saved.items():
-                if value is not None:
-                    os.environ[key] = value
-
-    def test_remote_import_follows_cursor_and_caps_limit(self):
-        page_one = {"items": [{"session_id": f"dev-{i}", "status": "exit"} for i in range(50)],
-                    "has_more": True, "end_cursor": "cursor-1"}
-        page_two = {"items": [{"session_id": f"dev-{i}", "status": "exit"} for i in range(50, 80)],
-                    "has_more": False}
-        with mock.patch.object(devin, "_fetch_json", side_effect=[page_one, page_two]):
-            raws = devin.import_devin_remote(limit=80, api_key="k", org_id="o")
-        self.assertEqual(len(raws), 80)
-        self.assertTrue(all(raw["trace_id"].startswith("devin:") for raw in raws))
 
 
 class CaseSelectionTests(unittest.TestCase):

@@ -109,16 +109,21 @@ Without `--remote`, live targets refuse to run. With it, the redacted case reque
 
 ## Traces you already have: coding agents
 
-Most developers already have rich agent traces on disk without ever instrumenting anything. SwitchIt reads them directly, with the same redaction and provenance rules as every other source:
+Most developers already have rich agent traces on disk without ever instrumenting anything. SwitchIt reads them, with the same redaction and provenance rules as every other source. It never searches your home folder: you (or an agent following the [Pellet skill](skills/pellet/SKILL.md)) find the sessions and pass their paths.
 
 ```sh
-switchit import --agents                        # Codex, Claude Code, OpenCode session folders
+switchit import --agent codex=~/.codex/sessions --agent claude-code=~/.claude/projects
 switchit profile                                # prompts, tool schemas, and provider mix
 ```
 
+`--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
+
 - **Codex**: `~/.codex/sessions/**/*.jsonl` — model calls, `function_call`s and outputs, token counts
 - **Claude Code**: `~/.claude/projects/**/*.jsonl` — transcripts with `tool_use` blocks and per-message usage
-- **OpenCode**: `~/.local/share/opencode/opencode.db` — message/part tables (read-only SQLite)
+- **OpenCode**: `~/.local/share/opencode/opencode.db` — new `session_message` and legacy message/part tables, read from a copy
+- **Claude desktop (agent mode)**: `~/Library/Application Support/Claude/local-agent-mode-sessions/` — read as `claude-code`
+- **Cursor editor**: `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` — as `cursor-editor`
+- **OpenClaw**: `~/.openclaw/agents/` — session JSONL including reset sessions
 - **Muse Code** (Meta): `~/.local/share/muse/sessions/**/session.jsonl` — event-sourced logs: runs, tool calls + results, recorded usage; subagent logs import as their own traces
 - **Grok Build** (xAI): `~/.grok/sessions/<cwd>/<id>/` — schema-accurate parser built from the open-source xai-org/grok-build storage module: `chat_history.jsonl` ConversationItems (user_query stripped, tool_calls, tool_results), `summary.json`, `system_prompt.txt`, session-level usage from `signals.json` (estimator-labeled), stop reasons and failed-tool marks backfilled from `updates.jsonl`
 - **Dot** (OpenAI): dot's own context is cloud-side, but **dot-created Codex threads on your Mac are local rollouts** — already covered by the Codex importer; no separate importer needed
@@ -126,11 +131,10 @@ switchit profile                                # prompts, tool schemas, and pro
 - **Cline**: `~/.cline/data/sessions/` and VS Code `globalStorage/saoudrizwan.claude-dev/tasks/` — SDK message files with per-message metrics, legacy task conversations with usage from `ui_messages.json`
 - **Gemini CLI**: `~/.gemini/tmp/*/chats/session-*.jsonl` — records with `toolCalls` (args, results, status) and per-message token counts; `$set`/`$patch`/`$rewindTo` update records applied by id
 - **Copilot CLI** (incl. Desktop-bundled sessions): `~/.copilot/session-state/*/events.jsonl` — the event log: prompts, `assistant.message` with `toolRequests`, tool results, `session.usage_record` usage, system prompt
-- **Aider**: explicit paths only (`--aider .aider.chat.history.md`) — histories live per-project. Task-level evidence: prompts, assistant text, tool output as blockquotes; no structured tool calls or usage, and traces are marked accordingly
-- **Devin** (cloud): explicit opt-in (`--devin`, needs `DEVIN_API_KEY` + `DEVIN_ORG_ID` in the environment) via the official v3 API — task-level metadata per session (prompt, status, pull requests, ACU consumption; ACUs are compute units and stay out of token totals). Message-level transcripts are not exposed by the API, so these traces support workflow discovery, not replay
+- **Aider**: `--agent aider=<project or .aider.chat.history.md>` — histories live per-project. Task-level evidence: prompts, assistant text, tool output as blockquotes; no structured tool calls or usage, and traces are marked accordingly
 - **Windsurf**: not supported — no publicly documented chat-store format (it is mid-migration to Devin per community research); will follow once a format is public
 
-Everything downstream — workflow map, replay cases with tool fixtures, migration report — works the same on these as on any other source. `--agent-limit` caps how many session files are read (newest first, default 200).
+Everything downstream — workflow map, replay cases with tool fixtures, migration report — works the same on these as on any other source. Sessions stored twice (forks, copies, one agent importing another's sessions) are counted once when all paths go in one import.
 
 ## If your workflow already uses business tools (Supermemory, internal APIs, …)
 

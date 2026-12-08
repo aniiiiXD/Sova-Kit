@@ -10,15 +10,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from switchit import agent_sessions, source_discovery
-from switchit.importers import registry
 
 
 class ModuleBoundaryTests(unittest.TestCase):
     def test_focused_modules_do_not_load_legacy_facades_or_execution(self):
         # Fresh interpreters reveal accidental eager imports hidden by test order.
         for module in (
-            "source_discovery", "importers.codex", "importers.claude_code",
+            "importers.layouts", "importers.codex", "importers.claude_code",
             "hierarchy", "workflow_discovery", "evaluation",
         ):
             with self.subTest(module=module):
@@ -33,14 +31,14 @@ class ModuleBoundaryTests(unittest.TestCase):
                 )
                 loaded = set(json.loads(completed.stdout))
                 self.assertFalse(loaded.intersection({
-                    "switchit.core", "switchit.runner", "switchit.agent_sessions",
+                    "switchit.core", "switchit.runner",
                     "switchit.cli", "switchit.mcp_server", "switchit.providers",
                     "switchit.replay", "switchit.reporting",
                 }))
 
     def test_implementations_do_not_depend_on_compatibility_facades(self):
         package = Path(__file__).resolve().parents[1] / "switchit"
-        forbidden = {"core", "runner", "agent_sessions"}
+        forbidden = {"core", "runner"}
         for path in package.rglob("*.py"):
             if path.stem in forbidden or path.name == "__init__.py":
                 continue
@@ -60,8 +58,6 @@ class ModuleBoundaryTests(unittest.TestCase):
             ("core", "hierarchy", "build_traces"),
             ("core", "workflow_discovery", "group_workflows"),
             ("core", "cases", "select_cases"),
-            ("agent_sessions", "importers.codex", "import_codex"),
-            ("agent_sessions", "importers.muse", "import_muse_tree"),
             ("runner", "evaluation", "evaluate_check"),
             ("runner", "replay", "run_replay"),
             ("runner", "reporting", "write_report"),
@@ -70,32 +66,6 @@ class ModuleBoundaryTests(unittest.TestCase):
                 old = importlib.import_module(f"switchit.{facade}")
                 new = importlib.import_module(f"switchit.{owner}")
                 self.assertIs(getattr(old, name), getattr(new, name))
-
-    def test_legacy_discovery_override_does_not_mutate_new_module(self):
-        original = source_discovery.AGENT_DEFAULTS
-        with tempfile.TemporaryDirectory() as folder:
-            session = Path(folder) / "session.jsonl"
-            session.write_text("{}\n")
-            defaults = {"claude-code": [Path(folder)]}
-            with patch.object(agent_sessions, "AGENT_DEFAULTS", defaults):
-                self.assertEqual(agent_sessions.discover_agent_sessions(), [
-                    {"agent": "claude-code", "path": str(session)},
-                ])
-                self.assertEqual(
-                    agent_sessions.discover_agent_sessions(),
-                    source_discovery.discover_agent_sessions(defaults=defaults),
-                )
-            self.assertIs(source_discovery.AGENT_DEFAULTS, original)
-
-    def test_legacy_importer_override_does_not_mutate_new_registry(self):
-        original = registry.IMPORTERS_BY_AGENT
-        fixture_importers = {"fixture": lambda path: [{"source": path}]}
-        with patch.object(agent_sessions, "IMPORTERS_BY_AGENT", fixture_importers):
-            self.assertEqual(
-                agent_sessions.import_agent_sessions([{"agent": "fixture", "path": "fixture.jsonl"}]),
-                [{"source": "fixture.jsonl"}],
-            )
-        self.assertIs(registry.IMPORTERS_BY_AGENT, original)
 
 
 if __name__ == "__main__":

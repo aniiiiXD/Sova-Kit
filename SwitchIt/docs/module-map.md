@@ -21,16 +21,14 @@ The default Python `run` command executes import → map → cases → replay �
 
 ## Python implementation: primary harness
 
-The Python implementation now has explicit source modules. The previous `core.py`, `agent_sessions.py`, and `runner.py` paths remain compatibility facades; new implementation code and tests should target the owners below. The CLI imports those owners directly.
+The Python implementation now has explicit source modules. The previous `core.py` and `runner.py` paths remain compatibility facades; new implementation code and tests should target the owners below. The CLI imports those owners directly.
 
 | Logical module | Responsibility | Implementation | Main output |
 | --- | --- | --- | --- |
 | Entry points and orchestration | Parse commands, choose paths and adapters, run stages | [cli.py](../switchit/cli.py), [__main__.py](../switchit/__main__.py), [pyproject.toml](../pyproject.toml) | Stage execution and console output |
-| Source discovery | Find supported local session files without parsing transcripts | [source_discovery.py](../switchit/source_discovery.py) | Agent/path inventory |
-| Session catalog | Read Codex catalog metadata, collect titles/origins, create discovery-only stubs | [session_catalog.py](../switchit/session_catalog.py) | Metadata and task-level records |
+| Session layouts | Expand a session folder the caller names into that agent's session files. SwitchIt does not search for sessions; the Pellet skill tells an agent how to find them | [importers/layouts.py](../switchit/importers/layouts.py) | Agent/path list |
 | File importers | Parse JSON/JSONL, OTLP, Langfuse-style exports, Parquet | [importers/files.py](../switchit/importers/files.py) | Raw call records |
 | Agent-session importers | Read each agent format; dispatch explicitly selected paths | [importers/](../switchit/importers), [registry.py](../switchit/importers/registry.py), [common.py](../switchit/importers/common.py) | Raw calls and source IDs |
-| Devin importer | Fetch authorized cloud session metadata and convert it to task records | [devin.py](../switchit/devin.py) | Task-level metadata, not full model-call recordings |
 | Import orchestration | Run selected file importers, normalize records, assemble a store | [ingestion.py](../switchit/ingestion.py): `import_store` | Canonical store document |
 | Redaction | Redact messages, tool schemas, values, and bounded excerpts | [redaction.py](../switchit/redaction.py) | Sanitized content |
 | Normalization | Convert raw records into the existing canonical call format | [normalization.py](../switchit/normalization.py): `make_call` | Canonical calls |
@@ -78,8 +76,9 @@ The original `hierarchy.py` still provides legacy call/trace/session containment
 flowchart TD
     Skill[Companion skill] -. guides agent .-> MCP[mcp_server.py]
     MCP --> CLI[cli.py]
-    CLI --> Discovery[source_discovery.py and session_catalog.py]
-    CLI --> Import[importers/ and devin.py]
+    Skill -. finds session paths .-> CLI
+    CLI --> Layouts[importers/layouts.py]
+    CLI --> Import[importers/]
     Import --> Helpers[Shared parsing helpers]
     CLI --> Normalize[normalization.py and redaction.py]
     CLI --> Store[storage.py]
@@ -217,7 +216,7 @@ Supermemory belongs at the business-tool/context boundary in this design. It sho
 
 ## Working on a module
 
-Edit the owner module, not the compatibility facade. Existing dictionary-based inputs/outputs and function signatures remain the contracts for this extraction. Agent discovery and importer dispatch also accept explicit registries for isolated use; their old facade signatures continue to honor `AGENT_DEFAULTS` and `IMPORTERS_BY_AGENT` overrides.
+Edit the owner module, not the compatibility facade. Existing dictionary-based inputs/outputs and function signatures remain the contracts for this extraction. Importer dispatch accepts an explicit registry for isolated use.
 
 Run the relevant existing tests and the module boundary tests, then the full offline suite with `python3 -m unittest discover -s tests`. Parser fixtures belong at the importer boundary; hierarchy fixtures should test recorded containment; workflow quality evals and richer causal-graph tests belong with the future implementations rather than being implied by this structural move.
 

@@ -5,7 +5,7 @@ description: Discover agent traces, reconstruct evidence-backed workflows, and v
 
 # SwitchIt!
 
-Move a user's workflow from a source agent or provider to a target while preserving its required outcomes. The shared workflow representation is the center: importing Codex, Claude Code, Devin, Grok, or Muse records does not itself establish that the target can execute that workflow.
+Move a user's workflow from a source agent or provider to a target while preserving its required outcomes. The shared workflow representation is the center: importing Codex, Claude Code, OpenCode, Grok, or Muse records does not itself establish that the target can execute that workflow.
 
 ## Working discipline
 
@@ -22,6 +22,10 @@ Move a user's workflow from a source agent or provider to a target while preserv
 Use Python switchit-harness 0.2.0 or later for the workflow commands below. The Python package is the execution engine. The npm `switchit-harness` package is a thin CLI/MCP launcher, not a second implementation; it requires Python 3.10+ and the separately installed Python engine. Set `SWITCHIT_PYTHON` to the intended interpreter when using that launcher. It does not install anything automatically.
 
 For MCP-capable agents, register `switchit-mcp` and inspect its advertised tools. Its stdout is reserved for protocol messages. Use the CLI when a required operation is not exposed by the connected MCP server. The examples below run the Python engine directly from a checkout or installed environment.
+
+## Coding-agent sessions on disk
+
+SwitchIt does not search for sessions. Find them first with the `pellet` skill (`skills/pellet/SKILL.md`), then import every location in one run: `python3 -m switchit.cli import --agent codex=~/.codex/sessions --agent claude-code=~/.claude/projects ...`. A wrong path or unknown agent name stops the import with an error.
 
 ## Live capture with Perch
 
