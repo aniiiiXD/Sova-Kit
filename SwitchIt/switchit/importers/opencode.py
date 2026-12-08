@@ -81,12 +81,13 @@ def _read_session_messages(connection, counters, seen) -> list:
                  "arguments": (part.get("state") or {}).get("input") or part.get("input") or {}}
                 for part in content if isinstance(part, dict) and part.get("type") == "tool"
             ]
+            provider = model.get("providerID") or "opencode"
             raw_calls.append({
                 "trace_id": trace_id,
                 "call_id": message_id,
                 "session_id": session_id,
                 "call_index": counters[session_id],
-                "provider": model.get("providerID") or "opencode",
+                "provider": provider,
                 "model": model.get("id"),
                 "request": {"messages": []},
                 "response": {"text": text, "tool_calls": tool_calls, "finish_reason": data.get("finish")},
@@ -94,6 +95,10 @@ def _read_session_messages(connection, counters, seen) -> list:
                 "timestamp": _iso_from_millis((data.get("time") or {}).get("created")),
             })
             counters[session_id] += 1
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "tool":
+                    raw_calls.extend(_tool_results(trace_id, session_id, counters, provider, part.get("id"),
+                                                   part.get("name") or part.get("tool"), part.get("state")))
         else:
             text = data.get("text") if isinstance(data.get("text"), str) else ""
             if text:
@@ -126,27 +131,70 @@ def _read_legacy_messages(connection, tables, counters, seen) -> list:
         text = "\n".join(part.get("text", "") for part in parts
                          if isinstance(part, dict) and part.get("type") == "text" and part.get("text"))
         if role == "assistant":
+            tools = [part for part in parts
+                     if isinstance(part, dict) and part.get("type") in ("tool", "tool-invocation")]
             tool_calls = [
-                {"name": part.get("tool") or part.get("name", ""),
+                {"id": part.get("callID") or part.get("id"), "name": part.get("tool") or part.get("name", ""),
                  "arguments": (part.get("state") or {}).get("input") or part.get("input") or {}}
-                for part in parts
-                if isinstance(part, dict) and part.get("type") in ("tool", "tool-invocation")
+                for part in tools
             ]
+            provider = data.get("providerID") or (data.get("model") or {}).get("providerID") or "opencode"
             raw_calls.append({
                 "trace_id": trace_id,
                 "call_id": row["id"],
                 "session_id": session_id,
                 "call_index": counters[session_id],
-                "provider": data.get("providerID") or (data.get("model") or {}).get("providerID") or "opencode",
+                "provider": provider,
                 "model": data.get("modelID") or (data.get("model") or {}).get("modelID"),
                 "request": {"messages": []},
                 "response": {"text": text, "tool_calls": tool_calls, "finish_reason": data.get("finish")},
                 "usage": _opencode_usage(data.get("tokens")),
             })
             counters[session_id] += 1
+            for part in tools:
+                raw_calls.extend(_tool_results(trace_id, session_id, counters, provider,
+                                               part.get("callID") or part.get("id"),
+                                               part.get("tool") or part.get("name"), part.get("state")))
         elif role == "user" and text:
             raw_calls.append(_user_turn(trace_id, row["id"], session_id, counters, text))
     return raw_calls
+
+
+def _tool_output(state) -> str:
+    """What a finished tool returned: newer stores keep content blocks, older ones a string."""
+    if state.get("status") == "error" or state.get("error") is not None:
+        error = state.get("error")
+        message = error.get("message") if isinstance(error, dict) else error
+        return f"Error: {message}" if message else "Error"
+    if isinstance(state.get("output"), str):
+        return state["output"]
+    parts = []
+    for block in state.get("content") or []:
+        if isinstance(block, dict) and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+        elif isinstance(block, dict) and block.get("type") == "file":
+            parts.append(f"[file {block.get('name') or block.get('mime') or ''}]".replace(" ]", "]"))
+    return "\n".join(parts)
+
+
+def _tool_results(trace_id, session_id, counters, provider, tool_call_id, name, state) -> list:
+    """The result OpenCode stored inside a tool part, as its own call; none while still running."""
+    if not isinstance(state, dict) or state.get("status") not in ("completed", "error"):
+        return []
+    call = {
+        "trace_id": trace_id,
+        "call_id": f"{trace_id}:tool:{tool_call_id or counters[session_id]}",
+        "session_id": session_id,
+        "call_index": counters[session_id],
+        "provider": provider,
+        "model": "tool-result",
+        "request": {"messages": [{"role": "tool", "name": name or "unknown_tool", "content": _tool_output(state),
+                                  **({"tool_call_id": str(tool_call_id)} if tool_call_id else {})}]},
+        "response": None,
+        "usage": None,
+    }
+    counters[session_id] += 1
+    return [call]
 
 
 def _user_turn(trace_id, message_id, session_id, counters, text) -> dict:

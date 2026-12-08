@@ -15,7 +15,8 @@ def import_cursor(path) -> list:
     Blobs are JSON messages {role, content}; usage is not reported, so these
     calls land in the `unknown` provenance bucket. Tool calls appear only in
     agentic chats and are extracted tolerantly from whatever block shape the
-    version used.
+    version used (current versions write AI SDK `tool-call` blocks, and
+    `tool` messages with `tool-result` blocks, which become tool-result calls).
     """
     path = Path(path)
     store_db = path if path.name == "store.db" else path / "store.db"
@@ -78,6 +79,24 @@ def _read_blobs(connection, chat_id, trace_id) -> list:
                     }
                 )
                 index += 1
+            elif role == "tool":
+                for tool_call_id, name, text in _tool_results(content):
+                    raw_calls.append(
+                        {
+                            "trace_id": trace_id,
+                            "call_id": f"{chat_id}:tool:{tool_call_id or index}",
+                            "session_id": chat_id,
+                            "call_index": index,
+                            "provider": "cursor",
+                            "model": "tool-result",
+                            "request": {"messages": [{"role": "tool", "name": name or "unknown_tool",
+                                                      "content": text,
+                                                      **({"tool_call_id": str(tool_call_id)} if tool_call_id else {})}]},
+                            "response": None,
+                            "usage": None,
+                        }
+                    )
+                    index += 1
             elif role == "user":
                 text = _content_text(content)
                 if text.strip():
@@ -116,11 +135,27 @@ def _cursor_assistant_content(content) -> tuple:
             texts.append(block["text"])
         wrapped = block.get("toolCall") or block.get("tool_use") or block.get("function_call")
         candidate = wrapped if isinstance(wrapped, dict) else block
-        name = candidate.get("name") or (candidate.get("function") or {}).get("name")
+        name = (candidate.get("name") or candidate.get("toolName")
+                or (candidate.get("function") or {}).get("name"))
         if name:
-            arguments = (candidate.get("arguments") or candidate.get("input")
+            arguments = (candidate.get("arguments") or candidate.get("input") or candidate.get("args")
                          or (candidate.get("function") or {}).get("arguments") or {})
             if isinstance(arguments, str):
                 arguments = _safe_json(arguments)
-            tool_calls.append({"name": name, "arguments": arguments if isinstance(arguments, dict) else {}})
+            call = {"name": name, "arguments": arguments if isinstance(arguments, dict) else {}}
+            identity = candidate.get("toolCallId") or candidate.get("id")
+            if identity:
+                call["id"] = str(identity)
+            tool_calls.append(call)
     return "\n".join(t for t in texts if t), tool_calls
+
+
+def _tool_results(content) -> list:
+    """(tool_call_id, name, text) for each `tool-result` block of a tool message."""
+    found = []
+    for block in content if isinstance(content, list) else []:
+        if isinstance(block, dict) and block.get("type") == "tool-result":
+            result = block.get("result")
+            text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            found.append((block.get("toolCallId"), block.get("toolName"), text))
+    return found

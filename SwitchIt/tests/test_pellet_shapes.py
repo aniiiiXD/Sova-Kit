@@ -89,6 +89,37 @@ class OpenCodeTablesTest(unittest.TestCase):
         self.assertIsNone(next(c for c in found if c["call_id"] == "msg_b1")["usage"])
         self.assertEqual(len([c for c in calls if c["model"] == "user-turn"]), 1)
 
+    def test_tool_results_follow_their_reply(self):
+        connection = sqlite3.connect(self.db)
+        connection.execute("INSERT INTO session_message VALUES ('msg_t1', 'ses_t', 'assistant', 1, 1, 1, ?)", (json.dumps({
+            "model": {"providerID": "anthropic", "id": "fable-5"}, "finish": "tool-calls",
+            "content": [{"type": "tool", "id": "t-ok", "name": "read",
+                         "state": {"status": "completed", "input": {"path": "a"},
+                                   "content": [{"type": "text", "text": "line one"},
+                                               {"type": "file", "name": "a.png", "mime": "image/png", "uri": "x"}]}},
+                        {"type": "tool", "id": "t-bad", "name": "bash",
+                         "state": {"status": "error", "input": {}, "error": {"type": "tool", "message": "exit 1"}}},
+                        {"type": "tool", "id": "t-run", "name": "bash", "state": {"status": "running", "input": {}}}]}),))
+        connection.execute("INSERT INTO message VALUES ('msg_o2', 'ses_old', 2, 2, ?)", (json.dumps({
+            "role": "assistant", "providerID": "openai", "modelID": "terra-1"}),))
+        connection.execute("INSERT INTO part VALUES ('prt_o2', 'msg_o2', 'ses_old', 2, 2, ?)", (json.dumps({
+            "type": "tool", "tool": "grep", "callID": "call-9",
+            "state": {"status": "completed", "input": {"q": "x"}, "output": "3 matches", "title": "grep"}}),))
+        connection.commit()
+        connection.close()
+        calls = import_opencode(self.db)
+        results = {c["request"]["messages"][0]["tool_call_id"]: c for c in calls if c["model"] == "tool-result"
+                   and c["trace_id"] in ("opencode:ses_t", "opencode:ses_old")}
+        self.assertEqual(set(results), {"t-ok", "t-bad", "call-9"})  # still running: no result yet
+        self.assertEqual(results["t-ok"]["request"]["messages"][0]["content"], "line one\n[file a.png]")
+        self.assertEqual(results["t-bad"]["request"]["messages"][0]["content"], "Error: exit 1")
+        self.assertEqual(results["call-9"]["request"]["messages"][0]["content"], "3 matches")
+        legacy = next(c for c in calls if c["call_id"] == "msg_o2")
+        self.assertEqual(legacy["response"]["tool_calls"][0]["id"], "call-9")
+        session = [c for c in calls if c["trace_id"] == "opencode:ses_t"]
+        self.assertEqual([c["model"] for c in session], ["fable-5", "tool-result", "tool-result"])
+        self.assertEqual([c["call_index"] for c in session], [0, 1, 2])
+
     def test_live_database_is_read_through_a_copy(self):
         # A writer holding the database open must not block or be touched.
         holder = sqlite3.connect(self.db)
@@ -320,7 +351,7 @@ class CursorEditorTest(unittest.TestCase):
             "a2": {"_v": 3, "type": 2, "bubbleId": "a2", "text": "",
                    "toolFormerData": {"toolCallId": "tc1", "name": "read_file", "tool": 5,
                                       "params": json.dumps({"path": "a.py"}), "modelCallId": "m1",
-                                      "status": "completed"},
+                                      "status": "completed", "result": json.dumps({"contents": "x = 1"})},
                    "tokenCount": zero, "createdAt": "2026-11-07T10:00:02.000Z"},
             "a3": {"_v": 3, "type": 2, "bubbleId": "a3", "text": "Tests added.",
                    "modelInfo": {"modelName": "composer-2.5"},
@@ -349,6 +380,18 @@ class CursorEditorTest(unittest.TestCase):
         self.assertEqual(found[1]["model"], "composer-2.5")
         self.assertEqual(found[1]["usage"]["input_tokens"], 1200)
         self.assertEqual(len([c for c in calls if c["model"] == "user-turn"]), 1)
+        self.assertEqual([c["model"] for c in calls][1:4], ["default", "tool-result", "composer-2.5"])
+        result = calls[2]["request"]["messages"][0]
+        self.assertEqual((result["tool_call_id"], result["name"]), ("tc1", "read_file"))
+        self.assertEqual(json.loads(result["content"]), {"contents": "x = 1"})
+
+    def test_tool_results_only_for_finished_calls(self):
+        from switchit.importers.cursor_editor import _tool_result
+        self.assertEqual(_tool_result({"name": "run", "status": "error", "error": {"message": "denied"}}),
+                         "Error: denied")
+        self.assertIsNone(_tool_result({"name": "run", "status": "loading"}))
+        self.assertIsNone(_tool_result({"name": "run", "status": "cancelled", "result": "partial"}))
+        self.assertIsNone(_tool_result({"name": "edit", "status": "completed", "result": None}))
 
 
 class OpenClawTest(unittest.TestCase):

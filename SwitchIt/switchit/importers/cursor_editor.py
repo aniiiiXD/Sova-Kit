@@ -17,8 +17,9 @@ def import_cursor_editor(path) -> list:
     is a `bubbleId:<composerId>:<bubbleId>` row: type 1 is the user, type 2
     the assistant. An assistant bubble holds text or one tool call; bubbles
     that hold only thinking, or nothing, are not replies. Bubbles no header
-    lists (superseded turns) are not read. Cursor writes token counts as zero,
-    so usage is recorded only when a count is non-zero.
+    lists (superseded turns) are not read. A finished tool call's result
+    (or error) follows it as a tool-result call. Cursor writes token counts
+    as zero, so usage is recorded only when a count is non-zero.
     """
     path = Path(path)
     if not path.exists():
@@ -108,4 +109,27 @@ def _composer_calls(composer_id, headers, bubbles, default_model) -> list:
                          "finish_reason": "tool_calls" if tool_calls else "stop"},
             "usage": usage,
         })
+        result = _tool_result(tool)
+        if result is not None:
+            calls.append({**base, "call_id": f"{composer_id}:{bubble_id}:result", "call_index": len(calls),
+                          "model": "tool-result",
+                          "request": {"messages": [{"role": "tool", "name": tool["name"], "content": result,
+                                                    **({"tool_call_id": str(tool["toolCallId"])}
+                                                       if tool.get("toolCallId") else {})}]},
+                          "response": None, "usage": None})
     return calls
+
+
+def _tool_result(tool):
+    """What a finished tool returned, as text; None while it runs, when cancelled, or when nothing was kept."""
+    if not tool.get("name"):
+        return None
+    if tool.get("status") == "error":
+        error = tool.get("error")
+        if isinstance(error, dict):
+            error = error.get("message") or json.dumps(error, ensure_ascii=False)
+        return f"Error: {error}" if error else "Error"
+    if tool.get("status") != "completed" or tool.get("result") is None:
+        return None
+    result = tool["result"]
+    return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)

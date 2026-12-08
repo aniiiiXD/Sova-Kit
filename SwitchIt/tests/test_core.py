@@ -522,6 +522,33 @@ class AgentSessionTests(unittest.TestCase):
         self.assertEqual(calls[-1]["usage"]["basis"], "unknown")  # Cursor reports no usage
         self.assertNotIn("boss@corp.io", json.dumps(store))
 
+    def test_cursor_chat_store_reads_ai_sdk_tool_blocks_and_results(self):
+        chat_dir = Path(self.tmp) / "chats" / "ws1" / "chat2"
+        chat_dir.mkdir(parents=True)
+        connection = sqlite3.connect(chat_dir / "store.db")
+        connection.execute("CREATE TABLE blobs (id TEXT, data BLOB)")
+        blobs = [
+            json.dumps({"role": "user", "content": "Find the configs"}),
+            json.dumps({"role": "assistant", "id": "a1", "content": [
+                {"type": "redacted-reasoning", "data": "opaque"},
+                {"type": "tool-call", "toolCallId": "tc-1", "toolName": "glob_file_search",
+                 "args": {"glob_pattern": "*.toml"}}]}),
+            json.dumps({"role": "tool", "id": "t1", "content": [
+                {"type": "tool-result", "toolCallId": "tc-1", "toolName": "glob_file_search",
+                 "result": "pyproject.toml", "experimental_content": []}]}),
+            json.dumps({"role": "assistant", "id": "a2", "content": [{"type": "text", "text": "One config."}]}),
+        ]
+        for blob in blobs:
+            connection.execute("INSERT INTO blobs VALUES (?, ?)", (os.urandom(16).hex(), blob))
+        connection.commit()
+        connection.close()
+        raws = cursor.import_cursor(chat_dir)
+        self.assertEqual([r["model"] for r in raws], ["user-turn", None, "tool-result", None])
+        self.assertEqual(raws[1]["response"]["tool_calls"],
+                         [{"name": "glob_file_search", "arguments": {"glob_pattern": "*.toml"}, "id": "tc-1"}])
+        message = raws[2]["request"]["messages"][0]
+        self.assertEqual((message["tool_call_id"], message["content"]), ("tc-1", "pyproject.toml"))
+
     def test_layouts_expand_only_the_folder_given(self):
         self.write("codex/2026/12/08/rollout-x.jsonl", json.dumps(
             {"type": "session_meta", "payload": {"session_id": "x"}}))
