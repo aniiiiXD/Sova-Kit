@@ -10,6 +10,12 @@ Everything is local and deterministic for a given seed. Groups are review aids:
 rename one in taxonomy.json and the name is kept on the next run (matched by
 overlapping members); give two groups the same name to merge them.
 
+A live request is sorted into one of these categories: `build` saves each
+group's centre and the idf it used, and `Classifier` compares a request's words,
+tools and file types with those centres. It answers `None` with a reason when the
+request matches nothing well or two categories equally, so the caller can keep the
+original model.
+
 Each category also gets what its work cost and how it went, overall and per
 model: tokens and active time per task (dollars only from prices you supply), whether
 the task ended with a reply, model errors, failed tool results, tool calls left
@@ -37,6 +43,12 @@ SAMPLE = 600
 USER_TURNS = 3
 IDLE_GAP = 600  # seconds between steps after which the rest is idle, not work
 WEIGHTS = {"w": 1.0, "t": 0.7, "x": 0.4}  # words, tools, file types
+CLASSIFIER_VERSION = 1
+CENTRE_FEATURES = 300
+CLASSIFY_TEXT_CAP = 20_000
+CLASSIFY_TOOL_CALLS = 50
+MIN_SIMILARITY = 0.2
+MIN_MARGIN = 0.05
 _TAGGED = re.compile(r"<([a-zA-Z][\w-]*)[^>]*>.*?</\1>", re.S)
 _EXTENSION = re.compile(r"\.(py|ipynb|js|jsx|ts|tsx|go|rs|java|kt|swift|rb|php|c|cc|cpp|h|cs|sql|md|json|ya?ml"
                         r"|toml|html|css|scss|sh|tf|txt|csv)\b", re.I)
@@ -81,26 +93,38 @@ def features(trajectory: dict) -> dict:
     return dict(counts)
 
 
-def _vectors(feature_maps: list) -> list:
-    """TF-IDF per feature kind, each kind normalised then weighted, the whole normalised."""
+def _idf(feature_maps: list) -> dict:
+    """Inverse document frequency of every feature seen in at least two trajectories.
+
+    A feature seen once cannot make a group, so it is left out of every vector."""
     frequency = Counter(feature for features_ in feature_maps for feature in features_)
     total = len(feature_maps)
-    vectors = []
-    for features_ in feature_maps:
-        parts = defaultdict(dict)
-        for feature, count in features_.items():
-            if frequency[feature] < 2:  # seen once: cannot make a group
-                continue
-            idf = math.log((1 + total) / (1 + frequency[feature])) + 1.0
-            parts[feature[0]][feature] = (1.0 + math.log(count)) * idf
-        vector = {}
-        for kind, part in parts.items():
-            norm = math.sqrt(sum(v * v for v in part.values()))
-            for feature, value in part.items():
-                vector[feature] = WEIGHTS[kind] * value / norm
-        norm = math.sqrt(sum(v * v for v in vector.values()))
-        vectors.append({f: v / norm for f, v in vector.items()} if norm else {})
-    return vectors
+    return {feature: math.log((1 + total) / (1 + seen)) + 1.0 for feature, seen in frequency.items() if seen >= 2}
+
+
+def _vector(features_: dict, idf: dict) -> dict:
+    """TF-IDF per feature kind, each kind normalised then weighted, the whole normalised.
+
+    Features without an idf are skipped; shared by grouping and by sorting a live request."""
+    parts = defaultdict(dict)
+    for feature, count in features_.items():
+        weight = idf.get(feature)
+        if weight is None:
+            continue
+        parts[feature[0]][feature] = (1.0 + math.log(count)) * weight
+    vector = {}
+    for kind, part in parts.items():
+        norm = math.sqrt(sum(v * v for v in part.values()))
+        for feature, value in part.items():
+            vector[feature] = WEIGHTS[kind] * value / norm
+    norm = math.sqrt(sum(v * v for v in vector.values()))
+    return {f: v / norm for f, v in vector.items()} if norm else {}
+
+
+def _vectors(feature_maps: list) -> list:
+    """Each trajectory's vector, with the idf of the whole set."""
+    idf = _idf(feature_maps)
+    return [_vector(features_, idf) for features_ in feature_maps]
 
 
 def _cosine(a: dict, b: dict) -> float:
@@ -209,7 +233,9 @@ def _terms(vectors: list, overall: dict, count: int = 3) -> list:
 def build(trajectories: list, seed: str = "switchit", previous: dict = None) -> dict:
     """Group trajectories (each needs `steps`, or a precomputed `features`) into a named taxonomy."""
     ordered = sorted(trajectories, key=lambda t: t["trajectory_id"])
-    vectors = _vectors([t["features"] if "features" in t else features(t) for t in ordered])
+    feature_maps = [t["features"] if "features" in t else features(t) for t in ordered]
+    idf = _idf(feature_maps)
+    vectors = [_vector(features_, idf) for features_ in feature_maps]
     if not ordered:
         return {"taxonomy_version": TAXONOMY_VERSION, "seed": seed, "groups": [], "notes": []}
     k = choose_k(vectors, seed)
@@ -226,7 +252,7 @@ def build(trajectories: list, seed: str = "switchit", previous: dict = None) -> 
             target = max(large, key=lambda g: (_cosine(vectors[index], centres[g]), -g))
             members[target].append(index)
     overall = _centroid(vectors)
-    groups = []
+    groups, centres = [], {}
     for group in sorted(members, key=lambda g: (-len(members[g]), min(members[g]))):
         indexes = sorted(members[group])
         terms = _terms([vectors[i] for i in indexes], overall)
@@ -242,12 +268,14 @@ def build(trajectories: list, seed: str = "switchit", previous: dict = None) -> 
             "top_tools": [_display(f) for f, _ in tools.most_common(5)],
             "trajectory_ids": [ordered[i]["trajectory_id"] for i in indexes],
         })
+        centres[groups[-1]["group_id"]] = _centre([vectors[i] for i in indexes])
     seen = Counter()
     for group in groups:  # distinct automatic names, so categories do not merge by accident
         seen[group["auto_name"]] += 1
         if seen[group["auto_name"]] > 1:
             group["name"] = group["auto_name"] = f"{group['auto_name']} ({seen[group['auto_name']]})"
     taxonomy = {"taxonomy_version": TAXONOMY_VERSION, "seed": seed, "groups": groups,
+                "classifier": _classifier_block(len(ordered), idf, centres),
                 "notes": ["Rename a group by editing its name; the name is kept on the next run. "
                           "Give two groups the same name to make them one category."]}
     return keep_names(taxonomy, previous)
@@ -284,6 +312,203 @@ def load(path):
 
 def save(taxonomy: dict, path) -> None:
     atomic_write_json(path, taxonomy)
+
+
+# --- Sorting a live request into a category ----------------------------------------------------
+
+def _centre(vectors: list) -> dict:
+    """A group's centroid cut to its CENTRE_FEATURES heaviest features, normalised again, rounded.
+
+    The cut keeps the saved taxonomy small and the per-request comparison quick."""
+    heaviest = sorted(_centroid(vectors).items(), key=lambda p: (-p[1], p[0]))[:CENTRE_FEATURES]
+    norm = math.sqrt(sum(v * v for _, v in heaviest))
+    return {f: round(v / norm, 5) for f, v in heaviest} if norm else {}
+
+
+def _classifier_block(documents: int, idf: dict, centres: dict) -> dict:
+    """What `Classifier` needs to sort a live request, saved with the taxonomy.
+
+    Centres are keyed by group id, so a name edited by hand needs no rebuild."""
+    return {
+        "classifier_version": CLASSIFIER_VERSION,
+        "documents": documents,
+        "min_similarity": MIN_SIMILARITY,
+        "min_margin": MIN_MARGIN,
+        "idf": {feature: round(value, 5) for feature, value in sorted(idf.items())},
+        "centres": centres,
+    }
+
+
+def _clipped(value, limit: int = 2000):
+    """`value` with long strings and lists cut so its JSON starts with the same `limit` characters.
+
+    Tool arguments can hold whole files; only their start is read for file types."""
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, (list, tuple)):
+        return [_clipped(item, limit) for item in value[:limit]]
+    if isinstance(value, dict):
+        return {key: _clipped(item, limit) for key, item in list(value.items())[:limit]}
+    return value
+
+
+def _argument_text(arguments) -> str:
+    if isinstance(arguments, str):
+        return arguments[:2000]
+    try:
+        return json.dumps(_clipped(arguments), ensure_ascii=False, default=str)[:2000]
+    except (TypeError, ValueError, RecursionError):
+        return ""
+
+
+def _message_text(content) -> str:
+    """Text of a message's content: a string, or the joined `text` of a list of blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [block if isinstance(block, str) else block.get("text") if isinstance(block, dict) else None
+                 for block in content]
+        return "\n".join(part for part in parts if isinstance(part, str) and part)
+    if isinstance(content, dict) and isinstance(content.get("text"), str):
+        return content["text"]
+    return ""
+
+
+def request_features(messages: list) -> dict:
+    """The words, tools and file types of a live request, read the way `features` reads a trajectory.
+
+    Takes canonical messages (role, content, tool_calls on assistant messages).
+    Text and tool calls are capped so a long session costs no more than a short
+    one; anything unusable is skipped."""
+    counts = Counter()
+    asked = calls = 0
+    for message in messages if isinstance(messages, (list, tuple)) else ():
+        if asked >= USER_TURNS and calls >= CLASSIFY_TOOL_CALLS:
+            break
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role == "user" and asked < USER_TURNS:
+            text = _message_text(message.get("content"))
+            if text:
+                asked += 1
+                for token in tokenize(_TAGGED.sub(" ", text[:CLASSIFY_TEXT_CAP])[:4000]):
+                    counts["w:" + token] += 1
+        elif role == "assistant" and isinstance(message.get("tool_calls"), (list, tuple)):
+            for call in message["tool_calls"]:
+                if calls >= CLASSIFY_TOOL_CALLS:
+                    break
+                if not isinstance(call, dict):
+                    continue
+                calls += 1
+                name = call.get("name")
+                counts["t:" + _tool_name(name if isinstance(name, str) else None)] += 1
+                for extension in _EXTENSION.findall(_argument_text(call.get("arguments"))):
+                    counts["x:" + extension.lower().replace("yml", "yaml")] += 1
+    return dict(counts)
+
+
+def _number(value, default: float) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return default
+
+
+def _floats(mapping) -> dict:
+    """The entries of a feature map whose kind is known and whose value is a finite number."""
+    if not isinstance(mapping, dict):
+        return {}
+    return {feature: float(value) for feature, value in mapping.items()
+            if isinstance(feature, str) and feature[:1] in WEIGHTS and feature[1:2] == ":"
+            and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)}
+
+
+def _unsorted(reason: str, confidence: float = 0.0, margin: float = 0.0, runner_up=None) -> dict:
+    return {"category": None, "confidence": confidence, "margin": margin, "runner_up": runner_up, "reason": reason}
+
+
+class Classifier:
+    """Sorts live requests into the categories of one taxonomy.
+
+    Built once per taxonomy: it reads the saved classifier block, takes each
+    centre's category name from `groups` (so a renamed or merged group works
+    without a rebuild) and precomputes each centre's squared weight per feature
+    kind. `classify` only reads, so it is safe to call from several threads."""
+
+    def __init__(self, taxonomy: dict):
+        self.ready = False
+        self.categories = []
+        self.min_similarity, self.min_margin = MIN_SIMILARITY, MIN_MARGIN
+        self._idf = {}
+        self._centres = {}
+        try:
+            self._read(taxonomy)
+        except Exception:  # an unusable taxonomy sorts nothing rather than stopping the proxy
+            self.ready, self.categories, self._idf, self._centres = False, [], {}, {}
+
+    def _read(self, taxonomy: dict) -> None:
+        block = taxonomy.get("classifier") if isinstance(taxonomy, dict) else None
+        if not isinstance(block, dict):
+            return
+        self.min_similarity = _number(block.get("min_similarity"), MIN_SIMILARITY)
+        self.min_margin = _number(block.get("min_margin"), MIN_MARGIN)
+        groups = taxonomy.get("groups")
+        names = {group["group_id"]: group.get("name") for group in groups
+                 if isinstance(group, dict) and isinstance(group.get("group_id"), str)} if isinstance(groups, list) else {}
+        centres = block.get("centres") if isinstance(block.get("centres"), dict) else {}
+        by_category = defaultdict(list)
+        for group_id, raw in sorted(centres.items(), key=lambda p: str(p[0])):
+            centre, name = _floats(raw), names.get(group_id)
+            if not centre or not isinstance(name, str) or not name:
+                continue
+            squares = defaultdict(float)
+            for feature, value in centre.items():
+                squares[feature[0]] += value * value
+            by_category[name].append((centre, dict(squares)))
+        self._idf = {feature: value for feature, value in _floats(block.get("idf")).items() if value > 0}
+        self._centres = dict(by_category)
+        self.categories = sorted(self._centres)
+        self.ready = bool(self._centres)
+
+    def _similarity(self, vector: dict, kinds: set, centre: dict, squares: dict) -> float:
+        """Cosine with the centre restricted to the feature kinds the request has."""
+        weight = sum(squares.get(kind, 0.0) for kind in kinds)
+        if weight <= 0:
+            return 0.0
+        return sum(value * centre.get(feature, 0.0) for feature, value in vector.items()) / math.sqrt(weight)
+
+    def classify(self, messages: list) -> dict:
+        """The category of a live request, with confidence, margin and runner-up; `None` when unsure."""
+        if not self.ready:
+            return _unsorted("no_classifier")
+        try:
+            return self._sort(messages)
+        except Exception:  # odd messages are unknown features, never an error in the proxy
+            return _unsorted("no_known_features")
+
+    def _sort(self, messages: list) -> dict:
+        vector = _vector(request_features(messages), self._idf)
+        if not vector:
+            return _unsorted("no_known_features")
+        kinds = {feature[0] for feature in vector}
+        scores = {name: max(self._similarity(vector, kinds, centre, squares) for centre, squares in centres)
+                  for name, centres in self._centres.items()}
+        ranked = sorted(scores.items(), key=lambda p: (-p[1], p[0]))
+        best = min(1.0, max(0.0, ranked[0][1]))
+        second = min(1.0, max(0.0, ranked[1][1])) if len(ranked) > 1 else 0.0
+        confidence, margin = round(best, 4), round(best - second, 4)
+        runner_up = ranked[1][0] if len(ranked) > 1 else None
+        if confidence < self.min_similarity:
+            return _unsorted("low_similarity", confidence, margin, runner_up)
+        if len(ranked) > 1 and margin < self.min_margin:
+            return _unsorted("ambiguous", confidence, margin, runner_up)
+        return {"category": ranked[0][0], "confidence": confidence, "margin": margin,
+                "runner_up": runner_up, "reason": "matched"}
+
+
+def classify(messages: list, taxonomy: dict) -> dict:
+    """`Classifier(taxonomy).classify(messages)`, for one-off use; build a `Classifier` to sort many."""
+    return Classifier(taxonomy).classify(messages)
 
 
 # --- What each category's work cost and how it went --------------------------------------------

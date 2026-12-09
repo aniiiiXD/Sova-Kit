@@ -108,6 +108,22 @@ switchit trajectories                           # ordered trajectories, task cat
 switchit roost                                  # the task categories found, to review and rename
 ```
 
+### Find a cheaper model for your own work
+
+Once the categories look right, SwitchUp v1 turns your own sessions into tests, tries cheaper models on them and routes only what passed:
+
+```sh
+switchit talon                                  # tests from each category's holdout: the conversation so far, the recorded next step
+switchit bar --draft                            # draft a rule per category: lowest score, highest cost
+switchit bar --approve CATEGORY                 # a rule only counts once you approve it
+switchit fledge --candidate mock:mirror         # try a model on the tests (live models need --remote)
+switchit glide accept --category CATEGORY       # route it, only if it passed your approved bar
+switchit perch --watch                          # Perch sorts each call and logs the route it would take, but still sends it to your model
+switchit glide log                              # what Perch would have routed, and why
+```
+
+Nothing routes by itself: a route needs a bar you approved, a trial that passed it and an explicit `glide accept`. Perch changes models only with `--live`, and only within the provider the call arrived on. `glide rollback` puts the previous route back.
+
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
 
 - **Codex**: `~/.codex/sessions/**/*.jsonl` — model calls, `function_call`s and outputs, token counts
@@ -163,6 +179,12 @@ Cut a release by bumping `version` in `pyproject.toml` and adding a `CHANGELOG.m
 ```text
 switchit/
   providers.py   provider adapters and capability descriptions
+  roost.py       task categories, their profile, and sorting a live request
+  bench.py       Talon: tests from your own work, and scoring
+  bar.py         the bar: your rule per category
+  trial.py       Fledge: try candidate models on the tests
+  router.py      Glide: accept, pick and roll back routes
+  routelog.py    Glide log: one line per routing choice, no content
   cli.py         import → map → cases → replay → report; one-command run
   demo_data.py   bundled synthetic dataset for --demo
 tests/           offline end-to-end and connector-shape checks

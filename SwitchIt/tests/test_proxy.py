@@ -69,9 +69,9 @@ class FakeUpstream(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        body = json.loads(decode_body(self.rfile.read(int(self.headers["Content-Length"])),
-                                      self.headers.get("Content-Encoding")))
-        FakeUpstream.seen.append({"path": self.path, "headers": dict(self.headers), "body": body})
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(decode_body(raw, self.headers.get("Content-Encoding")))
+        FakeUpstream.seen.append({"path": self.path, "headers": dict(self.headers), "body": body, "raw": raw})
         if body.get("model") == "broken":
             return self._json(429, {"error": {"message": "rate limited"}})
         if self.path == "/v1/chat/completions" and not body.get("stream"):
@@ -310,6 +310,12 @@ class ProxyTests(unittest.TestCase):
         self.assertIn("openai/gpt-test", today["by_provider_model"])
         self.assertIsNone(server_status("127.0.0.1", 9))  # nothing listens there
 
+    def test_without_glide_nothing_is_decided(self):
+        self.post("/v1/chat/completions", {"model": "gpt-test", "messages": [{"role": "user", "content": "g"}]})
+        self.assertNotIn("glide", self.last()["context"]["proxy"])
+        self.assertIsNone(server_status("127.0.0.1", self.proxy.server_address[1])["glide"])
+        self.assertIsNone(self.proxy.router)
+
     def test_recorded_file_imports_into_canonical_calls(self):
         self.post("/v1/chat/completions", {"model": "gpt-test", "messages": [{"role": "user", "content": "x"}]})
         path = sorted(Path(self.tmp.name).glob("*.jsonl"))[-1]
@@ -357,3 +363,182 @@ class CodexShapeTests(unittest.TestCase):
         self.assertEqual(tools[1]["namespace"], "mcp__docs")
         self.assertEqual(tools[2]["type"], "custom")
         self.assertEqual(tools[2]["format"]["type"], "grammar")
+
+
+def themed_trajectory(theme, index):
+    request, tool, argument = GLIDE_THEMES[theme]
+    return {"trajectory_id": f"codex:{theme}-{index:02d}", "agent": "codex", "session_id": f"{theme}-{index:02d}",
+            "first_request": f"{request} #{index}", "counts": {"user_turns": 1, "replies": 1},
+            "steps": [{"role": "user", "text": f"{request} #{index}"},
+                      {"role": "assistant", "text": "", "tool_calls": [{"name": tool, "arguments": {"input": argument}}]},
+                      {"role": "tool", "text": "ok"},
+                      {"role": "assistant", "text": "Done.", "tool_calls": []}]}
+
+
+GLIDE_THEMES = {
+    "tests": ("Fix the failing pytest suite in parser module", "bash", "pytest tests/test_parser.py"),
+    "docs": ("Write the readme documentation section for install", "edit", "README.md"),
+}
+TESTS_TEXT = "Fix the failing pytest suite in parser module, the ocelot case"
+
+
+class CountingRouter:
+    """Stands in for a Glide router: counts calls and returns a fixed decision, or raises."""
+
+    def __init__(self, mode="watch", send=None, fail=False):
+        self.mode, self.send, self.fail = mode, send, fail
+        self.decisions = 0
+        self.asked = []
+
+    def decide(self, messages, original_model, provider=None, trace_id=None):
+        self.decisions += 1
+        self.asked.append({"messages": messages, "model": original_model, "provider": provider, "trace_id": trace_id})
+        if self.fail:
+            raise RuntimeError("the classifier broke")
+        chosen = self.send or original_model
+        return {"mode": self.mode, "category": "made-up", "confidence": 0.9, "original_model": original_model,
+                "chosen_model": chosen, "send_model": chosen if self.mode == "live" else original_model,
+                "reason": "route", "detail": "matched"}
+
+
+class GlideProxyTests(unittest.TestCase):
+    """Perch with Glide: watch logs the choice and sends what the client asked for; live sends the route."""
+
+    @classmethod
+    def setUpClass(cls):
+        from switchit import roost
+        cls.upstream = ThreadingHTTPServer(("127.0.0.1", 0), FakeUpstream)
+        threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
+        cls.up = f"http://127.0.0.1:{cls.upstream.server_address[1]}"
+        cls.taxonomy = roost.build([themed_trajectory(theme, i) for theme in GLIDE_THEMES for i in range(8)])
+        cls.category = roost.classify([{"role": "user", "content": TESTS_TEXT}], cls.taxonomy)["category"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.upstream.shutdown()
+        cls.upstream.server_close()
+
+    def setUp(self):
+        FakeUpstream.seen = []
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state = Path(folder.name)
+
+    def real_router(self, mode):
+        from switchit import roost, routelog, router
+        router.save_routes({"routes_version": 1, "history": [], "routes": {self.category: {
+            "model": "gpt-small", "provider": "local", "candidate": "local:gpt-small", "previous": None}}},
+            self.state / "routes.json")
+        return router.Router(roost.Classifier(self.taxonomy), self.state / "routes.json",
+                             log=routelog.RouteLog(self.state / "routelog"), mode=mode)
+
+    def start(self, router):
+        proxy = serve(port=0, routes={"openai": self.up, "anthropic": self.up, "local": self.up},
+                      out_dir=self.state / "traces", quiet=True, router=router)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        return proxy
+
+    def post(self, proxy, body, data=None, headers=None):
+        request = urllib.request.Request(f"http://127.0.0.1:{proxy.server_address[1]}/u/local/v1/chat/completions",
+                                         data=data if data is not None else json.dumps(body).encode(), method="POST",
+                                         headers={"Content-Type": "application/json",
+                                                  "Authorization": f"Bearer {KEY}", **(headers or {})})
+        with urllib.request.urlopen(request, timeout=10) as answer:
+            return json.loads(answer.read())
+
+    def glide_lines(self):
+        return [json.loads(line) for path in sorted((self.state / "routelog").glob("*.jsonl"))
+                for line in path.read_text().splitlines()]
+
+    def traces(self):
+        return [json.loads(line) for path in sorted((self.state / "traces").glob("*.jsonl"))
+                for line in path.read_text().splitlines()]
+
+    def chat(self, text, model="gpt-big"):
+        return {"model": model, "temperature": 0, "messages": [{"role": "user", "content": text}]}
+
+    def test_watch_forwards_the_original_bytes_and_logs_the_choice(self):
+        proxy = self.start(self.real_router("watch"))
+        data = b'{"model":  "gpt-big", "messages": [{"role": "user", "content": "' + TESTS_TEXT.encode() + b'"}]}'
+        self.assertEqual(self.post(proxy, None, data=data), CHAT_ANSWER)
+        self.assertEqual(FakeUpstream.seen[-1]["raw"], data)
+        self.post(proxy, self.chat("Write the readme documentation section for install"))
+        first, second = self.glide_lines()
+        self.assertEqual((first["mode"], first["category"], first["original_model"], first["chosen_model"],
+                          first["reason"], first["provider"]),
+                         ("watch", self.category, "gpt-big", "gpt-small", "route", "local"))
+        self.assertEqual(second["reason"], "no_route")
+        self.assertTrue(first["trace_id"].startswith("proxy:"))
+        logged = json.dumps(self.glide_lines())
+        self.assertNotIn("ocelot", logged)
+        self.assertNotIn(KEY, logged)
+        glide = self.traces()[0]["context"]["proxy"]["glide"]
+        self.assertEqual(glide, {"mode": "watch", "category": self.category, "confidence": first["confidence"],
+                                 "original_model": "gpt-big", "chosen_model": "gpt-small", "reason": "route"})
+        self.assertEqual(server_status("127.0.0.1", proxy.server_address[1])["glide"], {"mode": "watch", "decisions": 2})
+        self.assertNotIn(KEY, json.dumps(self.traces()))
+
+    def test_live_sends_the_chosen_model_and_records_it(self):
+        proxy = self.start(self.real_router("live"))
+        self.post(proxy, self.chat(TESTS_TEXT), headers={"x-sova-trace-id": "run-7"})
+        seen = FakeUpstream.seen[-1]
+        self.assertEqual(seen["body"], {**self.chat(TESTS_TEXT), "model": "gpt-small"})
+        self.assertEqual(int(seen["headers"]["Content-Length"]), len(seen["raw"]))
+        self.assertEqual(seen["headers"]["Authorization"], f"Bearer {KEY}")
+        [line] = self.glide_lines()
+        self.assertEqual((line["mode"], line["chosen_model"], line["trace_id"]), ("live", "gpt-small", "run-7"))
+        trace = self.traces()[-1]
+        self.assertEqual(trace["context"]["proxy"]["glide"]["chosen_model"], "gpt-small")
+        self.assertEqual(trace["trace_id"], "run-7")
+        self.post(proxy, self.chat("Write the readme documentation section for install"))
+        self.assertEqual(FakeUpstream.seen[-1]["body"]["model"], "gpt-big")
+
+    def test_live_resends_a_compressed_body_as_plain_json(self):
+        import gzip
+        proxy = self.start(self.real_router("live"))
+        body = self.chat(TESTS_TEXT)
+        self.post(proxy, None, data=gzip.compress(json.dumps(body).encode()), headers={"Content-Encoding": "gzip"})
+        seen = FakeUpstream.seen[-1]
+        self.assertNotIn("content-encoding", {key.lower() for key in seen["headers"]})
+        self.assertEqual(json.loads(seen["raw"]), {**body, "model": "gpt-small"})
+
+    def test_a_router_that_fails_never_breaks_the_call(self):
+        import contextlib
+        import io
+        proxy = self.start(CountingRouter(mode="live", fail=True))
+        body = self.chat(TESTS_TEXT)
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(self.post(proxy, body), CHAT_ANSWER)
+        self.assertIn("Glide could not decide", said.getvalue())
+        self.assertEqual(FakeUpstream.seen[-1]["body"], body)
+        self.assertNotIn("glide", self.traces()[-1]["context"]["proxy"])
+
+    def test_listing_models_and_reading_status_decide_nothing(self):
+        router = CountingRouter(mode="live", send="gpt-small")
+        proxy = self.start(router)
+        with urllib.request.urlopen(f"http://127.0.0.1:{proxy.server_address[1]}/u/local/v1/models", timeout=10) as answer:
+            self.assertEqual(json.loads(answer.read())["data"][0]["id"], "gpt-test")
+        self.assertEqual(server_status("127.0.0.1", proxy.server_address[1])["glide"], {"mode": "live", "decisions": 0})
+        self.post(proxy, {"messages": [{"role": "user", "content": "no model named"}]})
+        self.assertEqual(router.decisions, 0)
+        self.post(proxy, self.chat("hello"))
+        self.assertEqual(router.decisions, 1)
+        self.assertEqual(router.asked[0]["provider"], "local")
+        self.assertEqual(router.asked[0]["messages"], [{"role": "user", "content": "hello"}])
+
+    def test_watch_needs_a_classifier_and_the_flags_build_the_router(self):
+        import argparse
+        from switchit import cli, proxy, roost
+        with self.assertRaises(SystemExit) as caught:
+            cli.main(["perch", "--watch", "--state-dir", str(self.state), "--port", "0"])
+        self.assertIn("switchit trajectories", str(caught.exception))
+        roost.save(self.taxonomy, self.state / "taxonomy.json")
+        flags = {"watch": False, "live": True, "state_dir": str(self.state)}
+        router = proxy._router_from_args(argparse.Namespace(**flags))
+        self.assertEqual((router.mode, router.routes_path), ("live", self.state / "routes.json"))
+        self.assertEqual(router.log.out_dir, self.state / "routelog")
+        self.assertEqual(proxy._router_from_args(argparse.Namespace(**{**flags, "live": False, "watch": True})).mode,
+                         "watch")
+        self.assertIsNone(proxy._router_from_args(argparse.Namespace(**{**flags, "live": False})))

@@ -20,6 +20,8 @@ from pathlib import Path
 from . import (
     __version__,
     aggregation,
+    bar as bar_rules,
+    bench,
     cases,
     demo_data,
     normalization,
@@ -28,8 +30,11 @@ from . import (
     replay,
     reporting,
     roost,
+    routelog,
+    router,
     storage,
     trajectories,
+    trial,
     workflow_discovery,
     workflow_review,
 )
@@ -468,8 +473,304 @@ def cmd_run(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# SwitchUp v1: Talon tests, the bar, Fledge trials, Glide routes
+# ---------------------------------------------------------------------------
+
+
+def _taxonomy_path(args) -> Path:
+    return _state_dir(args) / "taxonomy.json"
+
+
+def _bench_dir(args) -> Path:
+    return _state_dir(args) / "bench"
+
+
+def _bar_path(args) -> Path:
+    return _state_dir(args) / "bar.json"
+
+
+def _routes_path(args) -> Path:
+    return _state_dir(args) / "routes.json"
+
+
+def _load_taxonomy_or_exit(args) -> dict:
+    taxonomy = roost.load(_taxonomy_path(args))
+    if taxonomy is None:
+        sys.exit(f"No taxonomy at {_taxonomy_path(args)}. Run 'trajectories' first.")
+    return taxonomy
+
+
+def _load_bar_or_exit(args) -> dict:
+    bar = bar_rules.load(_bar_path(args))
+    if bar is None:
+        sys.exit(f"No bar at {_bar_path(args)}. Run 'bar --draft' first, then 'bar --approve CATEGORY'.")
+    return bar
+
+
+def _classifier_or_exit(args):
+    classifier = roost.Classifier(roost.load(_taxonomy_path(args)) or {})
+    if not classifier.ready:
+        sys.exit(f"No Roost classifier in {_taxonomy_path(args)}. Run 'trajectories' first.")
+    return classifier
+
+
+def _limit(value, places: int = 4) -> str:
+    return "-" if value is None else f"{value:.{places}g}"
+
+
+def cmd_talon(args) -> int:
+    """Talon: cut each category's holdout trajectories into a fixed test of decision points."""
+    holdout = Path(args.holdout) if args.holdout else _state_dir(args) / "trajectories" / "holdout.jsonl"
+    if not holdout.is_file():
+        sys.exit(f"No holdout at {holdout}. Run 'trajectories' first.")
+    taxonomy = roost.load(_taxonomy_path(args))
+    names = roost.categories(taxonomy) if taxonomy and taxonomy.get("groups") else None
+    index = bench.build_from_file(holdout, _bench_dir(args), max_cases=args.max_cases, seed=args.seed,
+                                  max_context_chars=args.max_context_chars, categories=names,
+                                  only=set(args.only) if args.only else None)
+    print(f"Talon tests written to {_bench_dir(args)}")
+    for name, entry in index["categories"].items():
+        print(f"  {entry['cases']:4d} cases (tool {entry['tool_cases']}, text {entry['text_cases']})"
+              f"  {entry['file']}  {name}")
+    print("  Next: 'bar --draft' to write the bar, then 'fledge --candidate ...' to try models.")
+    return 0
+
+
+def _bar_draft(args) -> int:
+    profile = _load_taxonomy_or_exit(args).get("categories")
+    if not profile:
+        sys.exit(f"{_taxonomy_path(args)} has no profile per category. Run 'trajectories' without --no-taxonomy.")
+    bar = bar_rules.draft(profile, previous=bar_rules.load(_bar_path(args)))
+    bar_rules.save(bar, _bar_path(args))
+    reviewed = sum(entry.get("reviewed") is True for entry in bar["categories"].values())
+    print(f"Bar drafted in {_bar_path(args)}: {len(bar['categories'])} categories;"
+          f" {reviewed} rule(s) you reviewed were kept as they were.")
+    print("  A draft routes nothing. Review each rule, then: switchit bar --approve CATEGORY [--min-score X ...]")
+    return 0
+
+
+def _known_categories(args, bar: dict) -> set:
+    """Category names the user could mean: in the bar, the profile, or the Talon index."""
+    known = set(bar.get("categories") or {})
+    taxonomy = roost.load(_taxonomy_path(args)) or {}
+    known.update(taxonomy.get("categories") or {})
+    if (_bench_dir(args) / "index.json").is_file():
+        known.update(bench.load_index(_bench_dir(args))["categories"])
+    return known
+
+
+def _bar_approve(args) -> int:
+    bar = bar_rules.load(_bar_path(args)) or bar_rules.draft({})
+    category = args.approve
+    known = _known_categories(args, bar)
+    if known and category not in known:
+        sys.exit(f"Unknown category {category!r}. Known: " + "; ".join(sorted(known)))
+    fields = {name: getattr(args, name) for name in ("min_score", "max_cost_usd", "max_cost_ratio", "min_cases")
+              if getattr(args, name) is not None}
+    bar_rules.set_rule(bar, category, reviewed=True, **fields)
+    bar_rules.save(bar, _bar_path(args))
+    rule = bar_rules.resolve(bar, category)
+    print(f"Bar approved for {category!r} in {_bar_path(args)}:")
+    print(f"  score >= {rule['min_score']}  $/case <= {_limit(rule['max_cost_usd'])}"
+          f"  cost ratio <= {_limit(rule['max_cost_ratio'])}  cases >= {rule['min_cases']}")
+    return 0
+
+
+def _bar_show(args) -> int:
+    bar = _load_bar_or_exit(args)
+    print(f"The bar in {_bar_path(args)} (a draft routes nothing; approve with 'bar --approve CATEGORY'):")
+    for category in sorted(bar.get("categories") or {}):
+        rule = bar_rules.resolve(bar, category)
+        state = "reviewed" if rule["reviewed"] else "draft   "
+        print(f"  {state}  score>={rule['min_score']}  $/case<={_limit(rule['max_cost_usd'])}"
+              f"  ratio<={_limit(rule['max_cost_ratio'])}  cases>={rule['min_cases']}  {category}")
+    return 0
+
+
+def cmd_bar(args) -> int:
+    """The bar: what a model must meet, per category, before it may be routed to."""
+    if args.draft and args.approve:
+        sys.exit("Use either --draft or --approve, not both.")
+    if args.draft:
+        return _bar_draft(args)
+    if args.approve:
+        return _bar_approve(args)
+    return _bar_show(args)
+
+
+def _fledge_progress(candidate_id, done, total) -> None:
+    if sys.stderr.isatty():
+        sys.stderr.write(f"\r  {candidate_id}: {done}/{total}" + ("\n" if done == total else ""))
+        sys.stderr.flush()
+
+
+def _fledge_category(args, name: str, entry: dict, candidates: list, bar, prices) -> None:
+    tests_file = _bench_dir(args) / entry["file"]
+    tests = bench.load_tests(tests_file)
+    rule = bar_rules.resolve(bar, name) if bar is not None else None
+    out_dir = trial.trial_dir(_state_dir(args), name)
+    results = trial.run_trial(tests, candidates, out_dir, rule=rule, prices=prices, resume=not args.fresh,
+                              max_cases=args.max_cases, progress=_fledge_progress, tests_file=tests_file)
+    print(f"\nFledge: {name}  ({results['tests']['cases']} cases, results in {out_dir / trial.RESULTS_FILE})")
+    for line in trial.format_table(results):
+        print("  " + line)
+    if results.get("pick") and rule and not rule["reviewed"]:
+        print("  The bar for this category is a draft: approve it with 'bar --approve' before accepting a route.")
+    elif results.get("pick"):
+        print(f"  To route it: switchit glide accept --category {json.dumps(name)}")
+
+
+def cmd_fledge(args) -> int:
+    """Fledge: run candidate models on each category's Talon test and judge them against the bar."""
+    index = bench.load_index(_bench_dir(args))
+    names = args.category or list(index["categories"])
+    unknown = [name for name in names if name not in index["categories"]]
+    if unknown:
+        sys.exit(f"No Talon test for {', '.join(map(repr, unknown))}. Known: " + "; ".join(index["categories"]))
+    bar = bar_rules.load(_bar_path(args))
+    prices = bar_rules.load_prices(args.prices) if args.prices else None
+    candidates = [trial.build_candidate(spec, remote=args.remote, timeout=args.timeout, base_url=args.base_url)
+                  for spec in args.candidate]
+    for name in names:
+        _fledge_category(args, name, index["categories"][name], candidates, bar, prices)
+    if bar is None:
+        print("\nNo bar yet, so nothing was judged. Run 'bar --draft', approve a rule, and run fledge again.")
+    return 0
+
+
+def cmd_glide_accept(args) -> int:
+    bar = _load_bar_or_exit(args)
+    results_path = trial.trial_dir(_state_dir(args), args.category) / trial.RESULTS_FILE
+    if not results_path.is_file():
+        sys.exit(f"No Fledge results for {args.category!r} at {results_path}. Run 'fledge' first.")
+    entry = router.route_accept(_routes_path(args), results_path, bar, candidate=args.candidate)
+    evidence = entry["evidence"]
+    print(f"Glide route accepted: {args.category} -> {entry['model']} (provider {entry['provider']},"
+          f" candidate {entry['candidate']})")
+    print(f"  evidence: {evidence['results']}  score {evidence['score']} on {evidence['cases']} cases")
+    print("  Perch sends it only with --live; with --watch the Glide log shows what it would do.")
+    return 0
+
+
+def cmd_glide_rollback(args) -> int:
+    restored = router.rollback(_routes_path(args), args.category)
+    if restored is None:
+        print(f"Glide: {args.category} has no route now; its calls keep the model the client asks for.")
+    else:
+        print(f"Glide: {args.category} is back on {restored['model']} (accepted {restored.get('accepted_at')}).")
+    return 0
+
+
+def cmd_glide_show(args) -> int:
+    routes = router.load_routes(_routes_path(args))["routes"]
+    if not routes:
+        print(f"No Glide routes in {_routes_path(args)}. Accept one with: switchit glide accept --category NAME")
+    else:
+        print(f"Glide routes in {_routes_path(args)}:")
+    for category, entry in sorted(routes.items()):
+        evidence = entry.get("evidence") or {}
+        print(f"  {category} -> {entry.get('model')} (provider {entry.get('provider')})"
+              f"  score {evidence.get('score')}  accepted {entry.get('accepted_at')}")
+        print(f"      evidence: {evidence.get('results')}")
+    return 0
+
+
+def cmd_glide_log(args) -> int:
+    print(json.dumps(routelog.summarize(routelog.default_dir(_state_dir(args)), days=args.days), indent=2))
+    return 0
+
+
+def cmd_glide_which(args) -> int:
+    """Sort one piece of text as Perch would and say which model Glide would choose; writes no log."""
+    found = _classifier_or_exit(args).classify([{"role": "user", "content": args.text}])
+    chosen = router.choose(found["category"], args.model, router.load_routes(_routes_path(args)))
+    print(json.dumps({"category": found["category"], "confidence": found["confidence"], "margin": found["margin"],
+                      "runner_up": found["runner_up"], "detail": found["reason"], "original_model": args.model,
+                      "chosen_model": chosen["model"], "reason": chosen["reason"]}, indent=2))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
+
+
+def _register_talon_and_bar(subparsers, add_state_args) -> None:
+    sub = subparsers.add_parser("talon", aliases=["bench"],
+                                help="Talon: turn each category's holdout trajectories into a fixed test")
+    add_state_args(sub)
+    sub.add_argument("--holdout", default=None, help="Holdout JSONL (default: <state-dir>/trajectories/holdout.jsonl)")
+    sub.add_argument("--max-cases", type=int, default=bench.DEFAULT_MAX_CASES,
+                     help="Most test cases per category (default: %(default)s)")
+    sub.add_argument("--seed", default="switchit", help="Changes which decision points are chosen (default: %(default)s)")
+    sub.add_argument("--max-context-chars", type=int, default=bench.DEFAULT_MAX_CONTEXT_CHARS,
+                     help="Skip decision points with a longer conversation (default: %(default)s)")
+    sub.add_argument("--only", action="append", metavar="CATEGORY", help="Only this category; repeatable")
+    sub.set_defaults(func=cmd_talon)
+
+    sub = subparsers.add_parser("bar", help="The bar: the lowest score and highest cost a model must meet per category")
+    add_state_args(sub)
+    sub.add_argument("--draft", action="store_true",
+                     help="Draft the bar from the profile, keeping rules you reviewed; a draft routes nothing")
+    sub.add_argument("--approve", metavar="CATEGORY", help="Mark this category's rule as yours (reviewed)")
+    sub.add_argument("--min-score", type=float, default=None, help="With --approve: lowest score, 0 to 1")
+    sub.add_argument("--max-cost-usd", type=float, default=None, help="With --approve: highest dollars per test case")
+    sub.add_argument("--max-cost-ratio", type=float, default=None,
+                     help="With --approve: highest cost against the recorded model (1.0 = not dearer than now)")
+    sub.add_argument("--min-cases", type=int, default=None, help="With --approve: fewest scored cases that may pass")
+    sub.set_defaults(func=cmd_bar)
+
+
+def _register_fledge(subparsers, add_state_args) -> None:
+    sub = subparsers.add_parser("fledge", aliases=["trial"],
+                                help="Fledge: try candidate models on the Talon tests and judge them against the bar")
+    add_state_args(sub)
+    sub.add_argument("--candidate", action="append", required=True, metavar="SPEC",
+                     help="KIND or KIND:MODEL, e.g. mock:mirror, openai:MODEL, groq; repeatable")
+    sub.add_argument("--category", action="append", metavar="NAME",
+                     help="Only this category; repeatable (default: every category with a Talon test)")
+    sub.add_argument("--prices", metavar="FILE",
+                     help='JSON prices, {"model": {"input": 3.0, "output": 15.0}} in dollars per million tokens')
+    sub.add_argument("--remote", action="store_true",
+                     help="EXPLICIT opt-in to send the test conversations to live models; keys come from the environment")
+    sub.add_argument("--fresh", action="store_true", help="Start over instead of resuming earlier cases")
+    sub.add_argument("--max-cases", type=int, default=None, help="Only the first N cases of each test")
+    sub.add_argument("--timeout", type=int, default=None, help="HTTP timeout seconds for live models")
+    sub.add_argument("--base-url", default=None, help="Override the live candidates' endpoint")
+    sub.set_defaults(func=cmd_fledge)
+
+
+def _register_glide(subparsers, add_state_args) -> None:
+    glide = subparsers.add_parser("glide", aliases=["route"],
+                                  help="Glide: accept, show and roll back routes to cheaper models; read the Glide log")
+    actions = glide.add_subparsers(dest="glide_command", required=True)
+    sub = actions.add_parser("accept", help="Route a category to the model that passed its reviewed bar in Fledge")
+    add_state_args(sub)
+    sub.add_argument("--category", required=True, help="The category to route")
+    sub.add_argument("--candidate", default=None, help="A candidate that passed (default: the trial's pick)")
+    sub.set_defaults(func=cmd_glide_accept)
+    sub = actions.add_parser("rollback", help="Put back the route a category had before (or none)")
+    add_state_args(sub)
+    sub.add_argument("--category", required=True, help="The category to roll back")
+    sub.set_defaults(func=cmd_glide_rollback)
+    sub = actions.add_parser("show", help="List the accepted routes and their evidence")
+    add_state_args(sub)
+    sub.set_defaults(func=cmd_glide_show)
+    sub = actions.add_parser("log", help="Summarize the Glide log: what was sorted where, and what was routed")
+    add_state_args(sub)
+    sub.add_argument("--days", type=int, default=1, help="Days to read, ending today (default: %(default)s)")
+    sub.set_defaults(func=cmd_glide_log)
+    sub = actions.add_parser("which", help="Say which category a text falls in and which model Glide would choose")
+    add_state_args(sub)
+    sub.add_argument("text", help="The request text, as a user would write it")
+    sub.add_argument("--model", default=None, help="The model the client would ask for")
+    sub.set_defaults(func=cmd_glide_which)
+
+
+def _register_switchup_v1(subparsers, add_state_args) -> None:
+    _register_talon_and_bar(subparsers, add_state_args)
+    _register_fledge(subparsers, add_state_args)
+    _register_glide(subparsers, add_state_args)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -573,6 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_state_args(sub)
     sub.add_argument("--demo", action="store_true", help="Use the bundled synthetic demo dataset")
     sub.set_defaults(func=cmd_run)
+    _register_switchup_v1(subparsers, add_state_args)
     from .proxy import register as register_proxy
     from .switchup.commands import register as register_switchup
     register_proxy(subparsers)

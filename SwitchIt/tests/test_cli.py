@@ -148,5 +148,76 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertEqual(first["case_results"], second["case_results"])
 
 
+class SwitchUpCommandErrorTests(unittest.TestCase):
+    """Talon, the bar, Fledge and Glide say what to run first instead of failing obscurely."""
+
+    CATEGORY = "pytest + failing + .py"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="switchit-cli-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.state_dir = os.path.join(self.tmp, "state")
+        os.makedirs(self.state_dir)
+
+    def refused(self, *argv):
+        with self.assertRaises(SystemExit) as caught, mock.patch.object(cli.sys, "stdout", None):
+            cli.main(list(argv) + ["--state-dir", self.state_dir])
+        return str(caught.exception)
+
+    def write(self, relative, document):
+        path = os.path.join(self.state_dir, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as stream:
+            json.dump(document, stream)
+
+    def write_draft_bar_and_results(self):
+        from switchit import bar, trial
+        self.write("bar.json", bar.draft({self.CATEGORY: {"trajectories": 6, "by_model": {"big": {}}}}))
+        results = os.path.relpath(trial.trial_dir(self.state_dir, self.CATEGORY) / "results.json", self.state_dir)
+        self.write(results, {"trial_version": 1, "category": self.CATEGORY,
+                             "tests": {"file": None, "digest": "d", "cases": 6}, "pick": "mock:mirror",
+                             "candidates": [{"candidate": "mock:mirror", "provider": "mock", "model": "mock-mirror",
+                                             "cases": 6, "score": 0.9, "complete": True, "passed": True,
+                                             "reasons": []}]})
+
+    def test_talon_without_a_holdout_says_run_trajectories(self):
+        self.assertIn("Run 'trajectories' first", self.refused("talon"))
+        self.assertIn("Run 'trajectories' first", self.refused("bench"))
+
+    def test_bar_without_a_bar_says_draft_it(self):
+        self.assertIn("bar --draft", self.refused("bar"))
+        self.assertIn("Run 'trajectories' first", self.refused("bar", "--draft"))
+
+    def test_bar_approve_refuses_a_category_nobody_knows(self):
+        self.write_draft_bar_and_results()
+        self.assertIn("Unknown category", self.refused("bar", "--approve", "pytest + failing"))
+
+    def test_fledge_needs_talon_tests_and_remote_for_live_models(self):
+        self.assertIn("Run 'talon' first", self.refused("fledge", "--candidate", "mock:mirror"))
+        self.write("bench/index.json", {"bench_version": 1, "seed": "switchit", "max_cases": 40, "categories": {}})
+        message = self.refused("trial", "--candidate", "openai:gpt-x")
+        self.assertIn("--remote", message)
+        self.assertNotIn("sk-", message)
+
+    def test_glide_accept_refuses_a_draft_bar_and_missing_results(self):
+        self.assertIn("bar --draft", self.refused("glide", "accept", "--category", self.CATEGORY))
+        from switchit import bar
+        self.write("bar.json", bar.draft({}))
+        self.assertIn("Run 'fledge' first", self.refused("glide", "accept", "--category", self.CATEGORY))
+        self.write_draft_bar_and_results()
+        self.assertIn("still a draft", self.refused("route", "accept", "--category", self.CATEGORY))
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "routes.json")))
+
+    def test_glide_rollback_without_a_route_and_which_without_a_classifier(self):
+        self.assertIn("no route", self.refused("glide", "rollback", "--category", self.CATEGORY))
+        self.assertIn("Run 'trajectories' first", self.refused("glide", "which", "fix the tests"))
+
+    def test_glide_show_and_log_work_on_an_empty_state(self):
+        with mock.patch.object(cli.sys, "stdout", None):
+            self.assertEqual(cli.main(["glide", "show", "--state-dir", self.state_dir]), 0)
+            self.assertEqual(cli.main(["glide", "log", "--days", "3", "--state-dir", self.state_dir]), 0)
+        self.assertIn("days must be", self.refused("glide", "log", "--days", "0"))
+
+
 if __name__ == "__main__":
     unittest.main()

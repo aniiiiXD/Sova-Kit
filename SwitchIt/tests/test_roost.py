@@ -1,9 +1,12 @@
-"""Roost: a taxonomy found in the trajectories, kept names, and a split balanced by category."""
+"""Roost: a taxonomy found in the trajectories, kept names, a split balanced by category, and live sorting."""
 import contextlib
+import copy
 import io
 import json
+import math
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 from switchit import cli, roost, storage
@@ -109,6 +112,203 @@ class StratifiedSplitTests(unittest.TestCase):
         self.assertTrue(all("category" not in t for t in plain["usable"]))
 
 
+def asking(text):
+    return [{"role": "system", "content": "You are a coding agent."}, {"role": "user", "content": text}]
+
+
+REQUESTS = {
+    "tests": "Please fix the failing pytest suite",
+    "docs": "Write the readme documentation",
+    "deploy": "Deploy the service to railway",
+}
+
+
+class ClassifierTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.taxonomy = roost.build(themed())
+        cls.classifier = roost.Classifier(cls.taxonomy)
+        cls.names = {theme_of(g["trajectory_ids"][0]): g["name"] for g in cls.taxonomy["groups"]}
+
+    def renamed(self, **names):
+        taxonomy = copy.deepcopy(self.taxonomy)
+        for group in taxonomy["groups"]:
+            group["name"] = names.get(theme_of(group["trajectory_ids"][0]), group["name"])
+        return taxonomy
+
+    def test_build_saves_a_centre_per_group_and_the_shared_idf(self):
+        block = self.taxonomy["classifier"]
+        self.assertEqual(block["classifier_version"], roost.CLASSIFIER_VERSION)
+        self.assertEqual(block["documents"], 30)
+        self.assertEqual((block["min_similarity"], block["min_margin"]), (roost.MIN_SIMILARITY, roost.MIN_MARGIN))
+        self.assertEqual(set(block["centres"]), {g["group_id"] for g in self.taxonomy["groups"]})
+        for centre in block["centres"].values():
+            self.assertLessEqual(len(centre), roost.CENTRE_FEATURES)
+            self.assertAlmostEqual(math.sqrt(sum(v * v for v in centre.values())), 1.0, places=4)
+        self.assertEqual(block["idf"]["w:pytest"], round(math.log(31 / 11) + 1, 5))
+        self.assertNotIn("classifier", roost.build([]))
+
+    def test_idf_holds_only_features_seen_twice(self):
+        odd = trajectory("tests", 50)
+        odd["steps"][0]["text"] += " zanzibar"
+        block = roost.build(themed() + [odd])["classifier"]
+        self.assertNotIn("w:zanzibar", block["idf"])
+        self.assertIn("w:pytest", block["idf"])
+        self.assertTrue(all(f[0] in "wtx" and f[1] == ":" for f in block["idf"]))
+
+    def test_centres_are_cut_to_the_heaviest_features(self):
+        trajectories = []
+        for index in range(12):
+            words = " ".join(f"word{chr(97 + a)}{chr(97 + b)}" for a in range(26) for b in range(index % 2, 26, 2))
+            trajectories.append({"trajectory_id": f"w:{index:02d}", "agent": "codex",
+                                 "steps": [{"role": "user", "text": words}]})
+        block = roost.build(trajectories)["classifier"]
+        self.assertTrue(all(len(c) <= roost.CENTRE_FEATURES for c in block["centres"].values()))
+        self.assertTrue(any(len(c) == roost.CENTRE_FEATURES for c in block["centres"].values()))
+
+    def test_a_request_near_a_theme_gets_its_category(self):
+        self.assertTrue(self.classifier.ready)
+        self.assertEqual(self.classifier.categories, sorted(self.names.values()))
+        for theme, text in REQUESTS.items():
+            with self.subTest(theme=theme):
+                found = self.classifier.classify(asking(text))
+                self.assertEqual(found["category"], self.names[theme])
+                self.assertEqual(found["reason"], "matched")
+                self.assertGreater(found["confidence"], self.taxonomy["classifier"]["min_similarity"])
+                self.assertLessEqual(found["confidence"], 1.0)
+                self.assertIn(found["runner_up"], set(self.names.values()) - {self.names[theme]})
+                self.assertEqual(set(found), {"category", "confidence", "margin", "runner_up", "reason"})
+
+    def test_words_inside_tagged_blocks_do_not_count(self):
+        tagged = "<environment_context>pytest failing suite parser</environment_context> hello there"
+        self.assertNotIn("w:pytest", roost.request_features(asking(tagged)))
+        self.assertEqual(self.classifier.classify(asking(tagged))["reason"], "no_known_features")
+
+    def test_request_features_read_like_trajectory_features(self):
+        steps = trajectory("tests", 1)["steps"]
+        messages = [{"role": s["role"], "content": s["text"], "tool_calls": s.get("tool_calls")} for s in steps]
+        self.assertEqual(roost.request_features(messages), roost.features(trajectory("tests", 1)))
+        many = [{"role": "user", "content": f"turn{index} words"} for index in range(6)]
+        found = roost.request_features(many)
+        self.assertEqual(sorted(f for f in found if f.startswith("w:turn")), ["w:turn0", "w:turn1", "w:turn2"])
+        calls = [{"role": "assistant", "content": "", "tool_calls": [{"name": "Bash", "arguments": {"cmd": "a.py"}}]}
+                 for _ in range(80)]
+        found = roost.request_features(calls)
+        self.assertEqual((found["t:shell"], found["x:py"]), (roost.CLASSIFY_TOOL_CALLS, roost.CLASSIFY_TOOL_CALLS))
+
+    def test_tool_calls_and_file_names_help_sort(self):
+        messages = asking("Write the readme documentation section") + [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "name": "Edit", "arguments": {"file_path": "docs/README.md", "new_string": "Install"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ]
+        found = self.classifier.classify(messages)
+        self.assertEqual((found["category"], found["reason"]), (self.names["docs"], "matched"))
+        tests = asking("Look at this please") + [{"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "name": "exec_command", "arguments": {"cmd": "pytest tests/test_parser.py"}}]}]
+        self.assertEqual(self.classifier.classify(tests)["category"], self.names["tests"])
+
+    def test_nothing_known_gives_no_category(self):
+        found = self.classifier.classify(asking("zebra quantum lollipop"))
+        self.assertEqual(found, {"category": None, "confidence": 0.0, "margin": 0.0, "runner_up": None,
+                                 "reason": "no_known_features"})
+
+    def test_without_a_classifier_nothing_is_sorted(self):
+        plain = {key: value for key, value in self.taxonomy.items() if key != "classifier"}
+        for taxonomy in (plain, {}, None, [], {"classifier": "x"}, {"classifier": {"centres": {}}},
+                         {"classifier": {"centres": {"g1": "bad"}, "idf": 3}, "groups": "bad"},
+                         {"classifier": {"centres": {"g1": {"w:a": 1.0}}}, "groups": [{"group_id": ["odd"]}]}):
+            with self.subTest(taxonomy=taxonomy):
+                classifier = roost.Classifier(taxonomy)
+                self.assertFalse(classifier.ready)
+                self.assertEqual(classifier.categories, [])
+                found = classifier.classify(asking(REQUESTS["tests"]))
+                self.assertEqual((found["category"], found["confidence"], found["reason"]), (None, 0.0, "no_classifier"))
+
+    def test_thresholds_in_the_block_are_used(self):
+        strict = copy.deepcopy(self.taxonomy)
+        strict["classifier"]["min_similarity"] = 0.99
+        found = roost.classify(asking(REQUESTS["tests"]), strict)
+        self.assertEqual((found["category"], found["reason"]), (None, "low_similarity"))
+        self.assertGreater(found["confidence"], 0.2)
+        self.assertEqual(found["runner_up"], self.names["docs"])
+        picky = copy.deepcopy(self.taxonomy)
+        picky["classifier"]["min_margin"] = 0.99
+        self.assertEqual(roost.classify(asking(REQUESTS["tests"]), picky)["reason"], "ambiguous")
+        odd = copy.deepcopy(self.taxonomy)
+        odd["classifier"]["min_similarity"] = "high"
+        self.assertEqual(roost.Classifier(odd).min_similarity, roost.MIN_SIMILARITY)
+
+    def test_a_request_split_between_two_themes_is_ambiguous(self):
+        found = self.classifier.classify(asking("pytest failing parser railway service deploy"))
+        self.assertEqual((found["category"], found["reason"]), (None, "ambiguous"))
+        self.assertLess(found["margin"], roost.MIN_MARGIN)
+        self.assertIn(found["runner_up"], {self.names["tests"], self.names["deploy"]})
+
+    def test_names_come_from_the_groups_without_a_rebuild(self):
+        renamed = roost.Classifier(self.renamed(tests="test fixing"))
+        self.assertEqual(renamed.classify(asking(REQUESTS["tests"]))["category"], "test fixing")
+        merged = roost.Classifier(self.renamed(docs="writing", deploy="writing"))
+        self.assertEqual(merged.categories, sorted(["writing", self.names["tests"]]))
+        self.assertEqual(merged.classify(asking(REQUESTS["docs"]))["category"], "writing")
+        found = merged.classify(asking(REQUESTS["deploy"]))
+        self.assertEqual((found["category"], found["runner_up"]), ("writing", self.names["tests"]))
+
+    def test_one_category_has_no_runner_up(self):
+        taxonomy = roost.build([trajectory("tests", i) for i in range(5)])
+        found = roost.classify(asking(REQUESTS["tests"]), taxonomy)
+        self.assertEqual((found["reason"], found["runner_up"]), ("matched", None))
+        self.assertEqual(found["margin"], found["confidence"])
+
+    def test_odd_messages_never_raise(self):
+        odd_inputs = [
+            [], None, "text", {"role": "user"}, [None, 1, "x", []],
+            [{"role": "user", "content": None}, {"role": "user"}, {"content": "no role"}],
+            [{"role": "user", "content": [{"type": "text", "text": "fix the failing pytest"}, "suite", 5, None,
+                                          {"type": "image"}]}],
+            [{"role": "user", "content": {"text": "pytest"}}],
+            [{"role": "assistant", "tool_calls": "not a list"},
+             {"role": "assistant", "content": None, "tool_calls": [None, "x", {}, {"name": "bash"},
+                                                                   {"name": 5, "arguments": None},
+                                                                   {"name": "edit", "arguments": {"a": object()}},
+                                                                   {"name": "edit", "arguments": [["deep.md"]]}]}],
+            [{"role": 7, "content": 8, "tool_calls": 9}],
+        ]
+        for messages in odd_inputs:
+            with self.subTest(messages=messages):
+                found = self.classifier.classify(messages)
+                self.assertIn(found["reason"], {"matched", "no_known_features", "low_similarity", "ambiguous"})
+                roost.request_features(messages)
+        listed = self.classifier.classify(odd_inputs[6])
+        self.assertEqual(listed["category"], self.names["tests"])
+
+    def test_module_level_classify_is_the_classifier(self):
+        for text in list(REQUESTS.values()) + ["zebra", "pytest railway"]:
+            self.assertEqual(roost.classify(asking(text), self.taxonomy), self.classifier.classify(asking(text)))
+
+    def test_a_saved_taxonomy_sorts_the_same(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "taxonomy.json"
+            roost.save(self.taxonomy, path)
+            loaded = roost.Classifier(roost.load(path))
+        for text in REQUESTS.values():
+            self.assertEqual(loaded.classify(asking(text)), self.classifier.classify(asking(text)))
+
+    def test_a_long_request_is_quick(self):
+        messages = asking("Fix the failing pytest suite in parser module " + "context " * 5000)
+        for index in range(149):
+            messages.append({"role": "assistant", "content": "Looking.", "tool_calls": [
+                {"id": f"c{index}", "name": "exec_command",
+                 "arguments": {"cmd": f"pytest tests/test_{index}.py", "patch": "x = 1\n" * 2000}}]})
+            messages.append({"role": "tool", "tool_call_id": f"c{index}", "content": "ok " * 500})
+        self.assertGreaterEqual(len(messages), 300)
+        started = time.perf_counter()
+        for _ in range(200):
+            found = self.classifier.classify(messages)
+        self.assertLess(time.perf_counter() - started, 5.0)
+        self.assertEqual(found["category"], self.names["tests"])
+
+
 def worked(model, tokens, failed=False, finished=True, seconds=60, follow_ups=0):
     steps = [{"role": "user", "text": "Do it", "timestamp": "2026-12-01T10:00:00Z"}]
     steps += [{"role": "user", "text": "And this"} for _ in range(follow_ups)]
@@ -182,6 +382,8 @@ class CommandTests(unittest.TestCase):
             self.assertIn("3 categories found", printed.getvalue())
             taxonomy = json.loads((Path(folder) / "taxonomy.json").read_text())
             self.assertEqual(sorted(g["size"] for g in taxonomy["groups"]), [10, 10, 10])
+            self.assertEqual(set(taxonomy["classifier"]["centres"]), {g["group_id"] for g in taxonomy["groups"]})
+            self.assertTrue(roost.Classifier(taxonomy).ready)
             rows = [json.loads(line) for split in ("train", "holdout")
                     for line in (Path(folder) / "trajectories" / f"{split}.jsonl").read_text().splitlines()]
             self.assertEqual(len(rows), 30)

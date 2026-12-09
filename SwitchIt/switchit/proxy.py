@@ -7,6 +7,8 @@ becomes a trace, while requests and answers pass through unchanged.
     any OpenAI-style server:  --route vllm=http://localhost:8000
                               base URL http://127.0.0.1:8788/u/vllm/v1
     switchit perch --status               # JSON: is it up, what was captured today
+    switchit perch --watch                # also log the model Glide would choose (the Glide log)
+    switchit perch --live                 # and send it, for categories with an accepted route
 
 The client's own key is forwarded and never written down. Recorded calls are
 one JSON line each, in the shape `switchit import --jsonl` reads, with secrets
@@ -50,6 +52,7 @@ _HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authori
                 "trailers", "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding"}
 _BODY_FIELDS = {"messages", "tools", "system", "input", "instructions", "model", "stream"}
 _NO_LIMIT = 1 << 62
+GLIDE_FIELDS = ("mode", "category", "confidence", "original_model", "chosen_model", "reason")
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +372,11 @@ def conversation_id(messages):
     return "proxy:" + hashlib.sha256(f"{system}\x1f{first}".encode("utf-8")).hexdigest()[:20]
 
 
+def trace_id_of(headers, messages):
+    """The trace a call belongs to: the client's trace header when sent, else its conversation."""
+    return next((headers[h] for h in TRACE_HEADERS if headers.get(h)), None) or conversation_id(messages)
+
+
 class TraceWriter:
     def __init__(self, out_dir):
         self.out_dir = Path(out_dir)
@@ -394,15 +402,18 @@ class TraceWriter:
 
 
 def build_record(writer, *, provider, kind, path, body, headers, status, stream,
-                 meta, response, usage, latency_ms, error, started):
+                 meta, response, usage, latency_ms, error, started, glide=None):
     messages = REQUESTS[kind](body)
     # Codex on a ChatGPT login sends no tools; the final response lists them.
     tools = tool_list(body.get("tools") or meta.get("tools"))
-    trace_id = next((headers[h] for h in TRACE_HEADERS if headers.get(h)), None) or conversation_id(messages)
+    trace_id = trace_id_of(headers, messages)
     session_id = next((headers[h] for h in SESSION_HEADERS if headers.get(h)), None) or trace_id
     params = {k: v for k, v in body.items() if k not in _BODY_FIELDS}
     response = dict(response)
     response["error"] = error
+    proxy = {"path": path, "api": kind, "status": status, "stream": stream, "params": scrub(params)}
+    if glide is not None:
+        proxy["glide"] = {key: glide.get(key) for key in GLIDE_FIELDS}
     # Only what people and models wrote is scrubbed. IDs, times and counts are
     # kept exact: the phone-number pattern would otherwise eat timestamps.
     return {
@@ -418,8 +429,7 @@ def build_record(writer, *, provider, kind, path, body, headers, status, stream,
         "usage": usage,
         "latency_ms": latency_ms,
         "error": scrub(error),
-        "context": {"proxy": {"path": path, "api": kind, "status": status, "stream": stream,
-                              "params": scrub(params)}},
+        "context": {"proxy": proxy},
     }
 
 
@@ -462,7 +472,12 @@ def resolve_route(path, routes):
     return "openai", routes["openai"], path
 
 
-def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None):
+def glide_status(router):
+    """What /_perch/status says about Glide: its mode and how many calls it decided, or None when off."""
+    return None if router is None else {"mode": router.mode, "decisions": router.decisions}
+
+
+def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, router=None):
     class ProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "switchit-proxy"
@@ -474,7 +489,8 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None):
         def do_GET(self):
             if self.path.split("?")[0] == STATUS_PATH:
                 return self._reply(200, {"ok": True, "recorded_since_start": writer.written,
-                                         "trace_dir": str(writer.out_dir), "routes": dict(sorted(routes.items()))})
+                                         "trace_dir": str(writer.out_dir), "routes": dict(sorted(routes.items())),
+                                         "glide": glide_status(router)})
             self._forward()
 
         def do_POST(self):
@@ -487,6 +503,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None):
             self._forward()
 
         def _forward(self):
+            self.glide = None
             route = resolve_route(self.path, routes)
             if route is None:
                 return self._reply(404, {"error": {"message": f"no route for {self.path}"}})
@@ -511,6 +528,8 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None):
                     sys.stderr.write(f"switchit perch: not recording {path}: could not read the request body"
                                      f" (Content-Encoding: {encoding or 'none'}): {type(failure).__name__}\n")
                     kind = None
+            if router is not None and kind and isinstance(body, dict) and isinstance(body.get("model"), str):
+                body, raw_body = self._glide(provider, kind, body, raw_body, out_headers)
             started_at = datetime.now(timezone.utc).isoformat()
             started = time.monotonic()
             connection_class = http.client.HTTPSConnection if upstream.scheme == "https" else http.client.HTTPConnection
@@ -566,6 +585,31 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None):
                         self.wfile.write(data)
             finally:
                 connection.close()
+
+        def _glide(self, provider, kind, body, raw_body, out_headers):
+            """Ask Glide which model this call should use, and return the body and bytes to send.
+
+            In watch mode, or when Glide keeps the model, the client's own bytes go out untouched.
+            In live mode a changed model means the body is sent again as plain JSON with only
+            `model` changed. Any failure here keeps the call as the client sent it."""
+            try:
+                messages = REQUESTS[kind](body)
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                self.glide = router.decide(messages, body["model"], provider=provider,
+                                           trace_id=scrub(trace_id_of(headers, messages)))
+                send = self.glide.get("send_model")
+                if self.glide.get("mode") != "live" or not isinstance(send, str) or not send or send == body["model"]:
+                    return body, raw_body
+                sent = {**body, "model": send}
+                data = json.dumps(sent, ensure_ascii=False).encode("utf-8")
+            except Exception as failure:  # routing must never break the agent's call
+                self.glide = None
+                sys.stderr.write(f"switchit perch: Glide could not decide: {type(failure).__name__}: {failure}\n")
+                return body, raw_body
+            for key in [key for key in out_headers if key.lower() == "content-encoding"]:
+                del out_headers[key]
+            out_headers["Content-Length"] = str(len(data))
+            return sent, data
 
         def _relay_stream(self, answer, provider, kind, path, body, started, started_at):
             self.send_header("Transfer-Encoding", "chunked")
@@ -649,7 +693,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None):
                                       headers={k.lower(): v for k, v in self.headers.items()}, status=status,
                                       stream=stream, meta=meta, response=response, usage=usage,
                                       latency_ms=round((time.monotonic() - started) * 1000), error=error,
-                                      started=started_at)
+                                      started=started_at, glide=self.glide)
                 writer.write(record)
                 if not quiet:
                     usage_note = "no token counts" if not usage else f"{usage.get('input_tokens')} in / {usage.get('output_tokens')} out"
@@ -669,14 +713,20 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None):
     return ProxyHandler
 
 
-def serve(host="127.0.0.1", port=DEFAULT_PORT, routes=None, out_dir=None, quiet=False, dump_dir=None):
-    """Build the server without starting it; call serve_forever() on the result."""
+def serve(host="127.0.0.1", port=DEFAULT_PORT, routes=None, out_dir=None, quiet=False, dump_dir=None,
+          router=None):
+    """Build the server without starting it; call serve_forever() on the result.
+
+    With a Glide `router` (a `switchit.router.Router`) every captured model call is sorted and
+    the choice logged; in its live mode the chosen model is sent. Without one, calls pass as sent."""
     all_routes = {**DEFAULT_UPSTREAMS, **(routes or {})}
     writer = TraceWriter(out_dir or default_out_dir())
-    server = ThreadingHTTPServer((host, port), make_handler(all_routes, writer, quiet=quiet, dump_dir=dump_dir))
+    handler = make_handler(all_routes, writer, quiet=quiet, dump_dir=dump_dir, router=router)
+    server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     server.writer = writer
     server.routes = all_routes
+    server.router = router
     return server
 
 
@@ -737,6 +787,37 @@ def server_status(host, port, timeout=1.0):
         return None
 
 
+def glide_router(state_dir, mode):
+    """The Glide router Perch uses: Roost's classifier from taxonomy.json, routes.json, and the Glide log.
+
+    Imported here, not at the top, so plain Perch loads nothing it does not use."""
+    from switchit import roost, routelog, router as glide
+    state_dir = Path(state_dir)
+    path = state_dir / "taxonomy.json"
+    classifier = roost.Classifier(roost.load(path) or {})
+    if not classifier.ready:
+        raise SystemExit(f"No Roost classifier in {path}, so Perch cannot sort calls for Glide. "
+                         "Run 'switchit trajectories' first.")
+    return glide.Router(classifier, state_dir / "routes.json",
+                        log=routelog.RouteLog(routelog.default_dir(state_dir)), mode=mode)
+
+
+def _router_from_args(args):
+    if not (args.watch or args.live):
+        return None
+    from switchit.data_paths import workspace_dir
+    state_dir = Path(args.state_dir) if args.state_dir else workspace_dir()
+    return glide_router(state_dir, "live" if args.live else "watch")
+
+
+def _print_glide(router):
+    if router.mode == "live":
+        print(f"  Glide: live, calls in a routed category go to the accepted model (routes: {router.routes_path})")
+    else:
+        print("  Glide: watch only, every call still goes to the model the client asked for")
+    print(f"  Glide log: {router.log.out_dir}/<date>.jsonl  (summary: switchit glide log)")
+
+
 def cmd_proxy(args) -> int:
     if args.status:
         running = server_status(args.host, args.port)
@@ -751,7 +832,8 @@ def cmd_proxy(args) -> int:
         routes["anthropic"] = args.anthropic.rstrip("/")
     if args.host not in ("127.0.0.1", "localhost", "::1") and not args.allow_remote:
         raise SystemExit("Refusing to listen beyond this machine. Pass --allow-remote to accept other hosts.")
-    server = serve(args.host, args.port, routes, args.out, quiet=args.quiet, dump_dir=args.dump_raw)
+    router = _router_from_args(args)
+    server = serve(args.host, args.port, routes, args.out, quiet=args.quiet, dump_dir=args.dump_raw, router=router)
     base = f"http://{args.host}:{server.server_address[1]}"
     print(f"Perch on {base}")
     print(f"  OpenAI-style:    OPENAI_BASE_URL={base}/v1")
@@ -761,6 +843,8 @@ def cmd_proxy(args) -> int:
             print(f"  {name}: {base}/u/{name}/v1  ->  {url}")
     print(f"  traces: {server.writer.out_dir}/<date>.jsonl  (import with: switchit import --jsonl <file>)")
     print(f"  check:  switchit perch --status --port {server.server_address[1]}")
+    if router is not None:
+        _print_glide(router)
     sys.stdout.flush()
     def stop(signum, frame):
         raise KeyboardInterrupt  # a plain kill also prints the summary below
@@ -792,4 +876,12 @@ def register(subparsers):
     sub.add_argument("--dump-raw", default=None, metavar="DIR",
                      help="Also save each captured call's decoded request and raw answer (scrubbed) to DIR, "
                           "to work out an unfamiliar agent's API shapes")
+    sub.add_argument("--watch", action="store_true",
+                     help="Glide watch-only: sort each call with Roost and log the model Glide would choose "
+                          "in the Glide log; the call still goes to the model the client asked for")
+    sub.add_argument("--live", action="store_true",
+                     help="Glide live: like --watch, and calls in a category with an accepted route are sent "
+                          "to that route's model. Off by default")
+    sub.add_argument("--state-dir", default=None,
+                     help="Where taxonomy.json, routes.json and the Glide log are (default: the workspace)")
     sub.set_defaults(func=cmd_proxy)
