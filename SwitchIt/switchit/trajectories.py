@@ -9,15 +9,18 @@ both end up as the same steps, without repeats.
 The split keeps related work on one side. Traces of one session (a fork or a
 subagent shares its root's session) form one group, and so do sessions that
 open with the same request, so a retried task cannot be in train and holdout.
+Given categories (from Roost, the taxonomy found in the data), each category
+gives holdout its share of groups, so both sides hold the same mix of work.
 """
 
 from __future__ import annotations
 
 from collections import Counter, defaultdict
 import json
+import math
 from pathlib import Path
 
-from switchit import storage
+from switchit import roost, storage
 from switchit.contracts import fingerprint
 from switchit.hierarchy import agent_of
 
@@ -193,8 +196,28 @@ def _groups(trajectories: list) -> dict:
             for t in trajectories}
 
 
-def segregate(trajectories: list, holdout_fraction: float = 0.2, seed: str = "switchit") -> dict:
-    """Split usable trajectories into train and holdout by group; set the rest aside."""
+def _stratified_holdout(ranks: dict, category_of_group: dict, holdout_fraction: float) -> set:
+    """Each category's lowest-ranked groups, sized so every category gives its share (largest remainder)."""
+    by_category = defaultdict(list)
+    for group in sorted(ranks, key=lambda g: (ranks[g], g)):
+        by_category[category_of_group[group]].append(group)
+    total = len(ranks)
+    wanted = min(max(round(holdout_fraction * total), 1 if holdout_fraction > 0 and total > 1 else 0), total - 1)
+    quota = {c: math.floor(holdout_fraction * len(g)) for c, g in by_category.items()}
+    # Spare places go first to categories that would otherwise have nothing held out, then by remainder.
+    leftover = sorted(by_category, key=lambda c: (not (quota[c] == 0 and len(by_category[c]) > 1),
+                                                  -(holdout_fraction * len(by_category[c]) - quota[c]), c))
+    for category in leftover[:max(0, wanted - sum(quota.values()))]:
+        quota[category] += 1
+    return {group for category, groups in by_category.items() for group in groups[:quota[category]]}
+
+
+def segregate(trajectories: list, holdout_fraction: float = 0.2, seed: str = "switchit",
+              categories: dict = None) -> dict:
+    """Split usable trajectories into train and holdout by group; set the rest aside.
+
+    `categories` maps trajectory ids to a category; when given, each category
+    gives holdout its share of groups, and every trajectory carries its category."""
     if not 0 <= holdout_fraction < 1:
         raise ValueError("holdout fraction must be at least 0 and below 1")
     usable, set_aside = [], []
@@ -207,13 +230,22 @@ def segregate(trajectories: list, holdout_fraction: float = 0.2, seed: str = "sw
             usable.append(trajectory)
     group_of = _groups(usable)
     ranks = {group: int(fingerprint([seed, group])[:12], 16) / 16 ** 12 for group in set(group_of.values())}
-    holdout = {group for group, rank in ranks.items() if rank < holdout_fraction}
-    ordered = sorted(ranks, key=lambda group: (ranks[group], group))
-    if holdout_fraction > 0 and len(ranks) > 1:
-        if not holdout:
-            holdout = {ordered[0]}
-        if holdout == set(ranks):
-            holdout.discard(ordered[-1])
+    if categories is not None:
+        for trajectory in usable:
+            trajectory["category"] = categories.get(trajectory["trajectory_id"], "uncategorised")
+        votes = defaultdict(Counter)
+        for trajectory in usable:
+            votes[group_of[trajectory["trajectory_id"]]][trajectory["category"]] += 1
+        category_of_group = {g: min(v, key=lambda c: (-v[c], c)) for g, v in votes.items()}
+        holdout = _stratified_holdout(ranks, category_of_group, holdout_fraction)
+    else:
+        holdout = {group for group, rank in ranks.items() if rank < holdout_fraction}
+        ordered = sorted(ranks, key=lambda group: (ranks[group], group))
+        if holdout_fraction > 0 and len(ranks) > 1:
+            if not holdout:
+                holdout = {ordered[0]}
+            if holdout == set(ranks):
+                holdout.discard(ordered[-1])
     for trajectory in usable:
         group = group_of[trajectory["trajectory_id"]]
         trajectory["split_group"] = group
@@ -251,7 +283,15 @@ def summarize(usable: list, set_aside: list, holdout_fraction: float, seed: str)
         "groups": {split: len({t["split_group"] for t in usable if t["split"] == split}) for split in SPLITS},
         "set_aside": dict(Counter(entry["reason"] for entry in set_aside)),
         "by_agent": {agent: by_agent[agent] for agent in sorted(by_agent)},
+        **({"by_category": _by_category(usable)} if any("category" in t for t in usable) else {}),
     }
+
+
+def _by_category(usable: list) -> dict:
+    counts = defaultdict(lambda: {"train": 0, "holdout": 0})
+    for trajectory in usable:
+        counts[trajectory.get("category", "uncategorised")][trajectory["split"]] += 1
+    return {name: counts[name] for name in sorted(counts, key=lambda n: (-sum(counts[n].values()), n))}
 
 
 def write_split(result: dict, out_dir, trajectories=None) -> dict:
@@ -263,14 +303,17 @@ def write_split(result: dict, out_dir, trajectories=None) -> dict:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = {name: out_dir / name for name in ("train.jsonl", "holdout.jsonl", "set_aside.json", "summary.json")}
-    assigned = {t["trajectory_id"]: (t["split_group"], t["split"]) for t in result["usable"]}
+    assigned = {t["trajectory_id"]: t for t in result["usable"]}
     tmp = {split: paths[f"{split}.jsonl"].with_suffix(".jsonl.tmp") for split in SPLITS}
     streams = {split: open(tmp[split], "w", encoding="utf-8") for split in SPLITS}
     try:
         for trajectory in result["usable"] if trajectories is None else trajectories:
             if trajectory["trajectory_id"] not in assigned:
                 continue
-            trajectory["split_group"], trajectory["split"] = assigned[trajectory["trajectory_id"]]
+            decided = assigned[trajectory["trajectory_id"]]
+            for field in ("split_group", "split", "category"):
+                if field in decided:
+                    trajectory[field] = decided[field]
             streams[trajectory["split"]].write(json.dumps(trajectory, ensure_ascii=False) + "\n")
     finally:
         for stream in streams.values():
@@ -290,10 +333,27 @@ def from_store_file(path, agents=None):
         yield build_trajectory(calls)
 
 
-def split_store_file(path, out_dir, holdout_fraction: float = 0.2, seed: str = "switchit", agents=None) -> dict:
-    """Build and split a saved store's trajectories in two passes, holding only one trace's steps at a time."""
-    summaries = [{key: value for key, value in trajectory.items() if key != "steps"}
-                 for trajectory in from_store_file(path, agents)]
-    result = segregate(summaries, holdout_fraction=holdout_fraction, seed=seed)
+def split_store_file(path, out_dir, holdout_fraction: float = 0.2, seed: str = "switchit", agents=None,
+                     taxonomy_path=None) -> dict:
+    """Build and split a saved store's trajectories in two passes, holding only one trace's steps at a time.
+
+    With `taxonomy_path`, Roost groups the usable trajectories first (keeping
+    names given in the file there), saves the taxonomy, and the split is
+    stratified by its categories."""
+    summaries = []
+    for trajectory in from_store_file(path, agents):
+        summary = {key: value for key, value in trajectory.items() if key != "steps"}
+        if taxonomy_path is not None:
+            summary["features"] = roost.features(trajectory)
+        summaries.append(summary)
+    found = None
+    if taxonomy_path is not None:
+        usable = [s for s in summaries if not unusable_reason(s)]
+        taxonomy = roost.build(usable, seed=seed, previous=roost.load(taxonomy_path))
+        roost.save(taxonomy, taxonomy_path)
+        found = roost.categories(taxonomy)
+        for summary in summaries:
+            summary.pop("features")
+    result = segregate(summaries, holdout_fraction=holdout_fraction, seed=seed, categories=found)
     write_split(result, out_dir, from_store_file(path, agents))
     return result

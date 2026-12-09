@@ -73,7 +73,8 @@ In Sova-Kit, these commands use `Sova-Kit-data/workspace/` alongside the checkou
 | Stage | Artifact | Notes |
 |---|---|---|
 | `import` | `<state-dir>/store.db` | Canonical sessions, traces, calls, in one SQLite file (one row per call, indexed by trace). An older `store.json` still loads. Secrets redacted at import — redacted content is the only content stored, replayed, or reported. Usage provenance kept separate: `recorded` / `estimated` / `unknown`. Sources: your exports **and** the coding-agent session paths you pass with `--agent AGENT=PATH`. |
-| `trajectories` | `trajectories/train.jsonl`, `holdout.jsonl`, `set_aside.json`, `summary.json` | Each trace's calls in order as steps (user, assistant, tool), with no repeated history. Usable trajectories are split into train and holdout by group: one session (forks and subagents included) and sessions opening with the same request always land on the same side. Trajectories with no user request or no model reply are set aside with the reason. `--holdout 0.2`, `--seed`, `--only AGENT`. |
+| `trajectories` | `trajectories/train.jsonl`, `holdout.jsonl`, `set_aside.json`, `summary.json` | Each trace's calls in order as steps (user, assistant, tool), with no repeated history. Usable trajectories are split into train and holdout by group: one session (forks and subagents included) and sessions opening with the same request always land on the same side. Trajectories with no user request or no model reply are set aside with the reason. **Roost** first groups the usable trajectories into task categories found in the data (words asked, actions taken, file types touched), names each group by what sets it apart, and saves them to `taxonomy.json`; each category then gives holdout its share, and every trajectory carries its `category`. `--holdout 0.2`, `--seed`, `--only AGENT`, `--no-taxonomy`. |
+| `roost` (`taxonomy`) | reads `taxonomy.json` | Shows each category: name, size, agents, actions. Rename a group by editing its `name`; the name survives the next run, and two groups given one name become one category. |
 | `profile` | `profile.json` + `app_config.inferred.json` | Digs through the sessions: system prompts, tool inventory with schemas inferred from observed calls, provider/model mix, error samples. The inferred app config is a ready-to-edit starting point. |
 | `map` | `workflows.json` | TF-IDF + tool-overlap grouping with confidence and uncertainty flags. Labels are triage aids; set `"edited": true` and fix names/members to correct them. |
 | `cases` | `cases.json` | One case per selected trace covering common, costly, risky, and failed workflows, with default checks. Edit to add explicit success checks — a historical model response alone is not proof of success. |
@@ -103,7 +104,8 @@ Most developers already have rich agent traces on disk without ever instrumentin
 ```sh
 switchit import --agent codex=~/.codex/sessions --agent claude-code=~/.claude/projects
 switchit profile                                # prompts, tool schemas, and provider mix
-switchit trajectories                           # ordered trajectories, split into train and holdout
+switchit trajectories                           # ordered trajectories, task categories, split into train and holdout
+switchit roost                                  # the task categories found, to review and rename
 ```
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

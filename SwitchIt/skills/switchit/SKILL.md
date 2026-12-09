@@ -55,7 +55,7 @@ python3 -m switchit.cli replay --state-dir .switchit
 python3 -m switchit.cli report --state-dir .switchit
 ```
 
-`trajectories` writes `train.jsonl`, `holdout.jsonl`, `set_aside.json` and `summary.json`. Read the summary before using the split: check each agent's counts and why trajectories were set aside, and say so when an agent's tool results are missing.
+`trajectories` writes `train.jsonl`, `holdout.jsonl`, `set_aside.json` and `summary.json`, and Roost's task categories to `<state-dir>/taxonomy.json`; `switchit roost` lists them. Read the summary before using the split: check each agent's counts, each category's train and holdout counts, and why trajectories were set aside, and say so when an agent's tool results are missing. Category names come from words and actions, so they are rough: let the user rename them in `taxonomy.json` (a shared name merges two groups) rather than renaming them yourself. A category that is one session cannot have a holdout without leaking.
 
 After mapping, correct uncertain groups rather than guessing. After case generation, replace default checks with explicit required outcomes. Historical behavior is a reference, not ground truth. Legacy name-only tool fixtures do not prove full workflow fidelity.
 

@@ -36,7 +36,8 @@ The Python implementation now has explicit source modules. New implementation co
 | Trace/session hierarchy | Aggregate ordered calls into traces and group traces into sessions | [hierarchy.py](../switchit/hierarchy.py): `build_traces`, `build_sessions` | Existing containment hierarchy, not a causal execution graph |
 | Store and persistence | Assemble the store, write it as SQLite, read it whole or one trace at a time, and atomically write JSON artifacts | [storage.py](../switchit/storage.py): `save_store`, `load_store`, `iter_trace_calls` | `store.db` and shared persistence helpers |
 | Profile analysis | Extract prompts, tool inventory, inferred argument schemas, provider mix, usage and errors | [profiling.py](../switchit/profiling.py): `build_profile`, `infer_tool_schema` | `profile.json`, `app_config.inferred.json` |
-| Trajectories | Order each trace's calls into steps and split them into train and holdout by session and opening request | [trajectories.py](../switchit/trajectories.py): `build_trajectories`, `segregate`, `write_split` | `trajectories/` folder |
+| Trajectories | Order each trace's calls into steps and split them into train and holdout by session and opening request, balanced by category | [trajectories.py](../switchit/trajectories.py): `build_trajectories`, `segregate`, `write_split`, `split_store_file` | `trajectories/` folder |
+| Taxonomy (Roost) | Find task categories in the trajectories: words asked, actions taken (each agent's tool names mapped to shell, read, edit, search, web, agents…), file types; spherical k-means with the group count chosen by silhouette around sqrt(n/2); names from distinguishing features; reviewer names kept | [roost.py](../switchit/roost.py): `features`, `build`, `keep_names`, `categories` | `taxonomy.json` |
 | Workflow discovery | Group traces using text similarity and tool overlap | [workflow_discovery.py](../switchit/workflow_discovery.py): `group_workflows` | Provisional workflow groups |
 | Workflow review | Save/load maps and preserve reviewed edits when requested | [workflow_review.py](../switchit/workflow_review.py): `apply_edits` | `workflows.json`; not an executable workflow builder |
 | Case selection and fixtures | Select common, costly, risky, failed cases; attach reference behavior, default checks and recorded tool fixtures | [cases.py](../switchit/cases.py): `select_cases`, `default_checks` | `cases.json` |
@@ -67,7 +68,7 @@ flowchart TD
     CLI --> Normalize[normalization.py and redaction.py]
     CLI --> Store[storage.py]
     Store --> Hierarchy[hierarchy.py and usage.py]
-    CLI --> Analysis[profiling.py / trajectories.py / workflow_discovery.py / workflow_review.py / cases.py]
+    CLI --> Analysis[profiling.py / trajectories.py / roost.py / workflow_discovery.py / workflow_review.py / cases.py]
     CLI --> Providers[providers.py]
     CLI --> Replay[replay.py]
     Replay --> Evaluation[evaluation.py]
@@ -92,6 +93,7 @@ Importing a parser, discovery, hierarchy, workflow discovery, or evaluation modu
 ├── profile.json               optional analysis of imported usage
 ├── app_config.inferred.json   optional editable inferred configuration
 ├── trajectories/              train.jsonl, holdout.jsonl, set_aside.json, summary.json
+├── taxonomy.json              Roost's task categories; edit names to rename or merge
 ├── workflows.json            inferred/reviewed task groupings
 ├── cases.json                selected inputs, historical evidence and checks
 └── run/                      overridable with a run-directory option

@@ -27,6 +27,7 @@ from . import (
     providers as pv,
     replay,
     reporting,
+    roost,
     storage,
     trajectories,
     workflow_discovery,
@@ -315,8 +316,10 @@ def cmd_trajectories(args) -> int:
     """Build ordered trajectories from the store and split them into train and holdout."""
     path = _existing_store_or_exit(args)
     out_dir = Path(args.out) if args.out else _state_dir(args) / "trajectories"
+    taxonomy_path = None if args.no_taxonomy else _state_dir(args) / "taxonomy.json"
     result = trajectories.split_store_file(path, out_dir, holdout_fraction=args.holdout, seed=args.seed,
-                                           agents=set(args.only) if args.only else None)
+                                           agents=set(args.only) if args.only else None,
+                                           taxonomy_path=taxonomy_path)
     summary = result["summary"]
     print(f"Trajectories written to {out_dir}")
     print(f"  train: {summary['trajectories']['train']} ({summary['groups']['train']} groups)"
@@ -327,6 +330,25 @@ def cmd_trajectories(args) -> int:
               f"  set_aside={counts['set_aside']:5d}  replies={counts['replies']}")
     for reason, count in sorted(summary["set_aside"].items()):
         print(f"  set aside, {reason}: {count}")
+    if summary.get("by_category"):
+        print(f"  {len(summary['by_category'])} categories found (Roost), names in {taxonomy_path}:")
+        for name, counts in summary["by_category"].items():
+            print(f"    train={counts['train']:5d}  holdout={counts['holdout']:5d}  {name}")
+    return 0
+
+
+def cmd_roost(args) -> int:
+    """Show the taxonomy Roost found: each group's name, size, agents and tools."""
+    path = _state_dir(args) / "taxonomy.json"
+    taxonomy = roost.load(path)
+    if taxonomy is None:
+        sys.exit(f"No taxonomy at {path}. Run 'trajectories' first.")
+    print(f"{len(taxonomy['groups'])} groups in {path} (edit a name there to rename; same name merges)")
+    for group in taxonomy["groups"]:
+        renamed = "" if group["name"] == group["auto_name"] else f"  (found as: {group['auto_name']})"
+        agents = ", ".join(f"{agent} {count}" for agent, count in group["agents"].items())
+        print(f"  {group['size']:5d}  {group['name']}{renamed}")
+        print(f"         agents: {agents}   tools: {', '.join(group['top_tools']) or 'none'}")
     return 0
 
 
@@ -456,7 +478,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--seed", default="switchit", help="Changes which groups are held out (default: %(default)s)")
     sub.add_argument("--only", action="append", metavar="AGENT", help="Only this agent or importer; repeatable")
     sub.add_argument("--out", default=None, help="Output folder (default: <state-dir>/trajectories)")
+    sub.add_argument("--no-taxonomy", action="store_true",
+                     help="Skip Roost: no categories, and the split is not balanced by category")
     sub.set_defaults(func=cmd_trajectories)
+
+    sub = subparsers.add_parser("roost", aliases=["taxonomy"],
+                                help="Show the task categories Roost found in the trajectories")
+    add_state_args(sub)
+    sub.set_defaults(func=cmd_roost)
 
     common_replay = argparse.ArgumentParser(add_help=False)
     common_replay.add_argument("--baseline", default="recorded", choices=["recorded"],
