@@ -128,11 +128,38 @@ class SwitchUpV1Tests(unittest.TestCase):
         return next(group["name"] for group in taxonomy["groups"]
                     if any(f":{theme}-" in tid for tid in group["trajectory_ids"]))
 
+    def test_the_dojo_names_run_the_same_flow(self):
+        self.build_store()
+        self.run_cli("trajectories")
+        self.assertIn("Shuriken drills written", self.run_cli("shuriken"))
+        clan = self.category_of("tests")
+        self.run_cli("clans")
+        self.run_cli("belt", "--draft")
+        self.run_cli("belt", "--approve", clan, "--min-score", "0.8", "--min-cases", "4", "--max-cost-usd", "1")
+        prices = self.root / "prices.json"
+        prices.write_text(json.dumps({"big-model": {"input": 3, "output": 15}, "mock-": {"input": 0.1, "output": 0.5}}))
+        printed = self.run_cli("duel", "--sensei", "mock:mirror", "--student", "mock:mirror", "--student", "mock:echo",
+                               "--prices", str(prices))
+        self.assertIn("sensei (the ceiling)", printed)
+        self.assertIn("sova katana promote --clan", printed)
+        self.assertIn("Promoted", self.run_cli("katana", "promote", "--clan", clan))
+        self.assertIn(clan, self.run_cli("katana", "show"))
+        self.run_cli("katana", "demote", "--clan", clan)
+        routes = json.loads((self.state / "routes.json").read_text())
+        self.assertNotIn(clan, routes["routes"])
+        self.assertEqual([entry["action"] for entry in routes["history"]], ["accept", "rollback"])
+
+    def test_perch_takes_shadow_and_strike(self):
+        parser = cli.build_parser()
+        self.assertTrue(parser.parse_args(["perch", "--shadow"]).watch)
+        self.assertTrue(parser.parse_args(["perch", "--strike"]).live)
+        self.assertTrue(parser.parse_args(["proxy", "--watch"]).watch)
+
     def test_from_made_up_calls_to_a_route_and_back(self):
         self.build_store()
         self.run_cli("trajectories")
         printed = self.run_cli("talon")
-        self.assertIn("Talon tests written", printed)
+        self.assertIn("Shuriken drills written", printed)
         index = json.loads((self.state / "bench" / "index.json").read_text())
         self.assertEqual(len(index["categories"]), 3)
         tests_category, docs_category = self.category_of("tests"), self.category_of("docs")
@@ -150,12 +177,12 @@ class SwitchUpV1Tests(unittest.TestCase):
         prices = self.root / "prices.json"
         prices.write_text(json.dumps({"big-model": {"input": 3, "output": 15}, "mock-": {"input": 0.1, "output": 0.5}}))
         printed = self.run_cli("fledge", "--candidate", "mock:mirror", "--candidate", "mock:echo")
-        self.assertIn("No --reference given", printed)
+        self.assertIn("No --sensei given", printed)
         self.assertIn("no_reference", printed)
         printed = self.run_cli("fledge", "--reference", "mock:mirror", "--candidate", "mock:mirror",
                                "--candidate", "mock:echo", "--prices", str(prices), "--fresh")
         self.assertIn("pick: mock:mirror", printed)
-        self.assertIn("reference (the ceiling)", printed)
+        self.assertIn("sensei (the ceiling)", printed)
         slug = index["categories"][tests_category]["slug"]
         results = json.loads((self.state / "trials" / slug / "results.json").read_text())
         rows = {row["candidate"]: row for row in results["candidates"]}

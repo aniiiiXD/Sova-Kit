@@ -193,7 +193,7 @@ class SwitchUpCommandErrorTests(unittest.TestCase):
         self.assertIn("Unknown category", self.refused("bar", "--approve", "pytest + failing"))
 
     def test_fledge_needs_talon_tests_and_remote_for_live_models(self):
-        self.assertIn("Run 'talon' first", self.refused("fledge", "--candidate", "mock:mirror"))
+        self.assertIn("Run 'shuriken' (talon) first", self.refused("fledge", "--candidate", "mock:mirror"))
         self.write("bench/index.json", {"bench_version": 1, "seed": "switchit", "max_cases": 40, "categories": {}})
         message = self.refused("trial", "--candidate", "openai:gpt-x")
         self.assertIn("--remote", message)
@@ -203,7 +203,7 @@ class SwitchUpCommandErrorTests(unittest.TestCase):
         self.assertIn("bar --draft", self.refused("glide", "accept", "--category", self.CATEGORY))
         from switchit import bar
         self.write("bar.json", bar.draft({}))
-        self.assertIn("Run 'fledge' first", self.refused("glide", "accept", "--category", self.CATEGORY))
+        self.assertIn("Run 'duel' (fledge) first", self.refused("glide", "accept", "--category", self.CATEGORY))
         self.write_draft_bar_and_results()
         self.assertIn("still a draft", self.refused("route", "accept", "--category", self.CATEGORY))
         self.assertFalse(os.path.exists(os.path.join(self.state_dir, "routes.json")))

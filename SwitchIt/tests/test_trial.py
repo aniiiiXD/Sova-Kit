@@ -236,7 +236,7 @@ class ReferenceTests(TrialCase):
         self.assertEqual((mirror["gap"], mirror["gap_high"]), (0.0, 0.0))
         self.assertTrue(mirror["passed"])
         self.assertEqual(results["pick"], "mock:mirror")
-        self.assertIn("reference (the ceiling)", trial.format_table(results)[1])
+        self.assertIn("sensei (the ceiling)", trial.format_table(results)[1])
 
     def test_a_candidate_far_below_the_reference_fails_on_the_gap(self):
         results = self.run_trial(candidates=[self.reference(), mock("mock:echo", "echo")],

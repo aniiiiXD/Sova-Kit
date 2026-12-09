@@ -239,7 +239,7 @@ def _read_lines(path: Path, digest: str) -> dict:
 def _check_inputs(tests: dict, candidates: list) -> None:
     require(isinstance(tests, dict) and isinstance(tests.get("cases"), list),
             "tests must be a Talon test document with a cases list")
-    require(isinstance(tests.get("digest"), str) and tests["digest"], "tests have no digest; run 'talon' again")
+    require(isinstance(tests.get("digest"), str) and tests["digest"], "tests have no digest; run 'shuriken' (talon) again")
     ids = [candidate.get("id") for candidate in candidates]
     require(all(isinstance(name, str) and name for name in ids), "every candidate needs an id")
     require(len(ids) == len(set(ids)), "each candidate may be given only once")
@@ -431,7 +431,7 @@ def run_trial(tests: dict, candidates: list, out_dir, rule: dict = None, prices:
 def load_results(path) -> dict:
     """A results file, refused when it is missing, not JSON, or of another trial version."""
     path = Path(path)
-    require(path.is_file(), f"no Fledge results at {path}. Run 'fledge' first")
+    require(path.is_file(), f"no duel results at {path}. Run 'duel' (fledge) first")
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as error:
@@ -452,7 +452,7 @@ def _number(value, places: int) -> str:
 
 def _verdict(row: dict) -> str:
     if row.get("reference"):
-        return "reference (the ceiling)"
+        return "sensei (the ceiling)"
     if row.get("passed") is None:
         return "-"
     return "pass" if row["passed"] else f"fail ({', '.join(row.get('reasons') or [])})"

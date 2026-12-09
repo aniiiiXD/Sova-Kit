@@ -503,7 +503,7 @@ def _load_taxonomy_or_exit(args) -> dict:
 def _load_bar_or_exit(args) -> dict:
     bar = bar_rules.load(_bar_path(args))
     if bar is None:
-        sys.exit(f"No bar at {_bar_path(args)}. Run 'bar --draft' first, then 'bar --approve CATEGORY'.")
+        sys.exit(f"No belt at {_bar_path(args)}. Run 'belt --draft' (bar --draft) first, then 'belt --approve CLAN'.")
     return bar
 
 
@@ -528,11 +528,11 @@ def cmd_talon(args) -> int:
     index = bench.build_from_file(holdout, _bench_dir(args), max_cases=args.max_cases, seed=args.seed,
                                   max_context_chars=args.max_context_chars, categories=names,
                                   only=set(args.only) if args.only else None)
-    print(f"Talon tests written to {_bench_dir(args)}")
+    print(f"Shuriken drills written to {_bench_dir(args)}")
     for name, entry in index["categories"].items():
         print(f"  {entry['cases']:4d} cases (tool {entry['tool_cases']}, text {entry['text_cases']})"
               f"  {entry['file']}  {name}")
-    print("  Next: 'bar --draft' to write the bar, then 'fledge --candidate ...' to try models.")
+    print("  Next: 'belt --draft' to write the belts, then 'duel --sensei ... --student ...' to try models.")
     return 0
 
 
@@ -579,7 +579,7 @@ def _bar_approve(args) -> int:
 
 def _bar_show(args) -> int:
     bar = _load_bar_or_exit(args)
-    print(f"The bar in {_bar_path(args)} (a draft routes nothing; approve with 'bar --approve CATEGORY'):")
+    print(f"The bar in {_bar_path(args)} (a draft routes nothing; approve with 'belt --approve CLAN'):")
     for category in sorted(bar.get("categories") or {}):
         rule = bar_rules.resolve(bar, category)
         state = "reviewed" if rule["reviewed"] else "draft   "
@@ -613,13 +613,13 @@ def _fledge_category(args, name: str, entry: dict, candidates: list, bar, prices
     out_dir = trial.trial_dir(_state_dir(args), name)
     results = trial.run_trial(tests, candidates, out_dir, rule=rule, prices=prices, resume=not args.fresh,
                               max_cases=args.max_cases, progress=_fledge_progress, tests_file=tests_file)
-    print(f"\nFledge: {name}  ({results['tests']['cases']} cases, results in {out_dir / trial.RESULTS_FILE})")
+    print(f"\nDuel: {name}  ({results['tests']['cases']} cases, results in {out_dir / trial.RESULTS_FILE})")
     for line in trial.format_table(results):
         print("  " + line)
     if results.get("pick") and rule and not rule["reviewed"]:
-        print("  The bar for this category is a draft: approve it with 'bar --approve' before accepting a route.")
+        print("  The belt for this clan is a draft: approve it with 'belt --approve' before promoting a student.")
     elif results.get("pick"):
-        print(f"  To route it: switchit glide accept --category {json.dumps(name)}")
+        print(f"  To route it: sova katana promote --clan {json.dumps(name)}")
 
 
 def cmd_fledge(args) -> int:
@@ -637,12 +637,12 @@ def cmd_fledge(args) -> int:
         candidates.insert(0, trial.build_candidate(args.reference, remote=args.remote, timeout=args.timeout,
                                                    base_url=args.base_url, reference=True))
     elif bar is not None:
-        print("No --reference given: a bar with max_gap fails every candidate (no_reference) until the model "
-              "you use now is re-run on the same tests.")
+        print("No --sensei given: a belt with max_gap fails every student (no_reference) until the model "
+              "you use now is re-run on the same drills.")
     for name in names:
         _fledge_category(args, name, index["categories"][name], candidates, bar, prices)
     if bar is None:
-        print("\nNo bar yet, so nothing was judged. Run 'bar --draft', approve a rule, and run fledge again.")
+        print("\nNo belt yet, so nothing was judged. Run 'belt --draft' (bar --draft), approve one, and duel again.")
     return 0
 
 
@@ -650,13 +650,13 @@ def cmd_glide_accept(args) -> int:
     bar = _load_bar_or_exit(args)
     results_path = trial.trial_dir(_state_dir(args), args.category) / trial.RESULTS_FILE
     if not results_path.is_file():
-        sys.exit(f"No Fledge results for {args.category!r} at {results_path}. Run 'fledge' first.")
+        sys.exit(f"No duel results for {args.category!r} at {results_path}. Run 'duel' (fledge) first.")
     entry = router.route_accept(_routes_path(args), results_path, bar, candidate=args.candidate)
     evidence = entry["evidence"]
-    print(f"Glide route accepted: {args.category} -> {entry['model']} (provider {entry['provider']},"
-          f" candidate {entry['candidate']})")
-    print(f"  evidence: {evidence['results']}  score {evidence['score']} on {evidence['cases']} cases")
-    print("  Perch sends it only with --live; with --watch the Glide log shows what it would do.")
+    print(f"Promoted: {args.category} -> {entry['model']} (provider {entry['provider']},"
+          f" student {entry['candidate']})")
+    print(f"  seal: {evidence['results']}  score {evidence['score']} on {evidence['cases']} cases")
+    print("  Perch sends it only with --strike; with --shadow the mission log shows what it would do.")
     return 0
 
 
@@ -672,7 +672,7 @@ def cmd_glide_rollback(args) -> int:
 def cmd_glide_show(args) -> int:
     routes = router.load_routes(_routes_path(args))["routes"]
     if not routes:
-        print(f"No Glide routes in {_routes_path(args)}. Accept one with: switchit glide accept --category NAME")
+        print(f"No Glide routes in {_routes_path(args)}. Promote one with: sova katana promote --clan NAME")
     else:
         print(f"Glide routes in {_routes_path(args)}:")
     for category, entry in sorted(routes.items()):
@@ -704,8 +704,8 @@ def cmd_glide_which(args) -> int:
 
 
 def _register_talon_and_bar(subparsers, add_state_args) -> None:
-    sub = subparsers.add_parser("talon", aliases=["bench"],
-                                help="Talon: turn each category's holdout trajectories into a fixed test")
+    sub = subparsers.add_parser("shuriken", aliases=["talon", "bench"],
+                                help="Shuriken: forge each clan's sealed (holdout) kata into a fixed set of drills")
     add_state_args(sub)
     sub.add_argument("--holdout", default=None, help="Holdout JSONL (default: <state-dir>/trajectories/holdout.jsonl)")
     sub.add_argument("--max-cases", type=int, default=bench.DEFAULT_MAX_CASES,
@@ -716,7 +716,8 @@ def _register_talon_and_bar(subparsers, add_state_args) -> None:
     sub.add_argument("--only", action="append", metavar="CATEGORY", help="Only this category; repeatable")
     sub.set_defaults(func=cmd_talon)
 
-    sub = subparsers.add_parser("bar", help="The bar: the lowest score and highest cost a model must meet per category")
+    sub = subparsers.add_parser("belt", aliases=["bar"],
+                                help="Belt: what a student must earn per clan: lowest score, highest cost, gap to the sensei")
     add_state_args(sub)
     sub.add_argument("--draft", action="store_true",
                      help="Draft the bar from the profile, keeping rules you reviewed; a draft routes nothing")
@@ -726,20 +727,20 @@ def _register_talon_and_bar(subparsers, add_state_args) -> None:
     sub.add_argument("--max-cost-ratio", type=float, default=None,
                      help="With --approve: highest cost against the recorded model (1.0 = not dearer than now)")
     sub.add_argument("--max-gap", type=float, default=None,
-                     help="With --approve: how far below the reference (fledge --reference) a model may score, 0 to 1")
+                     help="With --approve: how far below the sensei (duel --sensei) a student may score, 0 to 1")
     sub.add_argument("--min-cases", type=int, default=None, help="With --approve: fewest scored cases that may pass")
     sub.set_defaults(func=cmd_bar)
 
 
 def _register_fledge(subparsers, add_state_args) -> None:
-    sub = subparsers.add_parser("fledge", aliases=["trial"],
-                                help="Fledge: try candidate models on the Talon tests and judge them against the bar")
+    sub = subparsers.add_parser("duel", aliases=["fledge", "trial"],
+                                help="Duel: cheaper student models against your sensei on the shuriken drills, judged by the belt")
     add_state_args(sub)
-    sub.add_argument("--candidate", action="append", required=True, metavar="SPEC",
-                     help="KIND or KIND:MODEL, e.g. mock:mirror, openai:MODEL, groq; repeatable")
-    sub.add_argument("--reference", metavar="SPEC", default=None,
-                     help="The model you use now, re-run on the same tests as the ceiling; candidates must come "
-                          "within the bar's max_gap of it")
+    sub.add_argument("--student", "--candidate", dest="candidate", action="append", required=True, metavar="SPEC",
+                     help="A cheaper model to try: KIND or KIND:MODEL, e.g. mock:mirror, openai:MODEL, groq; repeatable")
+    sub.add_argument("--sensei", "--reference", dest="reference", metavar="SPEC", default=None,
+                     help="The model you use now, re-run on the same drills as the ceiling; students must come "
+                          "within the belt's max_gap of it")
     sub.add_argument("--category", action="append", metavar="NAME",
                      help="Only this category; repeatable (default: every category with a Talon test)")
     sub.add_argument("--prices", metavar="FILE",
@@ -754,26 +755,28 @@ def _register_fledge(subparsers, add_state_args) -> None:
 
 
 def _register_glide(subparsers, add_state_args) -> None:
-    glide = subparsers.add_parser("glide", aliases=["route"],
-                                  help="Glide: accept, show and roll back routes to cheaper models; read the Glide log")
+    glide = subparsers.add_parser("katana", aliases=["glide", "route"],
+                                  help="Katana: cut each clan's calls over to a student that earned its belt; promote, demote, log")
     actions = glide.add_subparsers(dest="glide_command", required=True)
-    sub = actions.add_parser("accept", help="Route a category to the model that passed its reviewed bar in Fledge")
+    sub = actions.add_parser("promote", aliases=["accept"],
+                             help="Send a clan's calls to the student that earned its approved belt in a duel")
     add_state_args(sub)
-    sub.add_argument("--category", required=True, help="The category to route")
-    sub.add_argument("--candidate", default=None, help="A candidate that passed (default: the trial's pick)")
+    sub.add_argument("--clan", "--category", dest="category", required=True, help="The clan (category) to route")
+    sub.add_argument("--student", "--candidate", dest="candidate", default=None,
+                     help="A student that passed (default: the duel's pick)")
     sub.set_defaults(func=cmd_glide_accept)
-    sub = actions.add_parser("rollback", help="Put back the route a category had before (or none)")
+    sub = actions.add_parser("demote", aliases=["rollback"], help="Put back the route a clan had before (or none)")
     add_state_args(sub)
-    sub.add_argument("--category", required=True, help="The category to roll back")
+    sub.add_argument("--clan", "--category", dest="category", required=True, help="The clan (category) to roll back")
     sub.set_defaults(func=cmd_glide_rollback)
-    sub = actions.add_parser("show", help="List the accepted routes and their evidence")
+    sub = actions.add_parser("show", help="List the promoted students and the seal (evidence) behind each")
     add_state_args(sub)
     sub.set_defaults(func=cmd_glide_show)
-    sub = actions.add_parser("log", help="Summarize the Glide log: what was sorted where, and what was routed")
+    sub = actions.add_parser("log", help="The mission log: what was sorted into which clan, and what was routed")
     add_state_args(sub)
     sub.add_argument("--days", type=int, default=1, help="Days to read, ending today (default: %(default)s)")
     sub.set_defaults(func=cmd_glide_log)
-    sub = actions.add_parser("which", help="Say which category a text falls in and which model Glide would choose")
+    sub = actions.add_parser("which", help="Say which clan a text falls in and which model the katana would choose")
     add_state_args(sub)
     sub.add_argument("text", help="The request text, as a user would write it")
     sub.add_argument("--model", default=None, help="The model the client would ask for")
@@ -811,7 +814,8 @@ def build_parser() -> argparse.ArgumentParser:
                                     + ", ".join(sorted(layouts.FOLDER_LAYOUTS)) + ". "
                                     "SwitchIt never looks for sessions itself; the Pellet skill finds them.")
 
-    sub = subparsers.add_parser("import", parents=[common_import], help="Import and normalize traces into the canonical store")
+    sub = subparsers.add_parser("import", aliases=["sneak"], parents=[common_import],
+                                help="Import (sneak in) and normalize traces into the canonical store")
     add_state_args(sub)
     sub.set_defaults(func=cmd_import)
 
@@ -846,8 +850,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Skip Roost: no categories, and the split is not balanced by category")
     sub.set_defaults(func=cmd_trajectories)
 
-    sub = subparsers.add_parser("roost", aliases=["taxonomy"],
-                                help="Show the task categories Roost found in the trajectories")
+    sub = subparsers.add_parser("clans", aliases=["roost", "taxonomy"],
+                                help="Clans: the kinds of work found in your kata (trajectories), with cost and outcomes")
     add_state_args(sub)
     sub.set_defaults(func=cmd_roost)
 

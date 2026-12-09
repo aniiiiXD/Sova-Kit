@@ -815,7 +815,7 @@ def _print_glide(router):
         print(f"  Glide: live, calls in a routed category go to the accepted model (routes: {router.routes_path})")
     else:
         print("  Glide: watch only, every call still goes to the model the client asked for")
-    print(f"  Glide log: {router.log.out_dir}/<date>.jsonl  (summary: switchit glide log)")
+    print(f"  Glide log: {router.log.out_dir}/<date>.jsonl  (summary: sova katana log)")
 
 
 def cmd_proxy(args) -> int:
@@ -876,11 +876,11 @@ def register(subparsers):
     sub.add_argument("--dump-raw", default=None, metavar="DIR",
                      help="Also save each captured call's decoded request and raw answer (scrubbed) to DIR, "
                           "to work out an unfamiliar agent's API shapes")
-    sub.add_argument("--watch", action="store_true",
-                     help="Glide watch-only: sort each call with Roost and log the model Glide would choose "
+    sub.add_argument("--shadow", "--watch", dest="watch", action="store_true",
+                     help="Shadow (watch-only): sort each call with Roost and log the model Glide would choose "
                           "in the Glide log; the call still goes to the model the client asked for")
-    sub.add_argument("--live", action="store_true",
-                     help="Glide live: like --watch, and calls in a category with an accepted route are sent "
+    sub.add_argument("--strike", "--live", dest="live", action="store_true",
+                     help="Strike (live): like --shadow, and calls in a category with an accepted route are sent "
                           "to that route's model. Off by default")
     sub.add_argument("--state-dir", default=None,
                      help="Where taxonomy.json, routes.json and the Glide log are (default: the workspace)")

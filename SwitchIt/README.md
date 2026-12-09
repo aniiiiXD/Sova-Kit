@@ -108,24 +108,30 @@ switchit trajectories                           # ordered trajectories, task cat
 switchit roost                                  # the task categories found, to review and rename
 ```
 
-### Find a cheaper model for your own work
+### The Dojo: train cheaper models on your own work
 
-Once the categories look right, SwitchUp v1 turns your own sessions into tests, tries cheaper models on them and routes only what passed:
+Your sessions become **kata**. The kinds of work in them are **clans**. Each clan's held-back kata are forged into **shuriken** (drills). Cheaper **students** **duel** your **sensei** (the model you use now) on those drills, and only one that earns its **belt** gets the **katana**: your calls for that clan are cut over to it, in **shadow** first.
 
 ```sh
-switchit talon                                  # tests from each category's holdout: the conversation so far, the recorded next step
-switchit bar --draft                            # draft a rule per category: lowest score, highest cost
-switchit bar --approve CATEGORY                 # a rule only counts once you approve it
-switchit fledge --reference KIND:MODEL --candidate KIND:CHEAPER --prices prices.json
-                                                # re-run the model you use now as the ceiling, try a cheaper one (live models need --remote)
-switchit glide accept --category CATEGORY       # route it, only if it passed your approved bar
-switchit perch --watch                          # Perch sorts each call and logs the route it would take, but still sends it to your model
-switchit glide log                              # what Perch would have routed, and why
+sova sneak --agent claude-code=~/.claude/projects   # import your sessions (same as: switchit import)
+sova trajectories                                    # sessions into kata; sealed holdout kept back
+sova clans                                           # the kinds of work found, with cost and outcomes
+sova shuriken                                        # drills from each clan's sealed kata
+sova belt --draft                                    # draft a belt per clan
+sova belt --approve CLAN                             # a belt only counts once you approve it
+sova duel --sensei KIND:MODEL --student KIND:CHEAPER --prices prices.json
+                                                     # students vs your sensei (live models need --remote)
+sova katana promote --clan CLAN                      # route the clan, only if a student earned the belt
+sova perch --shadow                                  # sorts each call and logs the route, still sends it to your model
+sova katana log                                      # the mission log: what would have been routed, and why
+sova katana demote --clan CLAN                       # put the previous route back
 ```
 
-A model passes only when the low end of its score (a 95% range, not the average) clears the bar, it comes within `max_gap` (0.05) of the reference on the same tests, it is not dearer than now, and at least 30 tests were scored. The score is word matching (right tool, similar arguments, similar text), so it is a first filter, not proof.
+A student earns its belt only when the low end of its score (a 95% range, not the average) clears the belt, it comes within `max_gap` (0.05) of the sensei on the same drills, it is not dearer than now, and at least 30 drills were scored. The score is word matching (right tool, similar arguments, similar text), so it is a first filter, not proof.
 
-Nothing routes by itself: a route needs a bar you approved, a trial that passed it and an explicit `glide accept`. Perch changes models only with `--live`, and only within the provider the call arrived on. `glide rollback` puts the previous route back.
+Nothing routes by itself: it takes a belt you approved, a duel that passed it and an explicit `katana promote`. Perch changes models only with `--strike`, and only within the provider the call arrived on.
+
+The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
 
@@ -182,12 +188,12 @@ Cut a release by bumping `version` in `pyproject.toml` and adding a `CHANGELOG.m
 ```text
 switchit/
   providers.py   provider adapters and capability descriptions
-  roost.py       task categories, their profile, and sorting a live request
-  bench.py       Talon: tests from your own work, and scoring
-  bar.py         the bar: your rule per category
-  trial.py       Fledge: try candidate models on the tests
-  router.py      Glide: accept, pick and roll back routes
-  routelog.py    Glide log: one line per routing choice, no content
+  roost.py       clans: task categories, their profile, and sorting a live request
+  bench.py       shuriken: drills from your own work, and scoring
+  bar.py         belt: your rule per clan
+  trial.py       duel: students against the sensei on the drills
+  router.py      katana: promote, pick and demote routes
+  routelog.py    mission log: one line per routing choice, no content
   cli.py         import → map → cases → replay → report; one-command run
   demo_data.py   bundled synthetic dataset for --demo
 tests/           offline end-to-end and connector-shape checks

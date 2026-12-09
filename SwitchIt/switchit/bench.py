@@ -455,18 +455,18 @@ def _read_json(path: Path, missing: str):
 def load_tests(path) -> dict:
     """A test file, refused when its version is unknown or it changed since it was built."""
     path = Path(path)
-    document = _read_json(path, f"no Talon test file at {path}. Run 'talon' first")
+    document = _read_json(path, f"no shuriken drills at {path}. Run 'shuriken' (talon) first")
     version(document, "bench_version", BENCH_VERSION)
     require(isinstance(document.get("tools"), list) and isinstance(document.get("cases"), list),
             f"{path}: test file needs tools and cases lists")
     require(document.get("digest") == fingerprint({"tools": document["tools"], "cases": document["cases"]}),
-            f"{path}: test file changed since it was built (digest does not match); run 'talon' again")
+            f"{path}: test file changed since it was built (digest does not match); run 'shuriken' (talon) again")
     return document
 
 
 def load_index(bench_dir) -> dict:
     path = Path(bench_dir) / "index.json"
-    document = _read_json(path, f"no Talon tests in {Path(bench_dir)}. Run 'talon' first")
+    document = _read_json(path, f"no shuriken drills in {Path(bench_dir)}. Run 'shuriken' (talon) first")
     version(document, "bench_version", BENCH_VERSION)
     require(isinstance(document.get("categories"), dict), f"{path}: index needs a categories object")
     return document

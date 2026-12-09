@@ -41,6 +41,7 @@ dev = ["pyarrow>=14"]
 [project.scripts]
 switchit = "switchit.cli:main"
 switchup = "switchit.cli:main"
+sova = "switchit.cli:main"
 
 [project.urls]
 Homepage = "https://getswitchit.vercel.app"
