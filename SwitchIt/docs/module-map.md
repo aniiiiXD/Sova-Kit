@@ -133,25 +133,6 @@ The duplicate TypeScript engine has been removed. Node users install the Python 
 
 The skill installer and the JavaScript harness are distinct npm packages with different jobs. Multiple skill copies require release-time synchronization.
 
-## Website modules
-
-`marketing-next/` is a static Next.js marketing application. It is not the backend or a hosted replay dashboard.
-
-| File/component | Responsibility |
-| --- | --- |
-| [app/layout.tsx](../marketing-next/app/layout.tsx) | Shared page frame, fonts, metadata, header/footer |
-| [app/page.tsx](../marketing-next/app/page.tsx) | Compose the landing-page sections |
-| [components/hero.tsx](../marketing-next/components/hero.tsx) | Main product introduction |
-| [components/product-story.tsx](../marketing-next/components/product-story.tsx) | Sources, workflow explanation, outcomes and target-provider sections |
-| [components/migration-demo.tsx](../marketing-next/components/migration-demo.tsx) | Synthetic interactive comparison and installation panel |
-| [components/client.tsx](../marketing-next/components/client.tsx) | Install card, clipboard buttons and reveal behavior |
-| [components/site-chrome.tsx](../marketing-next/components/site-chrome.tsx) | Brand, navigation and footer |
-| [app/guide/page.tsx](../marketing-next/app/guide/page.tsx) | Getting-started documentation |
-| [next.config.ts](../marketing-next/next.config.ts) | Static export configuration |
-| [scripts/verify-ui.cjs](../marketing-next/scripts/verify-ui.cjs) | Browser-based UI verification |
-
-The synthetic demo does not call providers or the harness. `marketing/index.html` and `docs/index.html` are additional static website files outside the Next.js app. Research Markdown and SVG architecture diagrams also live in `docs/`.
-
 ## Verification modules
 
 Python tests are organized around core import/analysis, agent session shapes, trajectories, provider conversion, runner behavior, CLI, the SwitchUp gate, and Muse/Grok importers. See [tests](../tests). Sample JSON/JSONL/OTLP/config inputs live in [examples](../examples).

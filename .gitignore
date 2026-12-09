@@ -25,7 +25,6 @@ venv/
 
 # Local design previews and cache-transfer run data
 /SwitchIt/design-lab/workspace/
-/SwitchIt/marketing-next/artifacts/
 /sova-cache-handoff/kv-cache-transfer/datasets/
 /sova-cache-handoff/kv-cache-transfer/prepared-source-manifest.json
 /sova-cache-handoff/kv-cache-transfer/source-audit.json
@@ -51,3 +50,8 @@ Sova-Kit-data/
 *.parquet
 *.zip
 .env
+
+# Website and marketing code stays local: the repository is public
+/SwitchIt/marketing-next/
+/SwitchIt/marketing/
+/SwitchIt/docs/index.html

@@ -9,8 +9,6 @@ SwitchIt has one Python execution engine and separate delivery surfaces. The Nod
 | Companion skill installer | `npm/` (`switchit-skill`) | Copy the bundled general SwitchIt skill into a supported agent's skill directory | Node 18+; engine installed separately |
 | Canonical companion skill | `skills/switchit/SKILL.md` | Guide import, trajectories, replay and verification | A compatible host agent and harness access |
 
-The static `marketing-next/` site is a separate marketing distribution. A successful marketing deployment is not evidence that a workflow execution service is running.
-
 ## Node bridge contract
 
 The bridge forwards the original argument array, current directory, environment, stdin, stdout, stderr, exit code, and termination signals. It does not parse the Python command's options and therefore does not need its own copy of workflow logic.
