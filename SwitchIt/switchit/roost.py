@@ -9,11 +9,18 @@ a sample, and each group is named after the features that set it apart.
 Everything is local and deterministic for a given seed. Groups are review aids:
 rename one in taxonomy.json and the name is kept on the next run (matched by
 overlapping members); give two groups the same name to merge them.
+
+Each category also gets what its work cost and how it went, overall and per
+model: tokens and active time per task (dollars only from prices you supply), whether
+the task ended with a reply, model errors, failed tool results, tool calls left
+without a result, and follow-up turns. These are signals read from the
+trajectories, not a judge's verdict: a failed command can be part of good work.
 """
 
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from datetime import datetime
 import json
 import math
 from pathlib import Path
@@ -28,6 +35,7 @@ TAXONOMY_VERSION = 1
 MAX_GROUPS = 16
 SAMPLE = 600
 USER_TURNS = 3
+IDLE_GAP = 600  # seconds between steps after which the rest is idle, not work
 WEIGHTS = {"w": 1.0, "t": 0.7, "x": 0.4}  # words, tools, file types
 _TAGGED = re.compile(r"<([a-zA-Z][\w-]*)[^>]*>.*?</\1>", re.S)
 _EXTENSION = re.compile(r"\.(py|ipynb|js|jsx|ts|tsx|go|rs|java|kt|swift|rb|php|c|cc|cpp|h|cs|sql|md|json|ya?ml"
@@ -276,3 +284,138 @@ def load(path):
 
 def save(taxonomy: dict, path) -> None:
     atomic_write_json(path, taxonomy)
+
+
+# --- What each category's work cost and how it went --------------------------------------------
+
+_TOOL_FAILED = re.compile(
+    r"^\s*error\b|<tool_use_error>|traceback \(most recent call last\)|command not found"
+    r"|no such file or directory|(exit code|exited with code|exit_code\"?)\s*[:=]?\s*[1-9]", re.I)
+
+
+def _seconds(value):
+    if isinstance(value, (int, float)):
+        return value / 1000 if value > 1e12 else float(value)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def measures(trajectory: dict) -> dict:
+    """Cost and outcome signals of one trajectory, from its steps."""
+    steps = trajectory["steps"]
+    tokens = defaultdict(lambda: [0, 0])
+    replies = Counter()
+    unknown_usage = 0
+    for step in steps:
+        if step["role"] != "assistant" or "model" not in step or step.get("synthetic"):
+            continue
+        replies[step["model"]] += 1
+        usage = step.get("usage") or {}
+        if usage.get("input_tokens") is None and usage.get("output_tokens") is None:
+            unknown_usage += 1
+            continue
+        tokens[step["model"]][0] += usage.get("input_tokens") or 0
+        tokens[step["model"]][1] += usage.get("output_tokens") or 0
+    tool_steps = [s for s in steps if s["role"] == "tool"]
+    called = {c.get("id") for s in steps for c in (s.get("tool_calls") or []) if c.get("id")}
+    answered = {s.get("tool_call_id") for s in tool_steps}
+    times = sorted(t for t in (_seconds(s.get("timestamp")) for s in steps) if t is not None)
+    # Active time: a gap longer than IDLE_GAP is someone away, not work, and counts as IDLE_GAP.
+    active = sum(min(later - earlier, IDLE_GAP) for earlier, later in zip(times, times[1:]))
+    last = steps[-1] if steps else {}
+    return {
+        "model": min(replies, key=lambda m: (-replies[m], m)) if replies else None,
+        "tokens": {model: list(pair) for model, pair in sorted(tokens.items())},
+        "replies_without_usage": unknown_usage,
+        "seconds": round(active, 1) if len(times) > 1 else None,
+        "finished": last.get("role") == "assistant" and bool(last.get("text")) and not last.get("error"),
+        "model_errors": sum(1 for s in steps if s["role"] == "assistant" and s.get("error")),
+        "tool_results": len(tool_steps),
+        "tool_failures": sum(1 for s in tool_steps if _TOOL_FAILED.search(s["text"][:400])),
+        "unanswered_tool_calls": len(called - answered),
+        "follow_ups": max(0, sum(s["role"] == "user" for s in steps) - 1),
+    }
+
+
+def _price(model, prices):
+    if not prices or not model:
+        return None
+    if model in prices:
+        return prices[model]
+    matches = [name for name in prices if model.startswith(name)]
+    return prices[max(matches, key=len)] if matches else None
+
+
+def _cost(found: dict, prices):
+    """Dollars for one trajectory when every model it used has a price, else None."""
+    if not prices or not found["tokens"]:
+        return None
+    total = 0.0
+    for model, (tokens_in, tokens_out) in found["tokens"].items():
+        price = _price(model, prices)
+        if price is None:
+            return None
+        total += tokens_in / 1e6 * price.get("input", 0) + tokens_out / 1e6 * price.get("output", 0)
+    return total
+
+
+def _median(values):
+    values = sorted(v for v in values if v is not None)
+    if not values:
+        return None
+    middle = len(values) // 2
+    return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+
+
+def _rate(part, whole):
+    return round(part / whole, 3) if whole else None
+
+
+def _roll_up(found: list, prices) -> dict:
+    tokens = [sum(i + o for i, o in f["tokens"].values()) if f["tokens"] else None for f in found]
+    costs = [_cost(f, prices) for f in found]
+    tool_results = sum(f["tool_results"] for f in found)
+    entry = {
+        "trajectories": len(found),
+        "median_tokens": _median(tokens),
+        "total_tokens": sum(t for t in tokens if t is not None),
+        "trajectories_without_usage": sum(t is None for t in tokens),
+        "median_seconds": _median(f["seconds"] for f in found),
+        "finished_rate": _rate(sum(f["finished"] for f in found), len(found)),
+        "model_error_rate": _rate(sum(f["model_errors"] > 0 for f in found), len(found)),
+        "tool_failure_rate": _rate(sum(f["tool_failures"] for f in found), tool_results),
+        "unanswered_tool_calls": sum(f["unanswered_tool_calls"] for f in found),
+        "mean_follow_ups": round(sum(f["follow_ups"] for f in found) / len(found), 2) if found else None,
+    }
+    if prices:
+        priced = [c for c in costs if c is not None]
+        entry["median_cost_usd"] = round(_median(priced), 4) if priced else None
+        entry["total_cost_usd"] = round(sum(priced), 2)
+        entry["trajectories_without_price"] = len(costs) - len(priced)
+    return entry
+
+
+def profile(summaries: list, found_categories: dict, prices: dict = None) -> dict:
+    """Per category, overall and per main model: what the work cost and how it went.
+
+    `summaries` carry `measures`; `found_categories` maps trajectory ids to categories."""
+    by_category = defaultdict(list)
+    for summary in summaries:
+        category = found_categories.get(summary["trajectory_id"])
+        if category is not None and "measures" in summary:
+            by_category[category].append(summary["measures"])
+    result = {}
+    for category in sorted(by_category, key=lambda c: (-len(by_category[c]), c)):
+        found = by_category[category]
+        entry = _roll_up(found, prices)
+        by_model = defaultdict(list)
+        for item in found:
+            by_model[item["model"] or "unknown"].append(item)
+        entry["by_model"] = {model: _roll_up(items, prices)
+                             for model, items in sorted(by_model.items(), key=lambda p: (-len(p[1]), p[0]))}
+        result[category] = entry
+    return result

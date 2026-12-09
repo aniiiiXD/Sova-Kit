@@ -334,26 +334,30 @@ def from_store_file(path, agents=None):
 
 
 def split_store_file(path, out_dir, holdout_fraction: float = 0.2, seed: str = "switchit", agents=None,
-                     taxonomy_path=None) -> dict:
+                     taxonomy_path=None, prices: dict = None) -> dict:
     """Build and split a saved store's trajectories in two passes, holding only one trace's steps at a time.
 
     With `taxonomy_path`, Roost groups the usable trajectories first (keeping
     names given in the file there), saves the taxonomy, and the split is
-    stratified by its categories."""
+    stratified by its categories. The taxonomy also records each category's
+    cost and outcomes (`roost.profile`), in dollars where `prices` cover the models."""
     summaries = []
     for trajectory in from_store_file(path, agents):
         summary = {key: value for key, value in trajectory.items() if key != "steps"}
         if taxonomy_path is not None:
             summary["features"] = roost.features(trajectory)
+            summary["measures"] = roost.measures(trajectory)
         summaries.append(summary)
     found = None
     if taxonomy_path is not None:
         usable = [s for s in summaries if not unusable_reason(s)]
         taxonomy = roost.build(usable, seed=seed, previous=roost.load(taxonomy_path))
-        roost.save(taxonomy, taxonomy_path)
         found = roost.categories(taxonomy)
+        taxonomy["categories"] = roost.profile(usable, found, prices)
+        roost.save(taxonomy, taxonomy_path)
         for summary in summaries:
             summary.pop("features")
+            summary.pop("measures")
     result = segregate(summaries, holdout_fraction=holdout_fraction, seed=seed, categories=found)
     write_split(result, out_dir, from_store_file(path, agents))
     return result

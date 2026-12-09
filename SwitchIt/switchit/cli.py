@@ -323,9 +323,18 @@ def cmd_trajectories(args) -> int:
     path = _existing_store_or_exit(args)
     out_dir = Path(args.out) if args.out else _state_dir(args) / "trajectories"
     taxonomy_path = None if args.no_taxonomy else _state_dir(args) / "taxonomy.json"
+    prices = None
+    if args.prices:
+        try:
+            with open(args.prices, "r", encoding="utf-8") as stream:
+                prices = json.load(stream)
+        except (OSError, ValueError) as error:
+            sys.exit(f"--prices {args.prices}: {error}")
+        if not isinstance(prices, dict) or not all(isinstance(v, dict) for v in prices.values()):
+            sys.exit('--prices: expected {"model": {"input": dollars per million, "output": dollars per million}}')
     result = trajectories.split_store_file(path, out_dir, holdout_fraction=args.holdout, seed=args.seed,
                                            agents=set(args.only) if args.only else None,
-                                           taxonomy_path=taxonomy_path)
+                                           taxonomy_path=taxonomy_path, prices=prices)
     summary = result["summary"]
     print(f"Trajectories written to {out_dir}")
     print(f"  train: {summary['trajectories']['train']} ({summary['groups']['train']} groups)"
@@ -340,7 +349,28 @@ def cmd_trajectories(args) -> int:
         print(f"  {len(summary['by_category'])} categories found (Roost), names in {taxonomy_path}:")
         for name, counts in summary["by_category"].items():
             print(f"    train={counts['train']:5d}  holdout={counts['holdout']:5d}  {name}")
+        print("  Cost and outcomes per category: switchit roost")
     return 0
+
+
+def _amount(value, kind):
+    if value is None:
+        return "-"
+    if kind == "tokens":
+        return f"{value / 1e6:.1f}M" if value >= 1e6 else f"{value / 1e3:.0f}k" if value >= 1e3 else str(int(value))
+    if kind == "seconds":
+        return f"{value / 3600:.1f}h" if value >= 3600 else f"{value / 60:.0f}m" if value >= 60 else f"{value:.0f}s"
+    if kind == "rate":
+        return f"{value * 100:.0f}%"
+    return f"${value:.2f}"
+
+
+def _profile_row(label, entry, priced):
+    cost = f" {_amount(entry.get('median_cost_usd'), 'usd'):>8s}" if priced else ""
+    return (f"{entry['trajectories']:5d} {_amount(entry['median_tokens'], 'tokens'):>8s}"
+            f" {_amount(entry['median_seconds'], 'seconds'):>6s}{cost}"
+            f" {_amount(entry['finished_rate'], 'rate'):>8s} {_amount(entry['tool_failure_rate'], 'rate'):>9s}"
+            f" {_amount(entry['model_error_rate'], 'rate'):>7s} {entry['mean_follow_ups'] or 0:>9.1f}  {label}")
 
 
 def cmd_roost(args) -> int:
@@ -355,6 +385,17 @@ def cmd_roost(args) -> int:
         agents = ", ".join(f"{agent} {count}" for agent, count in group["agents"].items())
         print(f"  {group['size']:5d}  {group['name']}{renamed}")
         print(f"         agents: {agents}   tools: {', '.join(group['top_tools']) or 'none'}")
+    categories = taxonomy.get("categories") or {}
+    if categories:
+        priced = any("median_cost_usd" in entry for entry in categories.values())
+        print("\nCost and outcomes per category (medians per task; signals, not verdicts):")
+        print(f"{'tasks':>5s} {'tokens':>8s} {'time':>6s}" + (f" {'cost':>8s}" if priced else "")
+              + f" {'finished':>8s} {'tool fail':>9s} {'errors':>7s} {'follow-up':>9s}  category / main model")
+        for name, entry in categories.items():
+            print(_profile_row(name, entry, priced))
+            if len(entry["by_model"]) > 1:
+                for model, by_model in entry["by_model"].items():
+                    print(_profile_row("   " + model, by_model, priced))
     return 0
 
 
@@ -484,6 +525,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--seed", default="switchit", help="Changes which groups are held out (default: %(default)s)")
     sub.add_argument("--only", action="append", metavar="AGENT", help="Only this agent or importer; repeatable")
     sub.add_argument("--out", default=None, help="Output folder (default: <state-dir>/trajectories)")
+    sub.add_argument("--prices", metavar="FILE",
+                     help='JSON prices, {"model": {"input": 3.0, "output": 15.0}} in dollars per million tokens; '
+                          'a model name may be a prefix. Without it, cost is in tokens only')
     sub.add_argument("--no-taxonomy", action="store_true",
                      help="Skip Roost: no categories, and the split is not balanced by category")
     sub.set_defaults(func=cmd_trajectories)
