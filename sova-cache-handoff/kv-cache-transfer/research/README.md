@@ -30,7 +30,6 @@ Prepared 18 November 2026 by parallel framework, method-audit and career-positio
 - [Training guide](training-guide.md): every pipeline stage, trainable/frozen components, data, losses, optimizer, checkpoints, metrics and the live-status command.
 - [Serving frameworks](serving-frameworks.md): vLLM, SGLang, LMCache, TensorRT-LLM and Dynamo, concrete integration hooks, runtime compatibility and deployment sequence.
 - [Methods and ablations](methods-and-ablations.md): primary-paper comparison, weaknesses in our current candidate and controlled next experiments.
-- [Job pitch](job-pitch.md): spoken pitch, CV bullets, LinkedIn draft, GitHub case-study outline, interview questions and official job-posting examples.
 - [Completed results](../reports/sova-kv-full-20261118-132341-7daf/RESULTS.md): full quality, timing and compute evidence; the candidate does not pass acceptance.
 - [Failure analysis](failure-analysis-v2.md): actual prediction collapse, question coverage and length/hypothesis diagnostics.
 - [Architecture recovery plan](architecture-recovery-plan.md): handoff-boundary mismatch, stronger baselines and controlled repairs.

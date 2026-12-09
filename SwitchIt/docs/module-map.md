@@ -39,8 +39,8 @@ The Python implementation now has explicit source modules. New implementation co
 | Trajectories | Order each trace's calls into steps and split them into train and holdout by session and opening request, balanced by category | [trajectories.py](../switchit/trajectories.py): `build_trajectories`, `segregate`, `write_split`, `split_store_file` | `trajectories/` folder |
 | Taxonomy (Roost) | Find task categories in the trajectories: words asked, actions taken (each agent's tool names mapped to shell, read, edit, search, web, agents…), file types; spherical k-means with the group count chosen by silhouette around sqrt(n/2); names from distinguishing features; reviewer names kept; per category and main model: tokens, active time, dollars from supplied prices, finished, tool failures, model errors, follow-ups ; saves each category's centre so a live request can be sorted into a category, or none when unsure | [roost.py](../switchit/roost.py): `features`, `build`, `keep_names`, `categories`, `measures`, `profile`, `Classifier`, `classify` | `taxonomy.json` |
 | Tests from your work (Talon) | Cut each category's holdout trajectories into decision points (the conversation so far, the recorded next action) and score a model's next action against the recorded one: right tool, similar arguments, similar text | [bench.py](../switchit/bench.py): `build_from_file`, `load_tests`, `request_of`, `score_action`, `summarize` | `bench/` folder |
-| The bar | Your rule per category: lowest score, highest cost, how to pick. Drafted from the profile, but only a rule you approve can back a route | [bar.py](../switchit/bar.py) | `bar.json` |
-| Model trials (Fledge) | Run candidate models on a category's tests through the provider adapters, score them, judge them against the bar, resume where it stopped. Live models only with `--remote` | [trial.py](../switchit/trial.py) | `trials/<category>/results.json` |
+| The bar | Your rule per category: lowest score (judged on its low end), highest cost (always some cost limit), how far below the reference a model may score, fewest cases (30). Drafted from the profile, but only a rule you approve can back a route | [bar.py](../switchit/bar.py) | `bar.json` |
+| Model trials (Fledge) | Run candidate models on a category's tests through the provider adapters, score them with a bootstrap 95% range, measure each one's gap to the reference (the model you use now, re-run on the same tests), judge them against the bar, resume where it stopped. Live models only with `--remote` | [trial.py](../switchit/trial.py) | `trials/<category>/results.json` |
 | Router (Glide) | Pick the model for a category from `routes.json`; accept a route only from a trial that passed an approved bar, keep the evidence, roll back to the previous route | [router.py](../switchit/router.py) | `routes.json` |
 | Route log (Glide log) | Append one line per routing choice (time, category, confidence, original and chosen model, reason, watch or live), never message content; daily files and summaries | [routelog.py](../switchit/routelog.py) | `routelog/` folder |
 | Workflow discovery | Group traces using text similarity and tool overlap | [workflow_discovery.py](../switchit/workflow_discovery.py): `group_workflows` | Provisional workflow groups |
@@ -56,7 +56,7 @@ The Python implementation now has explicit source modules. New implementation co
 
 Local importer functions cover Claude Code, Codex, Cursor (CLI and editor), OpenCode, OpenClaw, Cline, Aider, Gemini CLI, Copilot CLI, Muse, and Grok Build. Source completeness varies by format.
 
-Capability presence is not a correctness certification. The preceding review documented replay and adapter defects; see the [prospectus](switchit-prospectus-2026-11-09.md).
+Capability presence is not a correctness certification.
 
 ## One pipeline
 

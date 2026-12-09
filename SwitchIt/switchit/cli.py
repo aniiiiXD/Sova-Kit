@@ -565,14 +565,15 @@ def _bar_approve(args) -> int:
     known = _known_categories(args, bar)
     if known and category not in known:
         sys.exit(f"Unknown category {category!r}. Known: " + "; ".join(sorted(known)))
-    fields = {name: getattr(args, name) for name in ("min_score", "max_cost_usd", "max_cost_ratio", "min_cases")
+    fields = {name: getattr(args, name) for name in ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases")
               if getattr(args, name) is not None}
     bar_rules.set_rule(bar, category, reviewed=True, **fields)
     bar_rules.save(bar, _bar_path(args))
     rule = bar_rules.resolve(bar, category)
     print(f"Bar approved for {category!r} in {_bar_path(args)}:")
     print(f"  score >= {rule['min_score']}  $/case <= {_limit(rule['max_cost_usd'])}"
-          f"  cost ratio <= {_limit(rule['max_cost_ratio'])}  cases >= {rule['min_cases']}")
+          f"  cost ratio <= {_limit(rule['max_cost_ratio'])}  gap to reference <= {_limit(rule['max_gap'])}"
+          f"  cases >= {rule['min_cases']}")
     return 0
 
 
@@ -583,7 +584,8 @@ def _bar_show(args) -> int:
         rule = bar_rules.resolve(bar, category)
         state = "reviewed" if rule["reviewed"] else "draft   "
         print(f"  {state}  score>={rule['min_score']}  $/case<={_limit(rule['max_cost_usd'])}"
-              f"  ratio<={_limit(rule['max_cost_ratio'])}  cases>={rule['min_cases']}  {category}")
+              f"  ratio<={_limit(rule['max_cost_ratio'])}  gap<={_limit(rule['max_gap'])}"
+              f"  cases>={rule['min_cases']}  {category}")
     return 0
 
 
@@ -631,6 +633,12 @@ def cmd_fledge(args) -> int:
     prices = bar_rules.load_prices(args.prices) if args.prices else None
     candidates = [trial.build_candidate(spec, remote=args.remote, timeout=args.timeout, base_url=args.base_url)
                   for spec in args.candidate]
+    if args.reference:
+        candidates.insert(0, trial.build_candidate(args.reference, remote=args.remote, timeout=args.timeout,
+                                                   base_url=args.base_url, reference=True))
+    elif bar is not None:
+        print("No --reference given: a bar with max_gap fails every candidate (no_reference) until the model "
+              "you use now is re-run on the same tests.")
     for name in names:
         _fledge_category(args, name, index["categories"][name], candidates, bar, prices)
     if bar is None:
@@ -717,6 +725,8 @@ def _register_talon_and_bar(subparsers, add_state_args) -> None:
     sub.add_argument("--max-cost-usd", type=float, default=None, help="With --approve: highest dollars per test case")
     sub.add_argument("--max-cost-ratio", type=float, default=None,
                      help="With --approve: highest cost against the recorded model (1.0 = not dearer than now)")
+    sub.add_argument("--max-gap", type=float, default=None,
+                     help="With --approve: how far below the reference (fledge --reference) a model may score, 0 to 1")
     sub.add_argument("--min-cases", type=int, default=None, help="With --approve: fewest scored cases that may pass")
     sub.set_defaults(func=cmd_bar)
 
@@ -727,6 +737,9 @@ def _register_fledge(subparsers, add_state_args) -> None:
     add_state_args(sub)
     sub.add_argument("--candidate", action="append", required=True, metavar="SPEC",
                      help="KIND or KIND:MODEL, e.g. mock:mirror, openai:MODEL, groq; repeatable")
+    sub.add_argument("--reference", metavar="SPEC", default=None,
+                     help="The model you use now, re-run on the same tests as the ceiling; candidates must come "
+                          "within the bar's max_gap of it")
     sub.add_argument("--category", action="append", metavar="NAME",
                      help="Only this category; repeatable (default: every category with a Talon test)")
     sub.add_argument("--prices", metavar="FILE",

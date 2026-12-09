@@ -55,3 +55,11 @@ Sova-Kit-data/
 /SwitchIt/marketing-next/
 /SwitchIt/marketing/
 /SwitchIt/docs/index.html
+# Business notes, pitches and market research stay local too
+/SwitchIt/docs/agent-workflow-research-*.md
+/SwitchIt/docs/runwayml-design-reference.md
+/SwitchIt/docs/switchit-prospectus-*.md
+/SwitchIt/docs/switchit-sales-ideas.md
+/sova-cache-handoff/kv-cache-transfer/research/job-pitch.md
+/sova-cache-handoff/kv-cache-transfer/research/job.html
+/sova-cache-handoff/kv-cache-transfer/research/build_job_page.py

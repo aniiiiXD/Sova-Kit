@@ -28,7 +28,8 @@ def routes_doc(**by_category):
 
 def row(candidate="anthropic:claude-small", model="claude-small", provider="anthropic", **fields):
     base = {"candidate": candidate, "provider": provider, "model": model, "cases": 40, "errors": 0,
-            "score": 0.93, "cost_usd": 0.0011, "cost_ratio": 0.21, "complete": True, "passed": True,
+            "score": 0.93, "score_low": 0.91, "gap": 0.01, "gap_high": 0.03,
+            "cost_usd": 0.0011, "cost_ratio": 0.21, "complete": True, "passed": True,
             "reasons": []}
     base.update(fields)
     return base
@@ -165,7 +166,7 @@ class AcceptTests(TempCase):
         self.assertTrue(os.path.isabs(evidence["results"]))
         self.assertEqual({k: evidence[k] for k in ("tests_digest", "score", "cases", "cost_usd", "cost_ratio")},
                          {"tests_digest": DIGEST, "score": 0.93, "cases": 40, "cost_usd": 0.0011, "cost_ratio": 0.21})
-        self.assertEqual(evidence["bar"], {"min_score": 0.9, "max_cost_usd": None, "max_cost_ratio": 1.0, "min_cases": 5})
+        self.assertEqual(evidence["bar"], {"min_score": 0.9, "max_cost_usd": None, "max_cost_ratio": 1.0, "max_gap": 0.05, "min_cases": 30})
         saved = self.read_routes()
         self.assertEqual(saved["routes_version"], 1)
         self.assertEqual(saved["routes"][CATEGORY], entry)
@@ -188,6 +189,18 @@ class AcceptTests(TempCase):
 
     def test_refuses_a_candidate_that_is_not_complete(self):
         self.assert_refused("every case", doc=results_doc(rows=[row(complete=False)]))
+
+    def test_refuses_a_trial_run_without_a_reference(self):
+        self.assert_refused("no_reference", doc=results_doc(rows=[row(gap=None, gap_high=None)]))
+
+    def test_refuses_a_candidate_too_far_below_the_reference(self):
+        self.assert_refused("gap_above_bar", doc=results_doc(rows=[row(gap=0.2, gap_high=0.25)]))
+
+    def test_refuses_the_reference_row_itself(self):
+        reference = row("anthropic:claude-big (reference)", "claude-big", passed=False, reasons=["reference"],
+                        reference=True)
+        self.assert_refused("did not pass", doc=results_doc(rows=[reference, row()]),
+                            candidate="anthropic:claude-big (reference)")
 
     def test_refuses_when_the_bar_was_raised_since_the_trial(self):
         self.assert_refused("score_below_bar", bar_=bar_doc(min_score=0.95))

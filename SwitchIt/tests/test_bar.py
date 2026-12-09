@@ -31,10 +31,10 @@ def rule(**changes):
 
 
 class DraftTests(unittest.TestCase):
-    def test_priced_profile_gives_ratio_one_and_unpriced_gives_null(self):
+    def test_every_draft_limits_cost_to_not_dearer_than_now(self):
         categories = good_bar()["categories"]
         self.assertEqual(categories["pytest + failing + .py"]["max_cost_ratio"], 1.0)
-        self.assertIsNone(categories["readme + docs + .md"]["max_cost_ratio"])
+        self.assertEqual(categories["readme + docs + .md"]["max_cost_ratio"], 1.0)
 
     def test_drafted_from_fields(self):
         categories = good_bar()["categories"]
@@ -51,7 +51,7 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(drafted["bar_version"], 1)
         self.assertEqual(drafted["defaults"], bar.DEFAULTS)
         self.assertEqual(list(drafted["categories"]["pytest + failing + .py"]),
-                         ["min_score", "max_cost_ratio", "reviewed", "drafted_from"])
+                         ["min_score", "max_cost_ratio", "max_gap", "reviewed", "drafted_from"])
 
     def test_every_draft_is_unreviewed_with_the_default_score(self):
         for entry in good_bar()["categories"].values():
@@ -193,7 +193,7 @@ class ResolveTests(unittest.TestCase):
         bar_["defaults"]["min_cases"] = 7
         resolved = bar.resolve(bar_, "pytest + failing + .py")
         self.assertEqual(resolved, {"category": "pytest + failing + .py", "min_score": 0.8,
-                                    "max_cost_usd": None, "max_cost_ratio": 1.0, "min_cases": 7,
+                                    "max_cost_usd": None, "max_cost_ratio": 1.0, "max_gap": 0.05, "min_cases": 7,
                                     "pick": "cheapest", "reviewed": False})
 
     def test_reviewed_flag_comes_from_the_entry(self):
@@ -209,58 +209,73 @@ class ResolveTests(unittest.TestCase):
     def test_partial_defaults_fall_back_to_the_built_in_ones(self):
         resolved = bar.resolve({"bar_version": 1, "defaults": {"min_score": 0.5}}, "x")
         self.assertEqual(resolved["min_score"], 0.5)
-        self.assertEqual(resolved["min_cases"], 5)
+        self.assertEqual(resolved["min_cases"], 30)
 
 
 class JudgeTests(unittest.TestCase):
-    def judged(self, measured, **changes):
-        return bar.judge(rule(**changes), measured)
+    """Judging with the defaults: 30 cases, within 0.05 of the reference, not dearer than now."""
+
+    GOOD = {"score": 0.9, "score_low": 0.85, "cases": 30, "gap_high": 0.02, "cost_ratio": 0.5}
+
+    def judged(self, changes=None, **rule_changes):
+        return bar.judge(rule(**rule_changes), {**self.GOOD, **(changes or {})})
 
     def test_passing(self):
-        self.assertEqual(self.judged({"score": 0.9, "cases": 10}), {"passed": True, "reasons": []})
+        self.assertEqual(self.judged(), {"passed": True, "reasons": []})
+
+    def test_defaults_are_strict(self):
+        self.assertEqual((bar.DEFAULTS["min_cases"], bar.DEFAULTS["max_gap"], bar.DEFAULTS["max_cost_ratio"]),
+                         (30, 0.05, 1.0))
 
     def test_each_reason_on_its_own(self):
-        self.assertEqual(self.judged({"score": 0.9, "cases": 4})["reasons"], ["too_few_cases"])
-        self.assertEqual(self.judged({"score": 0.79, "cases": 9})["reasons"], ["score_below_bar"])
-        self.assertEqual(self.judged({"score": 0.9, "cases": 9}, max_cost_usd=0.01)["reasons"], ["cost_unknown"])
-        self.assertEqual(self.judged({"score": 0.9, "cases": 9, "cost_usd": 0.02},
-                                     max_cost_usd=0.01)["reasons"], ["cost_above_bar"])
-        self.assertEqual(self.judged({"score": 0.9, "cases": 9}, max_cost_ratio=1.0)["reasons"],
-                         ["cost_ratio_unknown"])
-        self.assertEqual(self.judged({"score": 0.9, "cases": 9, "cost_ratio": 1.2},
-                                     max_cost_ratio=1.0)["reasons"], ["cost_ratio_above_bar"])
+        self.assertEqual(self.judged({"cases": 29})["reasons"], ["too_few_cases"])
+        self.assertEqual(self.judged({"score_low": 0.79})["reasons"], ["score_below_bar"])
+        self.assertEqual(self.judged({"gap_high": None})["reasons"], ["no_reference"])
+        self.assertEqual(self.judged({"gap_high": 0.06})["reasons"], ["gap_above_bar"])
+        self.assertEqual(self.judged(max_cost_ratio=None)["reasons"], ["no_cost_limit"])
+        self.assertEqual(self.judged(max_cost_usd=0.01)["reasons"], ["cost_unknown"])
+        self.assertEqual(self.judged({"cost_usd": 0.02}, max_cost_usd=0.01)["reasons"], ["cost_above_bar"])
+        self.assertEqual(self.judged({"cost_ratio": None})["reasons"], ["cost_ratio_unknown"])
+        self.assertEqual(self.judged({"cost_ratio": 1.2})["reasons"], ["cost_ratio_above_bar"])
 
     def test_several_at_once_in_spec_order(self):
-        failed = self.judged({"score": 0.1, "cases": 1, "cost_usd": 5.0, "cost_ratio": 3.0},
-                             max_cost_usd=1.0, max_cost_ratio=1.0)
-        self.assertEqual(failed["reasons"], ["too_few_cases", "score_below_bar", "cost_above_bar",
+        failed = bar.judge(rule(max_cost_usd=1.0), {"score": 0.1, "cases": 1, "cost_usd": 5.0, "cost_ratio": 3.0,
+                                                    "gap_high": 0.5})
+        self.assertEqual(failed["reasons"], ["too_few_cases", "score_below_bar", "gap_above_bar", "cost_above_bar",
                                              "cost_ratio_above_bar"])
         self.assertFalse(failed["passed"])
-        unknown = self.judged({"score": 0.1, "cases": 1}, max_cost_usd=1.0, max_cost_ratio=1.0)
-        self.assertEqual(unknown["reasons"], ["too_few_cases", "score_below_bar", "cost_unknown",
+        unknown = bar.judge(rule(max_cost_usd=1.0), {"score": 0.1, "cases": 1})
+        self.assertEqual(unknown["reasons"], ["too_few_cases", "score_below_bar", "no_reference", "cost_unknown",
                                               "cost_ratio_unknown"])
-        self.assertEqual(list(bar.REASONS), ["too_few_cases", "score_below_bar", "cost_unknown", "cost_above_bar",
+        self.assertEqual(list(bar.REASONS), ["too_few_cases", "score_below_bar", "no_reference", "gap_above_bar",
+                                             "no_cost_limit", "cost_unknown", "cost_above_bar",
                                              "cost_ratio_unknown", "cost_ratio_above_bar"])
 
-    def test_cost_limits_are_ignored_when_null(self):
-        measured = {"score": 0.9, "cases": 9, "cost_usd": 999.0, "cost_ratio": 999.0}
-        self.assertTrue(self.judged(measured)["passed"])
-        self.assertTrue(self.judged({"score": 0.9, "cases": 9})["passed"])
+    def test_the_low_end_is_judged_not_the_average(self):
+        self.assertEqual(self.judged({"score": 0.95, "score_low": 0.7})["reasons"], ["score_below_bar"])
+        self.assertTrue(self.judged({"score": 0.8, "score_low": None})["passed"])
+
+    def test_a_null_gap_limit_needs_no_reference(self):
+        self.assertTrue(self.judged({"gap_high": None}, max_gap=None)["passed"])
+
+    def test_one_cost_limit_is_enough(self):
+        self.assertTrue(self.judged({"cost_usd": 0.01, "cost_ratio": None}, max_cost_ratio=None,
+                                    max_cost_usd=0.01)["passed"])
 
     def test_equality_at_the_limit_passes(self):
-        measured = {"score": 0.8, "cases": 5, "cost_usd": 0.01, "cost_ratio": 1.0}
-        self.assertTrue(self.judged(measured, max_cost_usd=0.01, max_cost_ratio=1.0)["passed"])
+        measured = {"score_low": 0.8, "cases": 30, "gap_high": 0.05, "cost_usd": 0.01, "cost_ratio": 1.0}
+        self.assertTrue(self.judged(measured, max_cost_usd=0.01)["passed"])
 
     def test_reviewed_is_not_looked_at(self):
-        measured = {"score": 0.9, "cases": 9}
-        self.assertEqual(self.judged(measured, reviewed=False), self.judged(measured, reviewed=True))
+        self.assertEqual(self.judged(reviewed=False), self.judged(reviewed=True))
 
     def test_score_is_compared_at_four_places(self):
-        self.assertTrue(self.judged({"score": 0.79999, "cases": 9})["passed"])
+        self.assertTrue(self.judged({"score_low": 0.79999})["passed"])
+        self.assertTrue(self.judged({"gap_high": 0.05001})["passed"])
 
-    def test_missing_score_or_cases_fail_instead_of_raising(self):
-        self.assertEqual(self.judged({})["reasons"], ["too_few_cases", "score_below_bar"])
-
+    def test_missing_numbers_fail_instead_of_raising(self):
+        self.assertEqual(bar.judge(rule(), {})["reasons"], ["too_few_cases", "score_below_bar", "no_reference",
+                                                           "cost_ratio_unknown"])
 
 class PickTests(unittest.TestCase):
     def row(self, name, cost, score=0.9, passed=True):

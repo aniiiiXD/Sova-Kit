@@ -25,7 +25,7 @@ from .storage import atomic_write_json
 ROUTES_VERSION = 1
 REASONS = ("route", "no_route", "unsure", "same_model", "other_provider", "error")
 TRIAL_VERSION = 1
-_BAR_NUMBERS = ("min_score", "max_cost_usd", "max_cost_ratio", "min_cases")
+_BAR_NUMBERS = ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases")
 
 
 def _empty() -> dict:
@@ -128,7 +128,8 @@ def _check_tests_unchanged(results: dict) -> None:
 def _evidence(results_path, results: dict, row: dict, rule: dict) -> dict:
     return {"results": os.path.abspath(results_path),
             "tests_digest": (results.get("tests") or {}).get("digest"),
-            "score": row.get("score"), "cases": row.get("cases"),
+            "score": row.get("score"), "score_low": row.get("score_low"), "cases": row.get("cases"),
+            "reference": results.get("reference"), "gap_high": row.get("gap_high"),
             "cost_usd": row.get("cost_usd"), "cost_ratio": row.get("cost_ratio"),
             "bar": {name: rule[name] for name in _BAR_NUMBERS}}
 

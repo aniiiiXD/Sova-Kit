@@ -1,6 +1,7 @@
 """The bar: what a cheaper model must meet, per category of work, before it may be routed to.
 
-`bar.json` holds one rule per category: the lowest score, the highest cost. A rule drafted from
+`bar.json` holds one rule per category: the lowest score, the highest cost, and how close the model
+must come to the one you use now (the reference, re-run on the same tests). A rule drafted from
 the profile is `reviewed: false` and routes nothing; only a person (through `set_rule`) marks it
 reviewed. `judge` ignores that flag so a draft can still grade a trial; the router is the one that
 refuses to accept a route under an unreviewed rule.
@@ -18,17 +19,18 @@ from .contracts import ContractError, require, version
 from .storage import atomic_write_json
 
 BAR_VERSION = 1
-DEFAULTS = {"min_score": 0.8, "max_cost_usd": None, "max_cost_ratio": None, "min_cases": 5, "pick": "cheapest"}
-REASONS = ("too_few_cases", "score_below_bar", "cost_unknown", "cost_above_bar",
-           "cost_ratio_unknown", "cost_ratio_above_bar")
+DEFAULTS = {"min_score": 0.8, "max_cost_usd": None, "max_cost_ratio": 1.0, "max_gap": 0.05,
+            "min_cases": 30, "pick": "cheapest"}
+REASONS = ("too_few_cases", "score_below_bar", "no_reference", "gap_above_bar", "no_cost_limit",
+           "cost_unknown", "cost_above_bar", "cost_ratio_unknown", "cost_ratio_above_bar")
 
 NOTE = ("Your bar: what a model must meet before a category may be routed to it. "
         "A draft routes nothing; set reviewed to true when a rule is yours.")
 DRAFT_RATIO = 1.0
-RULE_FIELDS = ("min_score", "max_cost_usd", "max_cost_ratio", "min_cases", "note")
+RULE_FIELDS = ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases", "note")
 PICKS = ("cheapest",)
 _TOP_KEYS = ("bar_version", "note", "defaults", "categories")
-_ENTRY_KEYS = ("min_score", "max_cost_usd", "max_cost_ratio", "min_cases", "pick",
+_ENTRY_KEYS = ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases", "pick",
                "reviewed", "drafted_from", "note")
 
 
@@ -47,6 +49,9 @@ def _check_field(name: str, value, where: str) -> None:
     elif name == "max_cost_ratio":
         require(value is None or (_number(value) and value > 0),
                 f"{label} must be null or a number above 0")
+    elif name == "max_gap":
+        require(value is None or (_number(value) and 0 <= value <= 1),
+                f"{label} must be null or a number from 0 to 1")
     elif name == "min_cases":
         require(isinstance(value, int) and not isinstance(value, bool) and value >= 1,
                 f"{label} must be a whole number, 1 or more")
@@ -123,11 +128,12 @@ def _drafted_from(stats: dict) -> dict:
 
 
 def _draft_entry(stats: dict, defaults: dict) -> dict:
-    """One category's unreviewed rule: the default score, and not dearer than now when priced."""
+    """One category's unreviewed rule: the default score, close to the reference, not dearer than now."""
     drafted = _drafted_from(stats)
     return {
         "min_score": defaults["min_score"],
-        "max_cost_ratio": DRAFT_RATIO if _number(drafted["median_cost_usd"]) else None,
+        "max_cost_ratio": defaults["max_cost_ratio"] if defaults["max_cost_ratio"] is not None else DRAFT_RATIO,
+        "max_gap": defaults["max_gap"],
         "reviewed": False,
         "drafted_from": drafted,
     }
@@ -163,7 +169,7 @@ def resolve(bar: dict, category: str) -> dict:
     """The rule for a category: the defaults overlaid by its entry; unreviewed when it has none."""
     rule = _defaults_of(bar)
     entry = (bar.get("categories") or {}).get(category) or {}
-    for name in ("min_score", "max_cost_usd", "max_cost_ratio", "min_cases", "pick"):
+    for name in ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases", "pick"):
         if name in entry:
             rule[name] = entry[name]
     return {"category": category, **rule, "reviewed": entry.get("reviewed") is True}
@@ -172,17 +178,29 @@ def resolve(bar: dict, category: str) -> dict:
 def judge(rule: dict, measured: dict) -> dict:
     """Grade a measured result against a rule: `passed`, and every `reasons` it failed, in REASONS order.
 
-    `measured` has `score`, `cases`, and optionally `cost_usd` and `cost_ratio`. A limit left null in
-    the rule is not checked. A limit that is set but whose number is missing fails, never passes.
-    `reviewed` is not looked at: a draft can grade a trial."""
+    `measured` has `score`, `cases`, and optionally `score_low` (the low end of the score's 95%
+    range; used in place of `score` when present), `gap_high` (the high end of how far it scores
+    below the reference on the same cases), `cost_usd` and `cost_ratio`. A limit left null in the
+    rule is not checked, except that a rule must limit cost somehow: the point is a cheaper model.
+    A limit that is set but whose number is missing fails, never passes. `reviewed` is not looked
+    at: a draft can grade a trial."""
     reasons = []
     cases = measured.get("cases") or 0
-    score = round(measured.get("score") or 0.0, 4)
+    low = measured.get("score_low")
+    score = round((low if low is not None else measured.get("score")) or 0.0, 4)
     cost, ratio = measured.get("cost_usd"), measured.get("cost_ratio")
     if cases < rule["min_cases"]:
         reasons.append("too_few_cases")
     if score < rule["min_score"]:
         reasons.append("score_below_bar")
+    if rule.get("max_gap") is not None:
+        gap = measured.get("gap_high")
+        if gap is None:
+            reasons.append("no_reference")
+        elif round(gap, 4) > rule["max_gap"]:
+            reasons.append("gap_above_bar")
+    if rule.get("max_cost_usd") is None and rule.get("max_cost_ratio") is None:
+        reasons.append("no_cost_limit")
     if rule.get("max_cost_usd") is not None:
         if cost is None:
             reasons.append("cost_unknown")

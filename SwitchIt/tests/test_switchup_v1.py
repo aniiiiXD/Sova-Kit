@@ -140,20 +140,31 @@ class SwitchUpV1Tests(unittest.TestCase):
         self.assertGreaterEqual(index["categories"][tests_category]["text_cases"], 2)
 
         self.assertIn("A draft routes nothing", self.run_cli("bar", "--draft"))
-        self.run_cli("bar", "--approve", tests_category, "--min-score", "0.85", "--min-cases", "4")
+        self.run_cli("bar", "--approve", tests_category, "--min-score", "0.8", "--min-cases", "4",
+                     "--max-cost-usd", "1")
         bar = json.loads((self.state / "bar.json").read_text())
         self.assertTrue(bar["categories"][tests_category]["reviewed"])
         self.assertFalse(bar["categories"][docs_category]["reviewed"])
         self.assertIn("reviewed", self.run_cli("bar"))
 
+        prices = self.root / "prices.json"
+        prices.write_text(json.dumps({"big-model": {"input": 3, "output": 15}, "mock-": {"input": 0.1, "output": 0.5}}))
         printed = self.run_cli("fledge", "--candidate", "mock:mirror", "--candidate", "mock:echo")
+        self.assertIn("No --reference given", printed)
+        self.assertIn("no_reference", printed)
+        printed = self.run_cli("fledge", "--reference", "mock:mirror", "--candidate", "mock:mirror",
+                               "--candidate", "mock:echo", "--prices", str(prices), "--fresh")
         self.assertIn("pick: mock:mirror", printed)
+        self.assertIn("reference (the ceiling)", printed)
         slug = index["categories"][tests_category]["slug"]
         results = json.loads((self.state / "trials" / slug / "results.json").read_text())
         rows = {row["candidate"]: row for row in results["candidates"]}
         self.assertTrue(rows["mock:mirror"]["passed"])
         self.assertFalse(rows["mock:echo"]["passed"])
         self.assertIn("score_below_bar", rows["mock:echo"]["reasons"])
+        self.assertIn("gap_above_bar", rows["mock:echo"]["reasons"])
+        self.assertEqual(results["reference"], "mock:mirror (reference)")
+        self.assertEqual(rows["mock:mirror"]["gap"], 0.0)
         self.assertEqual(results["pick"], "mock:mirror")
 
         with self.assertRaises(SystemExit):  # the docs bar is still a draft
@@ -215,13 +226,14 @@ class SwitchUpV1Tests(unittest.TestCase):
 
         self.run_cli("bar", "--draft")
         self.run_cli("bar", "--approve", category, "--min-score", "0.75", "--max-cost-usd", "1",
-                     "--max-cost-ratio", "2", "--min-cases", "2")
+                     "--max-cost-ratio", "2", "--min-cases", "2", "--max-gap", "0.1")
         rule = json.loads((self.state / "bar.json").read_text())["categories"][category]
-        self.assertEqual((rule["max_cost_usd"], rule["max_cost_ratio"], rule["min_cases"]), (1.0, 2.0, 2))
+        self.assertEqual((rule["max_cost_usd"], rule["max_cost_ratio"], rule["min_cases"], rule["max_gap"]),
+                         (1.0, 2.0, 2, 0.1))
 
         prices = self.root / "prices.json"
         prices.write_text(json.dumps({"big-model": {"input": 3, "output": 15}, "mock-": {"input": 0.1, "output": 0.5}}))
-        flags = ["--candidate", "mock:mirror", "--candidate", "mock:echo", "--category", category,
+        flags = ["--reference", "mock:mirror", "--candidate", "mock:mirror", "--candidate", "mock:echo", "--category", category,
                  "--prices", str(prices), "--max-cases", "1", "--timeout", "5", "--base-url", "http://127.0.0.1:9"]
         self.run_cli("trial", *flags)
         self.run_cli("fledge", *flags[:-6], "--fresh")

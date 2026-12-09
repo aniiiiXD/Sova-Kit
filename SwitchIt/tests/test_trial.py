@@ -14,10 +14,12 @@ FAKE_KEY = "sk-made-up-not-a-real-key-0000"
 CATEGORY = "pytest + failing + .py"
 ROW_KEYS = ("candidate", "provider", "model", "cases", "errors", "score", "tool_cases", "tool_score",
             "text_cases", "text_score", "same_action_rate", "input_tokens", "output_tokens", "usage_basis",
-            "cost_usd", "cost_ratio", "median_latency_ms", "complete", "passed", "reasons")
+            "cost_usd", "cost_ratio", "median_latency_ms", "complete", "passed", "reasons",
+            "score_low", "gap", "gap_high")
 SUMMARY_KEYS = ("cases", "errors", "score", "tool_cases", "tool_score", "text_cases", "text_score",
                 "same_action_rate")
 PRICES = {"small-model": {"input": 1.0, "output": 2.0}, "big-model": {"input": 3.0, "output": 15.0}}
+CHEAP = {**PRICES, "mock-": {"input": 0.1, "output": 0.1}}
 
 
 def tool_case(case_id, user, name, arguments, model="big-model", usage=None):
@@ -56,7 +58,9 @@ def made_up_tests(cases=None):
 
 
 def rule(**changes):
-    return {**bar.DEFAULTS, "category": CATEGORY, "reviewed": False, "min_cases": 3, **changes}
+    """A rule for five made-up cases: few cases, a dollar cap, and no reference unless a test sets max_gap."""
+    return {**bar.DEFAULTS, "category": CATEGORY, "reviewed": False, "min_cases": 3, "max_gap": None,
+            "max_cost_ratio": None, "max_cost_usd": 1.0, **changes}
 
 
 def mock(candidate_id, mode, model=None):
@@ -106,6 +110,8 @@ class TrialCase(unittest.TestCase):
 
     def run_trial(self, tests=None, candidates=None, **kwargs):
         kwargs.setdefault("now", NOW)
+        if kwargs.get("rule") is not None:
+            kwargs.setdefault("prices", CHEAP)
         return trial.run_trial(tests or made_up_tests(), candidates or [mock("mock:mirror", "mirror")],
                                self.out, **kwargs)
 
@@ -126,7 +132,7 @@ class RunTests(TrialCase):
         results = self.run_trial(candidates=[mock("mock:mirror", "mirror"), mock("mock:echo", "echo")],
                                  tests_file=tests_file)
         self.assertEqual(list(results), ["trial_version", "category", "slug", "tests", "bar", "prices_given",
-                                         "recorded", "candidates", "pick", "finished_at"])
+                                         "recorded", "reference", "candidates", "pick", "finished_at"])
         self.assertEqual(results["tests"], {"file": str(tests_file.resolve()),
                                             "digest": made_up_tests()["digest"], "cases": 5})
         self.assertEqual(results["finished_at"], NOW)
@@ -214,6 +220,51 @@ class BarTests(TrialCase):
         self.assertEqual(row["reasons"], ["too_few_cases"])
 
 
+class ReferenceTests(TrialCase):
+    """The model you use now, re-run on the same tests, is the ceiling a candidate must come close to."""
+
+    def reference(self, mode="mirror"):
+        return {**mock("ref:now", mode), "reference": True}
+
+    def test_reference_row_is_the_ceiling_and_never_picked(self):
+        results = self.run_trial(candidates=[self.reference(), mock("mock:mirror", "mirror")],
+                                 rule=rule(max_gap=0.05))
+        ref, mirror = results["candidates"]
+        self.assertEqual(results["reference"], "ref:now")
+        self.assertTrue(ref["reference"])
+        self.assertEqual((ref["passed"], ref["reasons"]), (False, ["reference"]))
+        self.assertEqual((mirror["gap"], mirror["gap_high"]), (0.0, 0.0))
+        self.assertTrue(mirror["passed"])
+        self.assertEqual(results["pick"], "mock:mirror")
+        self.assertIn("reference (the ceiling)", trial.format_table(results)[1])
+
+    def test_a_candidate_far_below_the_reference_fails_on_the_gap(self):
+        results = self.run_trial(candidates=[self.reference(), mock("mock:echo", "echo")],
+                                 rule=rule(min_score=0.0, max_gap=0.05))
+        echo = results["candidates"][1]
+        self.assertGreater(echo["gap"], 0.05)
+        self.assertGreaterEqual(echo["gap_high"], echo["gap"])
+        self.assertEqual(echo["reasons"], ["gap_above_bar"])
+        self.assertIsNone(results["pick"])
+
+    def test_without_a_reference_a_gap_rule_fails_every_candidate(self):
+        results = self.run_trial(rule=rule(max_gap=0.05))
+        self.assertEqual(results["candidates"][0]["reasons"], ["no_reference"])
+        self.assertIsNone(results["reference"])
+
+    def test_the_low_end_is_below_the_mean_and_repeatable(self):
+        one = self.run_trial(candidates=[mock("mock:mirror", "mirror"), mock("mock:echo", "echo")])
+        again = self.run_trial(candidates=[mock("mock:mirror", "mirror"), mock("mock:echo", "echo")])
+        for row in one["candidates"]:
+            self.assertLessEqual(row["score_low"], row["score"])
+        self.assertEqual([row["score_low"] for row in one["candidates"]],
+                         [row["score_low"] for row in again["candidates"]])
+
+    def test_only_one_reference(self):
+        with self.assertRaises(ContractError):
+            self.run_trial(candidates=[self.reference(), {**mock("ref:two", "mirror"), "reference": True}])
+
+
 class CostTests(TrialCase):
     def test_hand_computed_costs(self):
         results = self.run_trial(candidates=[fake()], prices=PRICES)
@@ -238,7 +289,8 @@ class CostTests(TrialCase):
         self.assertEqual(results["recorded"]["priced_cases"], 0)
 
     def test_ratio_limit_without_prices_fails_with_cost_ratio_unknown(self):
-        results = self.run_trial(candidates=[fake()], rule=rule(min_score=0.1, max_cost_ratio=1.0))
+        results = self.run_trial(candidates=[fake()], rule=rule(min_score=0.1, max_cost_ratio=1.0, max_cost_usd=None),
+                                 prices=None)
         self.assertEqual(results["candidates"][0]["reasons"], ["cost_ratio_unknown"])
         self.assertIsNone(results["pick"])
 

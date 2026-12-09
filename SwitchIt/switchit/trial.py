@@ -7,8 +7,11 @@ a run that stops (a missing key, a closed laptop) picks up where it left off, an
 a case that failed with a provider error is tried again.
 
 When every candidate is done, `results.json` holds one row per candidate: the
-category score, tokens and cost per case, cost against what the recorded model
-spent on the same cases, and whether the row meets the user's bar. A row that
+category score and the low end of its 95% range, tokens and cost per case, cost
+against what the recorded model spent on the same cases, and whether the row
+meets the user's bar. A reference candidate (the model you use now, re-run on the
+same tests) sets the ceiling: every other row gets its gap to the reference, and
+the reference itself is never picked. A row that
 passes is evidence a route may later be accepted on; nothing here routes.
 
 Live candidates are refused unless `remote` is set, and keys come only from the
@@ -20,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import random
 import statistics
 
 from switchit import bar as bar_rules
@@ -36,6 +40,7 @@ TEXT_LIMIT = 600
 ERROR_LIMIT = 300
 CASES_FILE = "cases.jsonl"
 RESULTS_FILE = "results.json"
+BOOTSTRAP_ROUNDS = 1000
 _KEY_ENVS = {
     "openai": ("SWITCHIT_OPENAI_API_KEY", "OPENAI_API_KEY"),
     "anthropic": ("SWITCHIT_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"),
@@ -90,7 +95,8 @@ def _env_key(kind: str):
     return None
 
 
-def build_candidate(spec: str, remote: bool = False, timeout: int = None, base_url: str = None) -> dict:
+def build_candidate(spec: str, remote: bool = False, timeout: int = None, base_url: str = None,
+                    reference: bool = False) -> dict:
     """A runnable candidate: the parsed spec plus its adapter and a key-free description of it.
 
     A live kind without `remote` raises `providers.ProviderError` before any adapter exists. The key
@@ -113,8 +119,9 @@ def build_candidate(spec: str, remote: bool = False, timeout: int = None, base_u
     if kind in providers.PROVIDER_PRESETS and not providers.PROVIDER_PRESETS[kind]["key_envs"]:
         secret["api_key_required"] = False
     adapter = providers.build_adapter(kind, {**config, **secret}, remote=remote)
-    return {"id": parsed["id"], "provider": kind, "model": parsed["model"], "adapter": adapter,
-            "spec": providers.adapter_spec(kind, config)}
+    name = f"{parsed['id']} (reference)" if reference else parsed["id"]
+    return {"id": name, "provider": kind, "model": parsed["model"], "adapter": adapter,
+            "spec": providers.adapter_spec(kind, config), "reference": reference}
 
 
 def trial_dir(state_dir, category: str) -> Path:
@@ -236,6 +243,8 @@ def _check_inputs(tests: dict, candidates: list) -> None:
     ids = [candidate.get("id") for candidate in candidates]
     require(all(isinstance(name, str) and name for name in ids), "every candidate needs an id")
     require(len(ids) == len(set(ids)), "each candidate may be given only once")
+    require(sum(1 for candidate in candidates if candidate.get("reference")) <= 1,
+            "only one reference may be given")
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +304,42 @@ def _costs(candidate: dict, cases: list, lines: list, prices) -> dict:
             "cost_ratio": round(mine / theirs, 4) if paired and theirs > 0 else None}
 
 
-def _row(candidate: dict, cases: list, done: dict, rule, prices) -> dict:
+def _bootstrap(values: list, seed: str) -> list:
+    """Sorted means of BOOTSTRAP_ROUNDS resamples of `values`, seeded so a rerun gives the same range."""
+    if not values:
+        return []
+    pick = random.Random(seed).choices
+    return sorted(sum(pick(values, k=len(values))) / len(values) for _ in range(BOOTSTRAP_ROUNDS))
+
+
+def _low(means: list):
+    return round(means[int(0.025 * (len(means) - 1))], 4) if means else None
+
+
+def _high(means: list):
+    return round(means[int(0.975 * (len(means) - 1))], 4) if means else None
+
+
+def _scores(candidate: dict, cases: list, done: dict) -> dict:
+    """Case id to score for the candidate's finished, non-error cases."""
+    scores = {}
+    for case in cases:
+        line = done.get((candidate["id"], case["case_id"]))
+        if line is not None and line["outcome"] != "error":
+            scores[case["case_id"]] = line["score"]
+    return scores
+
+
+def _gap(mine: dict, reference: dict, seed: str) -> dict:
+    """How far below the reference this scores on the cases both finished: the mean and the high end."""
+    shared = sorted(set(mine) & set(reference))
+    if not shared:
+        return {"gap": None, "gap_high": None}
+    differences = [reference[case] - mine[case] for case in shared]
+    return {"gap": _mean(differences, 4), "gap_high": _high(_bootstrap(differences, seed))}
+
+
+def _row(candidate: dict, cases: list, done: dict, rule, prices, reference=None, digest="") -> dict:
     """One candidate's row: the bench summary, tokens, cost, completeness and the bar's verdict."""
     lines = [done[(candidate["id"], case["case_id"])] for case in cases
              if (candidate["id"], case["case_id"]) in done]
@@ -310,6 +354,17 @@ def _row(candidate: dict, cases: list, done: dict, rule, prices) -> dict:
            "median_latency_ms": _median([line["latency_ms"] for line in clean
                                          if isinstance(line.get("latency_ms"), (int, float))]),
            "complete": complete, "passed": None, "reasons": []}
+    mine = _scores(candidate, cases, done)
+    row["score_low"] = _low(_bootstrap(list(mine.values()), f"{digest}:{candidate['id']}"))
+    if candidate.get("reference"):
+        row.update({"reference": True, "gap": None, "gap_high": None})
+        if rule is not None:
+            row.update({"passed": False, "reasons": ["reference"]})
+        return row
+    if reference is not None:
+        row.update(_gap(mine, _scores(reference, cases, done), f"{digest}:{candidate['id']}:gap"))
+    else:
+        row.update({"gap": None, "gap_high": None})
     if rule is not None:
         judged = bar_rules.judge(rule, row)
         row["passed"] = judged["passed"] and complete
@@ -318,7 +373,8 @@ def _row(candidate: dict, cases: list, done: dict, rule, prices) -> dict:
 
 
 def _results(tests: dict, candidates: list, cases: list, done: dict, rule, prices, tests_file, now) -> dict:
-    rows = [_row(candidate, cases, done, rule, prices) for candidate in candidates]
+    reference = next((candidate for candidate in candidates if candidate.get("reference")), None)
+    rows = [_row(candidate, cases, done, rule, prices, reference, tests["digest"]) for candidate in candidates]
     category = tests.get("category")
     return {
         "trial_version": TRIAL_VERSION,
@@ -329,6 +385,7 @@ def _results(tests: dict, candidates: list, cases: list, done: dict, rule, price
         "bar": rule,
         "prices_given": bool(prices),
         "recorded": _recorded(cases, prices),
+        "reference": reference["id"] if reference is not None else None,
         "candidates": rows,
         "pick": bar_rules.pick(rule, rows) if rule is not None else None,
         "finished_at": now or utc_now_iso(),
@@ -394,6 +451,8 @@ def _number(value, places: int) -> str:
 
 
 def _verdict(row: dict) -> str:
+    if row.get("reference"):
+        return "reference (the ceiling)"
     if row.get("passed") is None:
         return "-"
     return "pass" if row["passed"] else f"fail ({', '.join(row.get('reasons') or [])})"
@@ -411,12 +470,14 @@ def format_table(results: dict) -> list:
     """Printable lines: a header, one line per candidate, and a last line naming the pick."""
     rows = results.get("candidates") or []
     width = max([len("candidate")] + [len(str(row.get("candidate"))) for row in rows])
-    header = (f"{'candidate':<{width}}  {'cases':>5}  {'score':>6}  {'tool':>6}  {'text':>6}  "
-              f"{'$/case':>10}  {'ratio':>6}  bar")
+    header = (f"{'candidate':<{width}}  {'cases':>5}  {'score':>6}  {'low':>6}  {'gap':>6}  {'same':>6}  "
+              f"{'tool':>6}  {'text':>6}  {'$/case':>10}  {'ratio':>6}  bar")
     lines = [header]
     for row in rows:
         lines.append(
             f"{str(row.get('candidate')):<{width}}  {row.get('cases', 0):>5}  {_number(row.get('score'), 4):>6}  "
+            f"{_number(row.get('score_low'), 4):>6}  {_number(row.get('gap'), 4):>6}  "
+            f"{_number(row.get('same_action_rate'), 4):>6}  "
             f"{_number(row.get('tool_score'), 4):>6}  {_number(row.get('text_score'), 4):>6}  "
             f"{_number(row.get('cost_usd'), 6):>10}  {_number(row.get('cost_ratio'), 4):>6}  {_verdict(row)}")
     lines.append(_closing_line(results))

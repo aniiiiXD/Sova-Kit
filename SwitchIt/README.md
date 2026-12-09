@@ -116,11 +116,14 @@ Once the categories look right, SwitchUp v1 turns your own sessions into tests, 
 switchit talon                                  # tests from each category's holdout: the conversation so far, the recorded next step
 switchit bar --draft                            # draft a rule per category: lowest score, highest cost
 switchit bar --approve CATEGORY                 # a rule only counts once you approve it
-switchit fledge --candidate mock:mirror         # try a model on the tests (live models need --remote)
+switchit fledge --reference KIND:MODEL --candidate KIND:CHEAPER --prices prices.json
+                                                # re-run the model you use now as the ceiling, try a cheaper one (live models need --remote)
 switchit glide accept --category CATEGORY       # route it, only if it passed your approved bar
 switchit perch --watch                          # Perch sorts each call and logs the route it would take, but still sends it to your model
 switchit glide log                              # what Perch would have routed, and why
 ```
+
+A model passes only when the low end of its score (a 95% range, not the average) clears the bar, it comes within `max_gap` (0.05) of the reference on the same tests, it is not dearer than now, and at least 30 tests were scored. The score is word matching (right tool, similar arguments, similar text), so it is a first filter, not proof.
 
 Nothing routes by itself: a route needs a bar you approved, a trial that passed it and an explicit `glide accept`. Perch changes models only with `--live`, and only within the provider the call arrived on. `glide rollback` puts the previous route back.
 
