@@ -34,7 +34,7 @@ The Python implementation now has explicit source modules. New implementation co
 | Normalization | Convert raw records into the existing canonical call format | [normalization.py](../switchit/normalization.py): `make_call` | Canonical calls |
 | Usage accounting | Normalize and aggregate recorded, estimated, and unknown usage separately | [usage.py](../switchit/usage.py) | Usage counters with provenance |
 | Trace/session hierarchy | Aggregate ordered calls into traces and group traces into sessions | [hierarchy.py](../switchit/hierarchy.py): `build_traces`, `build_sessions` | Existing containment hierarchy, not a causal execution graph |
-| Store and persistence | Assemble the store, write it as SQLite, read it whole or one trace at a time, and atomically write JSON artifacts | [storage.py](../switchit/storage.py): `save_store`, `load_store`, `iter_trace_calls` | `store.db` and shared persistence helpers |
+| Store and persistence | Assemble the store, write it as SQLite (`import` streams each source's calls in as it reads them, then drops copied sessions and orders calls inside SQLite), read it whole or one trace at a time, and atomically write JSON artifacts | [storage.py](../switchit/storage.py): `StoreWriter`, `save_store`, `load_store`, `iter_trace_calls` | `store.db` and shared persistence helpers |
 | Profile analysis | Extract prompts, tool inventory, inferred argument schemas, provider mix, usage and errors | [profiling.py](../switchit/profiling.py): `build_profile`, `infer_tool_schema` | `profile.json`, `app_config.inferred.json` |
 | Trajectories | Order each trace's calls into steps and split them into train and holdout by session and opening request, balanced by category | [trajectories.py](../switchit/trajectories.py): `build_trajectories`, `segregate`, `write_split`, `split_store_file` | `trajectories/` folder |
 | Taxonomy (Roost) | Find task categories in the trajectories: words asked, actions taken (each agent's tool names mapped to shell, read, edit, search, web, agents…), file types; spherical k-means with the group count chosen by silhouette around sqrt(n/2); names from distinguishing features; reviewer names kept | [roost.py](../switchit/roost.py): `features`, `build`, `keep_names`, `categories` | `taxonomy.json` |
@@ -103,7 +103,7 @@ Importing a parser, discovery, hierarchy, workflow discovery, or evaluation modu
     └── report.html           self-contained human-readable report
 ```
 
-`store.db` organizes source material into calls → traces → sessions. `trajectories` reads it one trace at a time; the other stages load it whole. Workflow grouping operates on traces. Case selection uses both the store and workflow map. Replay consumes cases; reporting consumes cases and completed results, plus adapter capability information.
+`store.db` organizes source material into calls → traces → sessions. `import` writes it without holding every call (on 247k real calls: 1.7 GB peak, down from 7.3 GB), and `trajectories` reads it one trace at a time; the other stages load it whole. Workflow grouping operates on traces. Case selection uses both the store and workflow map. Replay consumes cases; reporting consumes cases and completed results, plus adapter capability information.
 
 This is local file persistence, not a hosted database or multi-tenant service. The store is a single-writer SQLite file, replaced in one step on each import.
 

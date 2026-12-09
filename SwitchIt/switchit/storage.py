@@ -105,6 +105,92 @@ def save_store(store: dict, path) -> None:
         raise
 
 
+class StoreWriter:
+    """Write a store.db as calls arrive, so an import never holds every call.
+
+    Calls go into a temp file as they are read; `finish` drops the traces it is
+    told to, puts the calls in trace order, builds traces, sessions and totals
+    from the file one trace at a time, then swaps the file in. `abort` leaves
+    the old store untouched."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle, self.tmp_path = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=str(self.path.parent))
+        os.close(handle)
+        self.connection = sqlite3.connect(self.tmp_path)
+        self.connection.execute("PRAGMA journal_mode = OFF")
+        self.connection.execute("PRAGMA synchronous = OFF")
+        self.connection.execute("PRAGMA temp_store = FILE")
+        self.connection.executescript(SCHEMA.replace("CREATE TABLE calls", "CREATE TABLE incoming", 1)
+                                      .replace("CREATE INDEX calls_by_trace ON calls", "CREATE INDEX unused ON incoming", 1))
+        self.connection.execute("DROP INDEX unused")
+
+    def add(self, calls) -> int:
+        rows = [(c["trace_id"], c["call_index"], c["call_id"], agent_of(c), _dump(c)) for c in calls]
+        self.connection.executemany(
+            "INSERT INTO incoming (trace_id, call_index, call_id, agent, document) VALUES (?, ?, ?, ?, ?)", rows)
+        return len(rows)
+
+    def finish(self, app_config=None, source_files=None, notes=None, drop_traces=()) -> dict:
+        """Complete the store and swap it in; returns it without its calls."""
+        connection = self.connection
+        try:
+            connection.execute("CREATE TEMP TABLE dropped (trace_id TEXT PRIMARY KEY)")
+            connection.executemany("INSERT OR IGNORE INTO dropped VALUES (?)", [(t,) for t in drop_traces])
+            connection.executescript("""
+                CREATE TABLE calls (seq INTEGER PRIMARY KEY, trace_id TEXT NOT NULL, call_index INTEGER NOT NULL,
+                                    call_id TEXT NOT NULL, agent TEXT NOT NULL, document TEXT NOT NULL);
+                INSERT INTO calls (trace_id, call_index, call_id, agent, document)
+                    SELECT trace_id, call_index, call_id, agent, document FROM incoming
+                    WHERE trace_id NOT IN (SELECT trace_id FROM dropped)
+                    ORDER BY trace_id, call_index, call_id, seq;
+                DROP TABLE incoming;
+                CREATE INDEX calls_by_trace ON calls (trace_id, call_index, call_id);
+            """)
+            traces, calls_total = [], 0
+            current, members = None, []
+            for trace_id, document in connection.execute("SELECT trace_id, document FROM calls ORDER BY seq"):
+                if trace_id != current and members:
+                    traces.extend(build_traces(members))
+                    members = []
+                current = trace_id
+                members.append(json.loads(document))
+                calls_total += 1
+            if members:
+                traces.extend(build_traces(members))
+            store = {
+                "store_version": STORE_VERSION,
+                "app_config": redact_value(app_config) if app_config else None,
+                "sessions": build_sessions(traces),
+                "traces": traces,
+                "totals": {"traces": len(traces), "calls": calls_total,
+                           "usage": merge_usage(*[trace["usage"] for trace in traces])},
+                "source_files": list(source_files or []),
+                "notes": list(notes or []),
+            }
+            connection.executemany("INSERT INTO meta VALUES (?, ?)", [(key, _dump(store.get(key))) for key in META_KEYS])
+            connection.executemany("INSERT INTO traces VALUES (?, ?, ?)",
+                                   ((t["trace_id"], t.get("session_id"), _dump(t)) for t in traces))
+            connection.executemany("INSERT INTO sessions VALUES (?, ?)", ((x["session_id"], _dump(x)) for x in store["sessions"]))
+            connection.commit()
+            connection.execute("VACUUM")
+            connection.close()
+            os.replace(self.tmp_path, self.path)
+            return store
+        except BaseException:
+            self.abort()
+            raise
+
+    def abort(self) -> None:
+        try:
+            self.connection.close()
+        except sqlite3.Error:
+            pass
+        if os.path.exists(self.tmp_path):
+            os.unlink(self.tmp_path)
+
+
 def _connect(path):
     connection = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
     return connection

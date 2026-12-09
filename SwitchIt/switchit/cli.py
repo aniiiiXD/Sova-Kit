@@ -185,61 +185,67 @@ def cmd_import(args) -> int:
     if not inputs and not demo and not agent_sources:
         sys.exit("Nothing to import. Pass --agent AGENT=PATH, or one of --jsonl, --otlp, --langfuse, --parquet "
                  "(or use 'run --demo').")
-    calls = []
     source_files = []
     notes = []
-    if demo:
-        demo_calls = [
-            normalization.make_call(raw, "demo", "demo_data.py")
-            for raw in file_importers.parse_jsonl_lines(demo_data.demo_lines(), "demo_data.py")
-        ]
-        calls.extend(demo_calls)
-        source_files.append({"importer": "demo", "path": "demo_data.py", "records": len(demo_calls)})
-        notes.append("Includes the bundled synthetic demo dataset (demo_data.py).")
-    if agent_sources:
-        sessions = []
-        for spec in agent_sources:
-            try:
-                agent, path = layouts.parse_source(spec)
-                found = layouts.session_files(agent, Path(path).expanduser())
-            except (ValueError, OSError) as error:
-                sys.exit(f"--agent {spec}: {error}")
-            print(f"{agent}: {len(found)} session files at {path}")
-            sessions.extend(found)
-            source_files.append({"importer": f"agent:{agent}", "path": path, "session_files": len(found)})
-        # Imported together, so copies of one session across folders or agents are dropped once.
-        agent_calls = agent_importers.import_agent_sessions(sessions)
-        calls.extend(normalization.make_call(raw, "agents", "agent-sessions") for raw in agent_calls)
-        source_files.append({"importer": "agents", "path": "all --agent paths", "records": len(agent_calls)})
-        notes.append("Includes coding-agent sessions from the paths given with --agent; "
-                     "same redaction and provenance rules as every other source.")
-        if any(spec.startswith("aider=") for spec in agent_sources):
-            notes.append("Aider histories are task-level evidence (no model-level calls or usage); "
-                         "their traces carry assistant/task text and tool output but no replayable calls.")
-    for kind, paths in inputs.items():
-        importer = file_importers.IMPORTERS[kind]
-        for path in paths:
-            raw_calls = importer(path)
-            for raw in raw_calls:
-                calls.append(normalization.make_call(raw, kind, str(path)))
-            source_files.append({"importer": kind, "path": str(path), "records": len(raw_calls)})
-    app_config = None
-    if args.app_config:
-        with open(args.app_config, "r", encoding="utf-8") as stream:
-            app_config = json.load(stream)
-    elif demo:
-        app_config = demo_data.DEMO_APP_CONFIG
-    calls.sort(key=lambda call: (call["trace_id"], call["call_index"], call["call_id"]))
-    all_notes = [
-        "All message content was redacted at import; redacted content is the only content stored, replayed, or reported.",
-    ] + notes
-    if app_config and isinstance(app_config, dict):
-        all_notes.append(
-            "App configuration supplies prompts and tool definitions; it is descriptive, not evidence of behavior."
-        )
-    store = storage.build_store(calls, app_config=app_config, source_files=source_files,
-                             notes=all_notes)
-    storage.save_store(store, _store_path(args))
+    # Calls are written to the store as each source is read; only digests for spotting copies stay in memory.
+    writer = storage.StoreWriter(_store_path(args))
+    try:
+        dropped = set()
+        if demo:
+            count = writer.add(
+                normalization.make_call(raw, "demo", "demo_data.py")
+                for raw in file_importers.parse_jsonl_lines(demo_data.demo_lines(), "demo_data.py"))
+            source_files.append({"importer": "demo", "path": "demo_data.py", "records": count})
+            notes.append("Includes the bundled synthetic demo dataset (demo_data.py).")
+        if agent_sources:
+            sessions = []
+            for spec in agent_sources:
+                try:
+                    agent, path = layouts.parse_source(spec)
+                    found = layouts.session_files(agent, Path(path).expanduser())
+                except (ValueError, OSError) as error:
+                    sys.exit(f"--agent {spec}: {error}")
+                print(f"{agent}: {len(found)} session files at {path}")
+                sessions.extend(found)
+                source_files.append({"importer": f"agent:{agent}", "path": path, "session_files": len(found)})
+            # Imported together, so copies of one session across folders or agents are dropped once.
+            copies = agent_importers.CopyFinder()
+            calls_per_trace = {}
+            for raw_calls in agent_importers.iter_agent_sessions(sessions):
+                copies.observe(raw_calls)
+                for raw in raw_calls:
+                    calls_per_trace[raw.get("trace_id")] = calls_per_trace.get(raw.get("trace_id"), 0) + 1
+                writer.add(normalization.make_call(raw, "agents", "agent-sessions") for raw in raw_calls)
+            dropped = copies.dropped()
+            records = sum(count for trace_id, count in calls_per_trace.items() if trace_id not in dropped)
+            source_files.append({"importer": "agents", "path": "all --agent paths", "records": records})
+            notes.append("Includes coding-agent sessions from the paths given with --agent; "
+                         "same redaction and provenance rules as every other source.")
+            if any(spec.startswith("aider=") for spec in agent_sources):
+                notes.append("Aider histories are task-level evidence (no model-level calls or usage); "
+                             "their traces carry assistant/task text and tool output but no replayable calls.")
+        for kind, paths in inputs.items():
+            importer = file_importers.IMPORTERS[kind]
+            for path in paths:
+                count = writer.add(normalization.make_call(raw, kind, str(path)) for raw in importer(path))
+                source_files.append({"importer": kind, "path": str(path), "records": count})
+        app_config = None
+        if args.app_config:
+            with open(args.app_config, "r", encoding="utf-8") as stream:
+                app_config = json.load(stream)
+        elif demo:
+            app_config = demo_data.DEMO_APP_CONFIG
+        all_notes = [
+            "All message content was redacted at import; redacted content is the only content stored, replayed, or reported.",
+        ] + notes
+        if app_config and isinstance(app_config, dict):
+            all_notes.append(
+                "App configuration supplies prompts and tool definitions; it is descriptive, not evidence of behavior."
+            )
+        store = writer.finish(app_config=app_config, source_files=source_files, notes=all_notes, drop_traces=dropped)
+    except BaseException:
+        writer.abort()
+        raise
     print(f"Imported to {_store_path(args)}")
     _print_usage_totals(store)
     return 0

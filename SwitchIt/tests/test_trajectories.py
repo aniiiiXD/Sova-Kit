@@ -204,5 +204,33 @@ class StoreFileTests(unittest.TestCase):
                                  sorted(expected["usable"], key=lambda t: t["trajectory_id"]))
 
 
+    def test_streamed_writer_matches_the_in_memory_store(self):
+        calls = self.calls() + logged_session("codex:copy", "Copy")
+        kept = sorted((c for c in calls if c["trace_id"] != "codex:copy"),
+                      key=lambda c: (c["trace_id"], c["call_index"], c["call_id"]))  # import order: by trace
+        expected = store_of(kept)
+        with tempfile.TemporaryDirectory() as folder:
+            writer = storage.StoreWriter(Path(folder) / "store.db")
+            for call in reversed(calls):  # any arrival order: the store is kept in trace order
+                writer.add([call])
+            summary = writer.finish(drop_traces={"codex:copy"})
+            loaded = storage.load_store(Path(folder) / "store.db")
+            self.assertEqual(json.loads(json.dumps(loaded["calls"])), json.loads(json.dumps(expected["calls"])))
+            self.assertEqual(loaded["traces"], expected["traces"])
+            self.assertEqual(loaded["sessions"], expected["sessions"])
+            self.assertEqual(loaded["totals"], expected["totals"])
+            self.assertEqual(summary["totals"], expected["totals"])
+            self.assertEqual([p.name for p in Path(folder).iterdir()], ["store.db"])
+
+    def test_a_failed_import_keeps_the_old_store(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "store.db"
+            storage.save_store(store_of(self.calls()), path)
+            writer = storage.StoreWriter(path)
+            writer.add(logged_session("codex:new", "New"))
+            writer.abort()
+            self.assertEqual(storage.load_store(path)["totals"]["traces"], 3)
+            self.assertEqual([p.name for p in Path(folder).iterdir()], ["store.db"])
+
 if __name__ == "__main__":
     unittest.main()
