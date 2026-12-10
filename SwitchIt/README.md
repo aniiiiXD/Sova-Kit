@@ -131,6 +131,8 @@ A student earns its belt only when the low end of its score (a 95% range, not th
 
 Nothing routes by itself: it takes a belt you approved, a duel that passed it and an explicit `katana promote`. Perch changes models only with `--strike`, and only within the provider the call arrived on.
 
+How good is it: [Grading](docs/testing-methodology.md) (`sova grading clans --planted`, `sova grading clans`, `sova grading retrain --base ... --candidate ...`) scores trajectory building, the split, clans and the classifier against a planted corpus, and gives a paired gate verdict for retraining results.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
