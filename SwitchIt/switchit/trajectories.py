@@ -140,7 +140,10 @@ def build_trajectory(calls: list) -> dict:
 
     replies = [s for s in steps if s["role"] == "assistant" and "model" in s and not s.get("synthetic")]
     first_request = next((s["text"] for s in steps if s["role"] == "user"), "")
-    return {
+    # The folder and git state import kept (the first call that has one), for the Verifier; absent in older stores.
+    workspace = next((call["context"]["workspace"] for call in calls if isinstance(call.get("context"), dict)
+                      and isinstance(call["context"].get("workspace"), dict)), None)
+    trajectory = {
         "trajectory_id": first["trace_id"],
         "agent": agent_of(first),
         "session_id": first.get("session_id"),
@@ -156,6 +159,9 @@ def build_trajectory(calls: list) -> dict:
         },
         "steps": steps,
     }
+    if workspace is not None:
+        trajectory["workspace"] = dict(workspace)
+    return trajectory
 
 
 def build_trajectories(store: dict, agents=None) -> list:

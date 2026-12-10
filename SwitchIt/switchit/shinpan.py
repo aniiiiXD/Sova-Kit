@@ -284,6 +284,24 @@ def judge_rollouts(judge, rollouts: list, path) -> dict:
     return verdicts
 
 
+def apply_verified(verdicts: dict, verified: dict) -> dict:
+    """Verdicts with the Verifier's word in place of the judge's where it gave one.
+
+    A verifier result with `passed` true or false (and no error) sets success, a score of 1 or 0 and
+    a reason starting 'verifier:'; a null `passed` (no recorded check) or an error leaves the judge's
+    verdict. Neither input is changed, and the verdicts file keeps what the judge said."""
+    merged = {}
+    for rollout_id, verdict in (verdicts or {}).items():
+        found = (verified or {}).get(rollout_id)
+        if isinstance(found, dict) and isinstance(found.get("passed"), bool) and not found.get("error"):
+            verdict = {**(verdict or {"judge": None, "rollout_id": rollout_id}), "success": found["passed"],
+                       "score": 1.0 if found["passed"] else 0.0,
+                       "reason": f"verifier: {found.get('reason') or ''}"[:REASON_LIMIT], "error": None,
+                       "verified": True}
+        merged[rollout_id] = verdict
+    return merged
+
+
 # ---------------------------------------------------------------------------
 # Calibration
 # ---------------------------------------------------------------------------

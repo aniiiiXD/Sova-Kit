@@ -202,6 +202,20 @@ sova shinpan calibrate --labels <state-dir>/shinpan/labels.jsonl
 
 Use `--blind` for calibration labels: it hides the student and the verdict, because seeing the verdict pulls your answer toward it. Rollouts that stopped on a provider error are skipped, and the order is mixed across students (`--seed` changes it). Calibration needs at least 20 labels with some no's among them. An import that has any unknown rollout id or bad value changes nothing and names the rows; cells that start with `=`, `+`, `-` or `@` are written with a leading `'` so a spreadsheet will not run them. An export holds real session text, so keep it out of the repository: `--export` refuses a path inside a git work tree that git does not ignore, and refuses a file that already exists (it may hold labels you have not imported yet) unless you add `--overwrite`.
 
+#### Verify: check a student's work for real
+
+Kumite answers tool calls from the recording. **Verify** rebuilds the repo a kata started from and runs the student's calls for real, in a throwaway copy.
+
+```sh
+sova verify coverage --check-local --infer-commit        # how many kata can be rebuilt here (counts only)
+sova kumite --student KIND:CHEAPER --verifier sandbox --image IMAGE    # run kata in a sandbox
+sova verify rollout --clan CLAN --image IMAGE            # check rollouts already stored
+```
+
+- **Starting state**: import now keeps each session's folder and branch (Claude Code, Codex) and commit (Codex). A kata can be rebuilt when that folder is a git repo on this machine and holds the commit. `--infer-commit` uses the branch's last commit before the session started, marked approximate. Everything else, including stores imported before this, is replay-only and judged as before.
+- **Sandbox**: the repo is copied (`git clone --no-hardlinks`, so no file is shared with yours) into a temp folder and the commit checked out there. Your repo and working tree are only read. A second, bare copy stays outside the student's folder for the diff. Read, write, edit and patch tools run inside the copy; paths that lead outside it are blocked. Shell commands run in docker with no network, CPU, memory and process caps and a timeout, in an image you name (nothing is pulled); only the student's copy is mounted. Without docker they are refused unless you pass `--allow-host`, which warns on every run. `rm -rf`, sudo, git push, `curl | sh`, writes outside the copy and `cd` out of it are never run. Other tools get an "unsupported" answer. If the copy cannot be made, the kata is played from the recording and its result is an error.
+- **Checks**: the test and build commands the recorded kata ran (pytest, `python -m pytest`/`unittest`, npm/pnpm/yarn test, cargo, go, make with no target or test/check/build/all, tox; up to 5) must all pass after the student's edits, and nothing destructive may have been tried. Only that part of a recorded command runs: `pytest && git push` runs `pytest`, and `pip install pytest` or `grep pytest` is not a check. Results go to `kumite/<clan>/verified.jsonl` with a diff summary, taken with locked-down git so nothing the student writes into the copy's `.git` runs. When the kata ran no such command the answer is left to the judge; otherwise it replaces the judge's verdict, with a reason starting `verifier:`.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

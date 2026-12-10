@@ -113,9 +113,21 @@ def import_claude_code(path) -> list:
                     }
                 )
         attach_record_metadata(raw_calls[record_start:], line)
+        workspace = _workspace(line)
         for call in raw_calls[record_start:]:
             call["session_id"] = session_id
+            if workspace:
+                call.setdefault("context", {})["workspace"] = dict(workspace)
     return raw_calls
+
+
+def _workspace(line) -> dict:
+    """The folder and git branch a line was written in, for the Verifier; Claude Code records no commit."""
+    cwd = line.get("cwd") if isinstance(line.get("cwd"), str) and line["cwd"].strip() else None
+    branch = line.get("gitBranch") if isinstance(line.get("gitBranch"), str) and line["gitBranch"].strip() else None
+    if cwd is None and branch is None:
+        return None
+    return {"cwd": cwd, "branch": None if branch == "HEAD" else branch, "commit": None, "repo_url": None}
 
 
 def _non_text_result(content) -> str:

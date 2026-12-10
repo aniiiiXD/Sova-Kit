@@ -25,13 +25,14 @@ exist, their rows carry these numbers (`attach`), so a belt with `min_success` o
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import copy
 import json
 from pathlib import Path
 import sys
 
 from switchit import bar as bar_rules
-from switchit import bench, shinpan, trial
+from switchit import bench, shinpan, trial, verifier
 from switchit._run_utils import utc_now_iso
 from switchit.contracts import ContractError, fingerprint, require, version
 from switchit.storage import atomic_write_json
@@ -137,7 +138,8 @@ def _entry(kata: dict, category: str, tools: list, factor: int):
         return None, reason
     turns = max_turns_for(found, factor)
     return {"kata_id": kata["trajectory_id"], "category": category, "script": found, "max_turns": turns,
-            "digest": fingerprint({"script": found, "tools": tools, "max_turns": turns})}, None
+            "digest": fingerprint({"script": found, "tools": tools, "max_turns": turns}),
+            "workspace": verifier.workspace_of(kata)}, None
 
 
 def build_dojo(rows, categories: dict = None, only=None, max_kata: int = DEFAULT_MAX_KATA,
@@ -213,15 +215,19 @@ def _match(pairs: list, used: set, name: str, arguments: dict):
     return chosen[1] if chosen else None
 
 
-def _rollout_id(student: str, entry: dict, steps: list, stop: str) -> str:
-    return "r" + fingerprint([student, entry["kata_id"], entry["digest"], steps, stop])[:12]
+def _rollout_id(student: str, entry: dict, steps: list, stop: str, mode: str = "replay") -> str:
+    parts = [student, entry["kata_id"], entry["digest"], steps, stop] + ([mode] if mode != "replay" else [])
+    return "r" + fingerprint(parts)[:12]
 
 
-def run_kata(candidate: dict, entry: dict, tools: list) -> dict:
+def run_kata(candidate: dict, entry: dict, tools: list, executor=None, transcript=None) -> dict:
     """Play one kata through to its end on one candidate; an exception from the adapter is not caught.
 
     The adapter gets the conversation so far and, as an offline hint only mock adapters read, the
-    recorded action at the same turn."""
+    recorded action at the same turn. With an `executor` (a Verifier sandbox: `executor(name,
+    arguments) -> {content, ok, kind, blocked}`) each tool call gets what the executor returns instead
+    of the recorded result; `matched` is still worked out against the recording. A `transcript` list
+    receives the whole conversation at the end."""
     found = entry["script"]
     pairs, actions = found["pairs"], found["actions"]
     messages, later = copy.deepcopy(found["opening"]), list(found["later_users"])
@@ -258,9 +264,17 @@ def run_kata(candidate: dict, entry: dict, tools: list) -> dict:
                     used.add(index)
                     reached.add(pairs[index]["key"])
                     content = pairs[index]["result"] if pairs[index]["result"] else EMPTY_RESULT
+                record = {"name": name, "arguments": _stored_args(arguments), "matched": index}
+                if executor is not None:
+                    outcome = executor(name, arguments)
+                    outcome = outcome if isinstance(outcome, dict) else {}
+                    content = str(outcome.get("content") or EMPTY_RESULT)
+                    record["executed"] = outcome.get("kind")
+                    if outcome.get("blocked"):
+                        record["blocked"] = True
                 sent.append({"id": call_id, "name": name, "arguments": arguments})
                 answers.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": content})
-                step["tool_calls"].append({"name": name, "arguments": _stored_args(arguments), "matched": index})
+                step["tool_calls"].append(record)
             messages.append({"role": "assistant", "content": text, "tool_calls": sent})
             messages.extend(answers)
             continue
@@ -271,10 +285,13 @@ def run_kata(candidate: dict, entry: dict, tools: list) -> dict:
             continue
         stop, final = "final_reply", text
         break
+    if transcript is not None:
+        transcript.extend(copy.deepcopy(messages))
     calls = [call for step in steps for call in step.get("tool_calls") or []]
+    mode = "replay" if executor is None else "sandbox"
     return {
         "kumite_version": KUMITE_VERSION,
-        "rollout_id": _rollout_id(candidate["id"], entry, steps, stop),
+        "rollout_id": _rollout_id(candidate["id"], entry, steps, stop, mode),
         "kata_id": entry["kata_id"], "kata_digest": entry["digest"], "category": entry["category"],
         "student": candidate["id"], "provider": candidate.get("provider"), "model": candidate.get("model"),
         "reference": bool(candidate.get("reference")),
@@ -283,8 +300,30 @@ def run_kata(candidate: dict, entry: dict, tools: list) -> dict:
         "tool_calls": len(calls), "matched": sum(call["matched"] is not None for call in calls),
         "off_script": sum(call["matched"] is None for call in calls), "reached": sorted(reached),
         **tokens, "usage_basis": "recorded" if bases and all(b == "recorded" for b in bases) else "estimated",
-        "steps": steps,
+        "verifier": mode, "steps": steps,
     }
+
+
+def _sandboxed(candidate: dict, entry: dict, tools: list, options: dict):
+    """(rollout, verifier result) for one kata in a sandbox; a kata that cannot be rebuilt, or whose
+    sandbox cannot be made (a failed clone or checkout), is played from the recording as before and its
+    result says why, with no verdict."""
+
+    def from_recording(error: str):
+        rollout = run_kata(candidate, entry, tools)
+        rollout["verifier"] = "sandbox"
+        return rollout, verifier.not_verified(rollout, entry, error)
+
+    status = verifier.rebuild_status(entry, check_local=True, infer=options.get("infer"))
+    if not status["rebuildable"]:
+        return from_recording(f"replay-only: {status['reason']}")
+    with contextlib.ExitStack() as stack:
+        try:
+            box = stack.enter_context(verifier.open_sandbox(entry, options, status))
+        except ContractError as error:
+            return from_recording(str(error))
+        rollout = run_kata(candidate, entry, tools, executor=box)
+        return rollout, box.finish(rollout, entry)
 
 
 # ---------------------------------------------------------------------------
@@ -422,13 +461,16 @@ def _check(dojo: dict, candidates: list) -> None:
 
 def run_kumite(dojo: dict, candidates: list, out_dir, judge=None, rule: dict = None, prices: dict = None,
                resume: bool = True, calibrated: bool = False, rejudge: bool = False, progress=None,
-               now: str = None) -> dict:
+               now: str = None, verifier_options: dict = None) -> dict:
     """Run every candidate through every kata of one clan, judge the rollouts, write results.json.
 
     With `resume`, finished rollouts in rollouts.jsonl for unchanged kata are kept and provider-error
-    ones run again; without it the rollouts file is removed first (verdicts stay, keyed by rollout).
-    With `rejudge` no student is contacted: only stored rollouts are judged, and missing kata count
-    as errors. An exception from an adapter stops the run with every finished rollout kept."""
+    ones run again, as are ones played in another verifier mode; without it the rollouts file is
+    removed first (verdicts stay, keyed by rollout). With `rejudge` no student is contacted: only
+    stored rollouts are judged, and missing kata count as errors. With `verifier_options` each kata
+    runs in a Verifier sandbox (`verifier.open_sandbox`) and its result is appended to verified.jsonl.
+    A non-null verifier `passed` stands in for the judge's verdict (`shinpan.apply_verified`).
+    An exception from an adapter stops the run with every finished rollout kept."""
     _check(dojo, candidates)
     judge = judge or shinpan.RuleJudge()
     out_dir = Path(out_dir)
@@ -437,22 +479,31 @@ def run_kumite(dojo: dict, candidates: list, out_dir, judge=None, rule: dict = N
     if not resume and not rejudge and rollouts_path.exists():
         rollouts_path.unlink()
     kata = dojo["kata"]
+    mode = "sandbox" if verifier_options else "replay"
     done = _latest(read_rollouts(rollouts_path), {entry["kata_id"]: entry["digest"] for entry in kata})
     if not rejudge:
         with rollouts_path.open("a", encoding="utf-8") as stream:
             for candidate in candidates:
                 for position, entry in enumerate(kata, 1):
                     key = (candidate["id"], entry["kata_id"])
-                    if key not in done or done[key]["stop"] == "provider_error":
-                        done[key] = run_kata(candidate, entry, dojo["tools"])
+                    if (key not in done or done[key]["stop"] == "provider_error"
+                            or done[key].get("verifier", "replay") != mode):
+                        result = None
+                        if verifier_options:
+                            done[key], result = _sandboxed(candidate, entry, dojo["tools"], verifier_options)
+                        else:
+                            done[key] = run_kata(candidate, entry, dojo["tools"])
                         stream.write(json.dumps(done[key], ensure_ascii=False) + "\n")
                         stream.flush()
+                        if result is not None:
+                            verifier.append_verified(out_dir / verifier.VERIFIED_FILE, result)
                     if progress is not None:
                         progress(candidate["id"], position, len(kata))
     names = {candidate["id"] for candidate in candidates}
     finished = [rollout for key, rollout in sorted(done.items())
                 if key[0] in names and rollout["stop"] != "provider_error"]
     verdicts = shinpan.judge_rollouts(judge, finished, out_dir / shinpan.VERDICTS_FILE)
+    verdicts = shinpan.apply_verified(verdicts, verifier.load_verified(out_dir / verifier.VERIFIED_FILE))
     results = _results(dojo, candidates, done, verdicts, judge.id, calibrated, rule, prices, now)
     atomic_write_json(out_dir / RESULTS_FILE, results)
     return results
@@ -614,14 +665,23 @@ def cmd_kumite(args) -> int:
     belt = bar_rules.load(state / "bar.json")
     prices = bar_rules.load_prices(args.prices) if args.prices else None
     candidates = _candidates(args)
+    options = verifier.options_from(args) if getattr(args, "verifier", "replay") == "sandbox" else None
+    if options and verifier.runner_for(options) is None:
+        print("No docker image (--image) and no --allow-host: shell commands are refused in the sandbox.")
     for name, clan in dojo.items():
         rule = bar_rules.resolve(belt, name) if belt is not None else None
         out_dir = kumite_dir(state, name)
         results = run_kumite(clan, candidates, out_dir, judge, rule=rule, prices=prices, resume=not args.fresh,
-                             calibrated=calibrated, rejudge=args.rejudge, progress=_progress)
+                             calibrated=calibrated, rejudge=args.rejudge, progress=_progress,
+                             verifier_options=options)
         print(f"\nKumite: {name}  ({results['kata']} kata, results in {out_dir / RESULTS_FILE})")
         for line in format_table(results):
             print("  " + line)
+        if options:
+            found = verifier.load_verified(out_dir / verifier.VERIFIED_FILE)
+            ids = {line["rollout_id"] for line in read_rollouts(out_dir / ROLLOUTS_FILE)
+                   if line.get("verifier") == "sandbox"}
+            print("  verifier: " + verifier.format_tally(verifier.tally(r for i, r in found.items() if i in ids)))
         pushed = push_to_duel(state, name, results)
         if pushed:
             print(f"  The duel rows in {pushed} now carry these numbers for 'katana promote'.")
@@ -707,6 +767,10 @@ def register(subparsers, add_state_args) -> None:
     sub.add_argument("--seed", default="switchit", help="Changes which kata are chosen (default: %(default)s)")
     sub.add_argument("--timeout", type=int, default=None, help="HTTP timeout seconds for live models")
     sub.add_argument("--base-url", default=None, help="Override the live students' endpoint")
+    sub.add_argument("--verifier", choices=verifier.MODES, default="replay",
+                     help="replay: answer tool calls from the recording (default); sandbox: run them for real in "
+                          "a temp copy of the kata's repo and check the recorded tests (see 'verify')")
+    verifier.add_sandbox_args(sub)
     sub.set_defaults(func=cmd_kumite)
 
     shinpan_parser = subparsers.add_parser("shinpan", help="Shinpan: the kumite judge; calibrate it against your labels")
