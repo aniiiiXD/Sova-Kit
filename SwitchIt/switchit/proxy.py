@@ -760,7 +760,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                              started, started_at, error)
             if finished:
                 try:
-                    self.wfile.write(b"0\r\n\r")
+                    self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
                 except OSError:
                     self.close_connection = True
@@ -782,7 +782,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                 self._dump(path, body, data.decode("utf-8", "replace"))
             if data.lstrip()[:6] in (b"event:", b"data: ") or data.lstrip()[:5] == b"data:":
                 assembler = StreamAssembler(kind)
-                assembler.feed_line(data if data.endswith(b"") else data + b"")
+                assembler.feed_line(data if data.endswith(b"\n") else data + b"\n")
                 meta, response, usage = assembler.result()
                 self._record(provider, kind, path, body, status, True, meta, response, usage, started, started_at,
                              None if status < 400 else f"HTTP {status}")

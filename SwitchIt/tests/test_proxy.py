@@ -1,6 +1,7 @@
 """The capture proxy against a fake local upstream: answers pass through
 byte for byte, and each model call becomes one importable trace line."""
 
+import http.client
 import json
 import tempfile
 import threading
@@ -297,6 +298,31 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(record["response"]["text"], "Done.")
         self.assertEqual(record["usage"]["input_tokens"], 50)
         self.assertTrue(record["context"]["proxy"]["stream"])
+
+    def test_streams_end_cleanly_on_a_kept_open_connection(self):
+        """SDKs and agents keep the connection open: each streamed answer must end with the chunked end
+        marker, or the client waits forever. urllib closes the connection, so it cannot tell."""
+        host, port = self.proxy.server_address[:2]
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            calls = [("/v1/chat/completions", {"model": "gpt-test", "stream": True,
+                                               "messages": [{"role": "user", "content": "hi"}]}),
+                     ("/u/local/backend-api/codex/responses", {"model": "unlabeled", "stream": True,
+                                                               "input": "order 8"}),
+                     ("/v1/chat/completions", {"model": "gpt-test", "stream": True,
+                                               "messages": [{"role": "user", "content": "again"}]})]
+            bodies = []
+            for path, body in calls:  # three requests, one connection
+                connection.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                answer = connection.getresponse()
+                self.assertEqual(answer.status, 200)
+                bodies.append(answer.read())  # times out if the stream never ends
+                self.assertFalse(answer.will_close, path)
+        finally:
+            connection.close()
+        self.assertEqual(bodies[0], FakeUpstream.last_stream)
+        self.assertIn(b"response.completed", bodies[1])
+        self.assertIn(b"[DONE]", bodies[2])
 
     def test_status_reports_the_server_and_todays_calls(self):
         self.post("/v1/chat/completions", {"model": "gpt-test", "messages": [{"role": "user", "content": "s"}]})
