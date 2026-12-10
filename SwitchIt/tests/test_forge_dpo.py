@@ -15,7 +15,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from switchit import bench, cli, forge
+from switchit import api, bench, forge
 from switchit.contracts import ContractError, fingerprint
 from switchit.storage import atomic_write_json, digest_file
 
@@ -273,7 +273,7 @@ class PlanTests(unittest.TestCase):
             self.assertFalse(plan["runnable"])
             self.assertFalse(plan["launched"])
             self.assertIsNone(plan["runner"])  # nothing to stage yet, so no runner command either
-            self.assertIn("sova forge bestofn", plan["requires"][0])
+            self.assertIn("api.best_of_n(category, student)", plan["requires"][0])
             self.assertEqual(plan["pairs"], {"train": 0, "validation": 0})
             make_bestofn_dataset(state, forge.MIN_DPO_PAIRS - 1)
             plan = forge.build_plan(state, CLAN, "dpo")
@@ -317,18 +317,20 @@ class PlanTests(unittest.TestCase):
             with self.assertRaisesRegex(ContractError, "changed since the dataset was built"):
                 forge.build_plan(state, CLAN, "dpo")
 
-    def test_sova_forge_plan_method_dpo(self):
+    def test_api_training_plan_method_dpo(self):
         with tempfile.TemporaryDirectory() as folder:
             state = make_state(folder)
             make_bestofn_dataset(state, 24)
-            with redirect_stdout(io.StringIO()) as printed:
-                self.assertEqual(cli.main(["forge", "plan", "--state-dir", str(state), "--clan", CLAN,
-                                           "--method", "dpo", "--runner", "sagemaker"]), 0)
-            self.assertIn("runnable now: yes", printed.getvalue())
-            self.assertIn("--method dpo", printed.getvalue())
-            self.assertIn("spec-dpo.json", printed.getvalue())  # the runner stages the spec
-            saved = json.loads((forge.forge_dir(state, CLAN) / "plan-dpo.json").read_text())
+            planned = api.training_plan(CLAN, "dpo", state_dir=state, runner="sagemaker")
+            plan = planned["plan"]
+            self.assertTrue(plan["runnable"])
+            self.assertFalse(plan["launched"])
+            self.assertIn("--method dpo", plan["runner"]["command"])
+            self.assertEqual(Path(planned["spec_path"]).name, "spec-dpo.json")
+            self.assertIn(f"--forge {Path(planned['spec_path']).resolve()} ", plan["runner"]["command"])  # stages the spec
+            saved = json.loads(Path(planned["plan_path"]).read_text())
             self.assertEqual(saved["training_method"], "forge-dpo")
+            self.assertEqual(Path(planned["plan_path"]), forge.forge_dir(state, CLAN) / "plan-dpo.json")
 
 
 @unittest.skipUnless(PREPARE.is_file(), "needs the Sova-Kit checkout")

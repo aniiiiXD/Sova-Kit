@@ -1,6 +1,4 @@
 """Training rounds: made-up state, no launch, hand-made result files (offline, temp folders only)."""
-import contextlib
-import io
 import json
 from pathlib import Path
 import subprocess
@@ -8,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from switchit import bench, bestofn, cli, distill, forge, grading, rounds
+from switchit import api, bench, bestofn, distill, forge, grading, rounds
 from switchit.contracts import ContractError
 from tests.test_bestofn import CLAN, PREPARE, Policy, make_state, student
 from tests.test_distill import Scripted, teacher
@@ -187,7 +185,7 @@ class NewRoundTests(RoundTestCase):
         with tempfile.TemporaryDirectory() as empty:
             with self.assertRaises(ContractError) as caught:
                 self.new("distill", dataset=empty)
-            self.assertIn("sova forge distill", str(caught.exception))
+            self.assertIn("api.distill(category, teacher)", str(caught.exception))
 
     def test_dpo_is_refused_plainly_when_forge_has_no_dpo(self):
         with mock.patch.object(forge, "METHODS", tuple(m for m in forge.METHODS if m != "dpo")):
@@ -496,101 +494,93 @@ class ListTests(RoundTestCase):
 
 
 @needs_kit
-class CommandTests(RoundTestCase):
-    def run_cli(self, *argv):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            try:
-                code = cli.main(list(argv))
-            except SystemExit as stop:
-                code = stop.code
-        return code, out.getvalue()
-
-    def test_new_results_and_list_from_the_command_line(self):
+class ApiTests(RoundTestCase):
+    def test_new_results_and_list_through_the_api(self):
         forge.build_dataset(self.state, CLAN)
-        state = str(self.state)
-        code, printed = self.run_cli("forge", "round", "new", "--state-dir", state, "--clan", CLAN,
-                                     "--method", "sft", "--note", "first", "--runner", "sagemaker")
-        self.assertEqual(code, 0)
-        for text in ("NOT launched", "ml.g5.xlarge at $1.408/hour", "duration cap:", "at most $", "about $",
-                     "stage the bundle", "after approval, launch", "Nothing was launched and no AWS API was called"):
-            self.assertIn(text, printed)
-        round_id = rounds.list_rounds(self.state)["rounds"][0]["round_id"]
+        made = api.new_round(CLAN, "sft", state_dir=self.state, note="first", runner="sagemaker")
+        plan, round_id = made["plan"], made["round"]["round_id"]
+        self.assertIs(plan["launched"], False)
+        self.assertEqual((plan["runner"]["instance"], plan["runner"]["rate_usd_per_hour"]), ("ml.g5.xlarge", 1.408))
+        self.assertGreater(plan["runner"]["cost_at_cap_usd"], 0)
+        self.assertIn("Nothing was launched and no AWS API was called", plan["approval"])
+        self.assertEqual(made["folder"], str(rounds.rounds_dir(self.state) / round_id))
+        self.assertEqual(made["round"]["note"], "first")
         base, candidate = write_results(self.folder, *results())
-        code, printed = self.run_cli("forge", "round", "results", "--state-dir", state, "--round", round_id,
-                                     "--base", base, "--candidate", candidate, "--actual-cost-usd", "0.9")
-        self.assertEqual(code, 0)
-        self.assertIn("Verdict: KEEP", printed)
+        kept = api.round_results(round_id, state_dir=self.state, base=base, candidate=candidate, actual_cost_usd=0.9)
+        self.assertIs(kept["passed"], True)
+        self.assertEqual(kept["round"]["status"], "kept")
+        self.assertIn("Verdict: KEEP", kept["report"])
+        self.assertEqual(kept["folder"], made["folder"])
         replay = self.folder / "replay.json"
         replay.write_text(json.dumps(replay_lines(repaired=3, regressed=3)), encoding="utf-8")
-        code, printed = self.run_cli("forge", "round", "results", "--state-dir", state, "--round", round_id,
-                                     "--replay", str(replay))
-        self.assertEqual(code, 1)
-        self.assertIn("Verdict: DISCARD", printed)
-        code, printed = self.run_cli("forge", "round", "list", "--state-dir", state)
-        self.assertEqual(code, 0)
-        self.assertIn(round_id, printed)
-        self.assertIn("discarded", printed)
-        self.assertIn("actual cost $0.90", printed)
-        code, printed = self.run_cli("forge", "round", "list", "--state-dir", state, "--category", CLAN, "--json")
-        self.assertEqual(json.loads(printed)["totals"]["rounds"], 1)
+        discarded = api.round_results(round_id, state_dir=self.state, replay=str(replay))
+        self.assertIs(discarded["passed"], False)  # the CLI's exit 1
+        self.assertIn("Verdict: DISCARD", discarded["report"])
+        listing = api.list_rounds(state_dir=self.state)
+        [row] = listing["rounds"]
+        self.assertEqual((row["round_id"], row["status"], row["actual_cost_usd"]), (round_id, "discarded", 0.9))
+        self.assertEqual(api.list_rounds(state_dir=self.state, category=CLAN)["totals"]["rounds"], 1)
 
     def test_replay_with_train_digests_can_pass_and_still_catches_a_leak(self):
         forge.build_dataset(self.state, CLAN)
         round_id = self.new("sft")["round"]["round_id"]
-        state = str(self.state)
         digests = rounds.drill_digests(self.state, round_id)
         replay = self.folder / "replay.json"
         replay.write_text(json.dumps(drill_replay(digests)), encoding="utf-8")  # base 0 of 8, adapter 8 of 8
         train = self.folder / "train.json"
         train.write_text(json.dumps([grading.digest("an unrelated training request")]), encoding="utf-8")
-        command = ("forge", "round", "results", "--state-dir", state, "--round", round_id, "--replay", str(replay),
-                   "--train-digests", str(train), "--min-cases", "8")
-        code, printed = self.run_cli(*command)
-        self.assertEqual(code, 0, printed)
-        self.assertIn("Verdict: KEEP", printed)
-        self.assertIn("Regression set: not applicable", printed)
+        options = dict(state_dir=self.state, replay=str(replay), train_digests=str(train), min_cases=8)
+        outcome = api.round_results(round_id, **options)
+        self.assertIs(outcome["passed"], True, outcome["gate"])
+        self.assertIn("Verdict: KEEP", outcome["report"])
+        self.assertIn("Regression set: not applicable", outcome["report"])
         gate = json.loads((rounds.rounds_dir(self.state) / round_id / "gate.json").read_text())
         [leak] = [c for c in gate["comparison"]["checks"] if c["check"] == "no_training_case_in_evaluation"]
         self.assertEqual((leak["passed"], gate["comparison"]["summary"]["leakage"]["evaluation"]), (True, 2))
         # a drill's opening request in the training digests is a leak
         train.write_text(json.dumps([sorted(set(digests.values()))[0]]), encoding="utf-8")
-        code, printed = self.run_cli(*command)
-        self.assertEqual(code, 1)
-        self.assertIn("no_training_case_in_evaluation: 1 of 2 evaluation digests are in the training set", printed)
+        outcome = api.round_results(round_id, **options)
+        self.assertIs(outcome["passed"], False)
+        self.assertIn("no_training_case_in_evaluation: 1 of 2 evaluation digests are in the training set",
+                      outcome["report"])
         # without the round's drills the digests cannot be given, and that is said up front
         _, path, _ = forge.resolve_clan(self.state, CLAN)
         Path(path).unlink()
-        with self.assertRaises(SystemExit) as stopped:
-            cli.main(list(command))
-        self.assertIn("cannot be given digests for --train-digests", str(stopped.exception))
+        with self.assertRaises(ContractError) as stopped:
+            api.round_results(round_id, **options)
+        self.assertIn("cannot be given digests for train_digests", str(stopped.exception))
 
     def test_results_need_one_form_of_input_and_a_known_round(self):
         forge.build_dataset(self.state, CLAN)
         round_id = self.new("sft")["round"]["round_id"]
-        state = str(self.state)
         base, candidate = write_results(self.folder, *results())
-        with self.assertRaises(SystemExit) as stopped:
-            cli.main(["forge", "round", "results", "--state-dir", state, "--round", round_id, "--base", base])
-        self.assertIn("either --base and --candidate, or --replay", str(stopped.exception))
-        with self.assertRaises(SystemExit) as stopped:
-            cli.main(["forge", "round", "results", "--state-dir", state, "--round", round_id, "--base", base,
-                      "--candidate", candidate, "--replay", base])
-        self.assertIn("either --base and --candidate, or --replay", str(stopped.exception))
-        with self.assertRaises(SystemExit) as stopped:
-            cli.main(["forge", "round", "results", "--state-dir", state, "--round", "r077-x-sft",
-                      "--base", base, "--candidate", candidate])
+        with self.assertRaises(ContractError) as stopped:
+            api.round_results(round_id, state_dir=self.state, base=base)
+        self.assertIn("give base and candidate together (candidate is missing)", str(stopped.exception))
+        with self.assertRaises(ContractError) as stopped:
+            api.round_results(round_id, state_dir=self.state, candidate=candidate)
+        self.assertIn("(base is missing)", str(stopped.exception))
+        with self.assertRaises(ContractError) as stopped:
+            api.round_results(round_id, state_dir=self.state)
+        self.assertIn("give base and candidate, or replay, or evaluated=True", str(stopped.exception))
+        with self.assertRaises(ContractError) as stopped:
+            api.round_results(round_id, state_dir=self.state, base=base, candidate=candidate, replay=base)
+        self.assertIn("either base and candidate, or replay", str(stopped.exception))
+        with self.assertRaises(ContractError) as stopped:
+            api.round_results(round_id, state_dir=self.state, evaluated=True, replay=base)
+        self.assertIn("give no other results", str(stopped.exception))
+        with self.assertRaises(ContractError) as stopped:
+            api.round_results("r077-x-sft", state_dir=self.state, base=base, candidate=candidate)
         self.assertIn("no round 'r077-x-sft'", str(stopped.exception))
+        with self.assertRaises(ContractError) as stopped:
+            api.round_results(round_id, state_dir=self.state, replay=str(self.folder / "missing.json"))
+        self.assertIn("round results:", str(stopped.exception))
+        self.assertEqual(rounds.load_round(self.state, round_id)[1]["status"], "planned")
 
-    def test_list_with_no_rounds_says_how_to_start(self):
-        code, printed = self.run_cli("forge", "round", "list", "--state-dir", str(self.state))
-        self.assertEqual(code, 0)
-        self.assertIn("No rounds yet", printed)
-
-    def test_existing_forge_commands_still_parse(self):
-        parser = cli.build_parser()
-        args = parser.parse_args(["forge", "plan", "--clan", "x", "--method", "sft"])
-        self.assertEqual(args.forge_command, "plan")
+    def test_list_with_no_rounds_is_empty(self):
+        listing = api.list_rounds(state_dir=self.state)
+        self.assertEqual(listing["rounds"], [])
+        self.assertEqual(listing["totals"]["rounds"], 0)
 
 
 class DpoRoundWithForgeTests(unittest.TestCase):
@@ -609,7 +599,7 @@ class DpoRoundWithForgeTests(unittest.TestCase):
         self.assertEqual(made["round"]["status"], "blocked")
         self.assertIs(made["plan"]["launched"], False)
         self.assertEqual(made["round"]["plan"]["training_method"], "forge-dpo")
-        self.assertIn("sova forge bestofn", made["round"]["plan"]["requires"][0])
+        self.assertIn("api.best_of_n(category, student)", made["round"]["plan"]["requires"][0])
         self.assertIsNone(made["round"]["plan"]["expected_cost_usd"])
 
     def test_enough_pairs_plan_a_dpo_run_named_after_the_round(self):

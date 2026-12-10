@@ -1,5 +1,6 @@
 """Forge: datasets from made-up kata, the leakage refusal, plans and a staged bundle (local files only)."""
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from switchit import bench, cli, forge
+from switchit import api, bench, forge
 from switchit.contracts import ContractError, fingerprint
 
 KIT = Path(__file__).resolve().parents[2]
@@ -248,7 +249,7 @@ class PlanAndBundleTests(unittest.TestCase):
             forge.build_dataset(state, CLAN)
             distill = forge.build_plan(state, CLAN, "distill")
             self.assertFalse(distill["runnable"])
-            self.assertEqual(distill["requires"], ["run 'sova forge distill' first"])
+            self.assertEqual(distill["requires"], ["run api.distill(category, teacher) first"])
             dream = forge.build_plan(state, CLAN, "deepdream", runner="sagemaker")
             self.assertFalse(dream["runnable"])
             self.assertIn('--dream "$SWITCHUP_PROJECT" --round "$SWITCHUP_ROUND"', dream["runner"]["command"])
@@ -316,21 +317,70 @@ class PlanAndBundleTests(unittest.TestCase):
             self.assertFalse((Path(folder) / "d").exists())
 
 
-class CommandTests(unittest.TestCase):
-    def test_sova_forge_dataset_and_plan(self):
+def load_prepare():
+    """The reference runner's module, loaded as forge.load_prepare does (it is a job internal, not a package)."""
+    spec = importlib.util.spec_from_file_location("switchup_lora_prepare_test", PREPARE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@unittest.skipUnless(PREPARE.is_file(), "needs the Sova-Kit checkout")
+class PrepareAsFunctionTests(unittest.TestCase):
+    """prepare.py stays a runnable job script, and is callable as prepare(...) too."""
+    AWS = dict(bucket="example-bucket", prefix="switchup", role_arn="arn:aws:iam::000000000000:role/example",
+               profile="example")
+
+    def test_prepare_returns_the_summary_and_writes_only_under_data_root(self):
         with tempfile.TemporaryDirectory() as folder:
             state = make_state(folder)
-            from contextlib import redirect_stdout
-            import io
-            with redirect_stdout(io.StringIO()) as printed:
-                self.assertEqual(cli.main(["forge", "dataset", "--state-dir", str(state), "--clan", CLAN]), 0)
-            self.assertIn("leakage check: 0 shared", printed.getvalue())
+            manifest = forge.build_dataset(state, CLAN)
+            dataset = state / "forge" / bench.category_slug(CLAN) / "dataset"
+            data = Path(folder) / "data"
+            summary = load_prepare().prepare("forge-fn", forge=dataset, data_root=data, **self.AWS)
+            self.assertEqual(summary["training_method"], "forge-sft")
+            self.assertEqual(summary["training_examples"] + summary["validation_examples"], 5)
+            self.assertEqual(summary["clan"], CLAN)
+            local = data / "runs" / "sagemaker" / "forge-fn"
+            self.assertIn(str(local / "launch.sh"), summary["launch"])
+            config = json.loads((local / "payload" / "manifest.json").read_text())
+            self.assertEqual(config["dataset_digest"], manifest["dataset_digest"])
+
+    def test_prepare_refusals_raise_value_error_and_write_nothing(self):
+        prepare = load_prepare()
+        with tempfile.TemporaryDirectory() as folder:
+            data = Path(folder) / "data"
+            with self.assertRaisesRegex(ValueError, "job name must be lowercase"):
+                prepare.prepare("Bad_Name", data_root=data, **self.AWS)
+            with self.assertRaisesRegex(ValueError, "needs --forge DATASET_DIR with preference pairs"):
+                prepare.prepare("x-check", method="dpo", data_root=data, **self.AWS)
+            self.assertFalse(data.exists())
+
+
+class ApiTests(unittest.TestCase):
+    def test_api_build_dataset_and_training_plan(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = make_state(folder)
+            built = api.build_dataset(CLAN, state_dir=state)
+            self.assertGreater(built["leakage_check"]["holdout_trajectories"], 0)
+            self.assertEqual(built["out"], str(state / "forge" / bench.category_slug(CLAN) / "dataset"))
+            self.assertTrue((Path(built["out"]) / "train.jsonl").is_file())
             if PREPARE.is_file():
-                with redirect_stdout(io.StringIO()) as printed:
-                    self.assertEqual(cli.main(["forge", "plan", "--state-dir", str(state), "--clan", CLAN,
-                                               "--method", "sft"]), 0)
-                self.assertIn("NOT launched", printed.getvalue())
-                self.assertTrue((state / "forge" / bench.category_slug(CLAN) / "plan-sft.json").is_file())
+                planned = api.training_plan(CLAN, "sft", state_dir=state)
+                self.assertFalse(planned["plan"]["launched"])
+                self.assertTrue(planned["plan"]["runnable"])
+                self.assertIsNone(planned["plan"]["runner"])
+                self.assertTrue(Path(planned["plan_path"]).is_file())
+                self.assertEqual(Path(planned["plan_path"]).name, "plan-sft.json")
+                spec = json.loads(Path(planned["spec_path"]).read_text())
+                self.assertIn("api.register_endpoint(", spec["output"]["then"])
+                self.assertIn("api.evaluate_round(", spec["evaluation"]["from_anywhere"])
+                self.assertNotIn("sova ", json.dumps(spec))
+
+    def test_api_build_dataset_needs_trajectories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ContractError, r"api\.build_trajectories\(\)"):
+                api.build_dataset(CLAN, state_dir=folder)
 
 
 class TemplateTokenizer:

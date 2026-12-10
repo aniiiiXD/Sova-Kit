@@ -1,7 +1,5 @@
 """Roost: a taxonomy found in the trajectories, kept names, a split balanced by category, and live sorting."""
-import contextlib
 import copy
-import io
 import json
 import math
 from pathlib import Path
@@ -9,7 +7,7 @@ import tempfile
 import time
 import unittest
 
-from switchit import cli, roost, storage
+from switchit import api, roost, storage
 from switchit.normalization import make_call
 from switchit.trajectories import check_separation, segregate
 
@@ -370,17 +368,17 @@ def logged(trace, request, tool):
             call(2, "claude-x", None, {"text": "Done."})]
 
 
-class CommandTests(unittest.TestCase):
-    def test_trajectories_writes_categories_and_roost_shows_them(self):
+class ApiTests(unittest.TestCase):
+    def test_build_trajectories_writes_categories_and_list_job_types_shows_them(self):
         calls = []
         for theme, (request, tool, _argument) in THEMES.items():
             for index in range(10):
                 calls += logged(f"codex:{theme}-{index:02d}", f"{request} {theme}{index:02d} #{index}", tool)
         with tempfile.TemporaryDirectory() as folder:
             storage.save_store(storage.build_store(calls), Path(folder) / "store.db")
-            with contextlib.redirect_stdout(io.StringIO()) as printed:
-                self.assertEqual(cli.main(["trajectories", "--state-dir", folder]), 0)
-            self.assertIn("3 categories found", printed.getvalue())
+            built = api.build_trajectories(state_dir=folder)
+            self.assertEqual(built["taxonomy"], str(Path(folder) / "taxonomy.json"))
+            self.assertEqual(built["out_dir"], str(Path(folder) / "trajectories"))
             taxonomy = json.loads((Path(folder) / "taxonomy.json").read_text())
             self.assertEqual(sorted(g["size"] for g in taxonomy["groups"]), [10, 10, 10])
             self.assertEqual(set(taxonomy["classifier"]["centres"]), {g["group_id"] for g in taxonomy["groups"]})
@@ -390,23 +388,23 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(len(rows), 30)
             self.assertEqual(len({r["category"] for r in rows}), 3)
             self.assertEqual(sum(r["split"] == "holdout" for r in rows), 6)
-            with contextlib.redirect_stdout(io.StringIO()) as shown:
-                self.assertEqual(cli.main(["roost", "--state-dir", folder]), 0)
-            self.assertIn("3 groups", shown.getvalue())
-            self.assertIn("Cost and outcomes per category", shown.getvalue())
+            shown = api.list_job_types(state_dir=folder)
+            self.assertEqual(len(shown["groups"]), 3)
+            self.assertFalse(any(group["renamed"] for group in shown["groups"]))
+            self.assertEqual(shown["categories"], taxonomy["categories"])
             self.assertEqual(sorted(e["trajectories"] for e in taxonomy["categories"].values()), [10, 10, 10])
             prices = Path(folder) / "prices.json"
             prices.write_text(json.dumps({"claude": {"input": 3, "output": 15}}))
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli.main(["trajectories", "--state-dir", folder, "--prices", str(prices)]), 0)
+            api.build_trajectories(state_dir=folder, prices=str(prices))
             priced = json.loads((Path(folder) / "taxonomy.json").read_text())["categories"]
             self.assertTrue(all("total_cost_usd" in e for e in priced.values()))
             prices.write_text("[1, 2]")
-            with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
-                cli.main(["trajectories", "--state-dir", folder, "--prices", str(prices)])
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli.main(["trajectories", "--state-dir", folder, "--no-taxonomy",
-                                           "--out", str(Path(folder) / "plain")]), 0)
+            with self.assertRaises(api.ContractError):
+                api.build_trajectories(state_dir=folder, prices=str(prices))
+            with self.assertRaises(api.ContractError):
+                api.build_trajectories(state_dir=folder, prices=[1, 2])
+            plain = api.build_trajectories(state_dir=folder, job_types=False, out_dir=Path(folder) / "plain")
+            self.assertIsNone(plain["taxonomy"])
             self.assertNotIn('"category"', (Path(folder) / "plain" / "train.jsonl").read_text())
 
 

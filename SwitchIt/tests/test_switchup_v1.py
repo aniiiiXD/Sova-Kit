@@ -1,10 +1,8 @@
-"""SwitchUp v1 end to end, through the commands and Perch only: made-up calls become Talon tests,
-the bar is drafted and approved, Fledge tries two mock models, Glide accepts the one that passed,
-and Perch watches, then routes, then stops routing after a rollback. Offline: the only servers are
+"""SwitchUp v1 end to end, through switchit.api and the relay only: made-up calls become tests,
+the bar is drafted and approved, two mock models are compared, the one that passed is promoted,
+and the relay watches, then routes, then stops routing after a demotion. Offline: the only servers are
 a fake upstream and Perch, both on 127.0.0.1."""
 
-import contextlib
-import io
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,9 +11,9 @@ import threading
 import unittest
 import urllib.request
 
-from switchit import cli, storage
+from switchit import api, storage
 from switchit.normalization import make_call
-from switchit.proxy import glide_router, serve, server_status
+from switchit.proxy import server_status
 
 THEMES = {
     "tests": ("Fix the failing pytest suite in the parser module", "bash", {"command": "pytest tests/test_parser.py"}),
@@ -85,25 +83,22 @@ class SwitchUpV1Tests(unittest.TestCase):
         self.addCleanup(self.upstream.shutdown)
         Upstream.seen = []
 
-    def run_cli(self, *argv):
-        with contextlib.redirect_stdout(io.StringIO()) as printed:
-            self.assertEqual(cli.main(list(argv) + ["--state-dir", str(self.state)]), 0)
-        return printed.getvalue()
+    def call(self, function, *args, **kwargs):
+        return function(*args, state_dir=str(self.state), **kwargs)
 
     def perch(self, mode):
-        """A Perch with a route named `mock`, so calls on it arrive on the provider the route was tried on."""
+        """A relay with a route named `mock`, so calls on it arrive on the provider the route was tried on."""
         upstream = f"http://127.0.0.1:{self.upstream.server_address[1]}"
-        server = serve(port=0, routes={"openai": upstream, "anthropic": upstream, "mock": upstream},
-                       out_dir=self.root / "traces" / mode, quiet=True, router=glide_router(self.state, mode))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return server
+        relay = api.start_relay(port=0, openai=upstream, anthropic=upstream, routes={"mock": upstream},
+                                out_dir=self.root / "traces" / mode, state_dir=str(self.state),
+                                **{mode: True}, log=lambda line: None)
+        self.addCleanup(relay.stop)
+        return relay
 
     def ask(self, server, text, model="big-model"):
         body = {"model": model, "messages": [{"role": "system", "content": "Be brief."},
                                              {"role": "user", "content": text}]}
-        request = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/u/mock/v1/chat/completions",
+        request = urllib.request.Request(f"{server.url}/u/mock/v1/chat/completions",
                                          data=json.dumps(body).encode(), method="POST",
                                          headers={"Content-Type": "application/json",
                                                   "Authorization": f"Bearer {CLIENT_KEY}"})
@@ -128,61 +123,34 @@ class SwitchUpV1Tests(unittest.TestCase):
         return next(group["name"] for group in taxonomy["groups"]
                     if any(f":{theme}-" in tid for tid in group["trajectory_ids"]))
 
-    def test_the_dojo_names_run_the_same_flow(self):
-        self.build_store()
-        self.run_cli("trajectories")
-        self.assertIn("Shuriken drills written", self.run_cli("shuriken"))
-        clan = self.category_of("tests")
-        self.run_cli("clans")
-        self.run_cli("belt", "--draft")
-        self.run_cli("belt", "--approve", clan, "--min-score", "0.8", "--min-cases", "4", "--max-cost-usd", "1")
-        prices = self.root / "prices.json"
-        prices.write_text(json.dumps({"big-model": {"input": 3, "output": 15}, "mock-": {"input": 0.1, "output": 0.5}}))
-        printed = self.run_cli("duel", "--sensei", "mock:mirror", "--student", "mock:mirror", "--student", "mock:echo",
-                               "--prices", str(prices))
-        self.assertIn("sensei (the ceiling)", printed)
-        self.assertIn("sova katana promote --clan", printed)
-        self.assertIn("Promoted", self.run_cli("katana", "promote", "--clan", clan))
-        self.assertIn(clan, self.run_cli("katana", "show"))
-        self.run_cli("katana", "demote", "--clan", clan)
-        routes = json.loads((self.state / "routes.json").read_text())
-        self.assertNotIn(clan, routes["routes"])
-        self.assertEqual([entry["action"] for entry in routes["history"]], ["accept", "rollback"])
-
-    def test_perch_takes_shadow_and_strike(self):
-        parser = cli.build_parser()
-        self.assertTrue(parser.parse_args(["perch", "--shadow"]).watch)
-        self.assertTrue(parser.parse_args(["perch", "--strike"]).live)
-        self.assertTrue(parser.parse_args(["proxy", "--watch"]).watch)
-
     def test_from_made_up_calls_to_a_route_and_back(self):
         self.build_store()
-        self.run_cli("trajectories")
-        printed = self.run_cli("talon")
-        self.assertIn("Shuriken drills written", printed)
+        self.call(api.build_trajectories)
+        made = self.call(api.make_tests)
         index = json.loads((self.state / "bench" / "index.json").read_text())
+        self.assertEqual(made["categories"], index["categories"])
         self.assertEqual(len(index["categories"]), 3)
         tests_category, docs_category = self.category_of("tests"), self.category_of("docs")
         self.assertGreaterEqual(index["categories"][tests_category]["tool_cases"], 2)
         self.assertGreaterEqual(index["categories"][tests_category]["text_cases"], 2)
 
-        self.assertIn("A draft routes nothing", self.run_cli("bar", "--draft"))
-        self.run_cli("bar", "--approve", tests_category, "--min-score", "0.8", "--min-cases", "4",
-                     "--max-cost-usd", "1")
+        drafted = self.call(api.draft_bar)
+        self.assertFalse(any(rule["reviewed"] for rule in drafted["bar"]["categories"].values()))
+        self.call(api.approve_bar, tests_category, min_score=0.8, min_cases=4, max_cost_usd=1)
         bar = json.loads((self.state / "bar.json").read_text())
         self.assertTrue(bar["categories"][tests_category]["reviewed"])
         self.assertFalse(bar["categories"][docs_category]["reviewed"])
-        self.assertIn("reviewed", self.run_cli("bar"))
+        self.assertTrue(self.call(api.show_bar)["rules"][tests_category]["reviewed"])
 
         prices = self.root / "prices.json"
         prices.write_text(json.dumps({"big-model": {"input": 3, "output": 15}, "mock-": {"input": 0.1, "output": 0.5}}))
-        printed = self.run_cli("fledge", "--candidate", "mock:mirror", "--candidate", "mock:echo")
-        self.assertIn("No --sensei given", printed)
-        self.assertIn("no_reference", printed)
-        printed = self.run_cli("fledge", "--reference", "mock:mirror", "--candidate", "mock:mirror",
-                               "--candidate", "mock:echo", "--prices", str(prices), "--fresh")
-        self.assertIn("pick: mock:mirror", printed)
-        self.assertIn("sensei (the ceiling)", printed)
+        compared = self.call(api.compare_models, ["mock:mirror", "mock:echo"])
+        self.assertTrue(compared["judged"])
+        self.assertIn("No reference given", " ".join(compared["notes"]))
+        self.assertIn("no_reference", " ".join(compared["notes"]))
+        compared = self.call(api.compare_models, ["mock:mirror", "mock:echo"], reference="mock:mirror",
+                             prices=str(prices), fresh=True)
+        self.assertEqual(compared["categories"][tests_category]["pick"], "mock:mirror")
         slug = index["categories"][tests_category]["slug"]
         results = json.loads((self.state / "trials" / slug / "results.json").read_text())
         rows = {row["candidate"]: row for row in results["candidates"]}
@@ -194,17 +162,17 @@ class SwitchUpV1Tests(unittest.TestCase):
         self.assertEqual(rows["mock:mirror"]["gap"], 0.0)
         self.assertEqual(results["pick"], "mock:mirror")
 
-        with self.assertRaises(SystemExit):  # the docs bar is still a draft
-            self.run_cli("glide", "accept", "--category", docs_category)
+        with self.assertRaisesRegex(api.ContractError, "still a draft"):
+            self.call(api.promote_route, docs_category)
         self.assertFalse((self.state / "routes.json").exists())
-        printed = self.run_cli("glide", "accept", "--category", tests_category)
-        self.assertIn("mock-mirror", printed)
+        promoted = self.call(api.promote_route, tests_category)
+        self.assertEqual((promoted["model"], promoted["hosted"]), ("mock-mirror", False))
         routes = json.loads((self.state / "routes.json").read_text())
         route = routes["routes"][tests_category]
         self.assertEqual((route["model"], route["provider"]), ("mock-mirror", "mock"))
         self.assertEqual(Path(route["evidence"]["results"]), self.state / "trials" / slug / "results.json")
-        self.assertIn(tests_category, self.run_cli("glide", "show"))
-        which = json.loads(self.run_cli("glide", "which", "Fix the failing pytest suite", "--model", "big-model"))
+        self.assertIn(tests_category, self.call(api.list_routes)["routes"])
+        which = self.call(api.which_route, "Fix the failing pytest suite", model="big-model")
         self.assertEqual((which["category"], which["chosen_model"]), (tests_category, "mock-mirror"))
         self.assertFalse((self.state / "routelog").exists())  # `which` writes no log
 
@@ -219,7 +187,7 @@ class SwitchUpV1Tests(unittest.TestCase):
         self.assertNotIn(CLIENT_KEY, self.glide_log())
         trace = self.traces("watch")[-1]
         self.assertEqual(trace["context"]["proxy"]["glide"]["chosen_model"], "mock-mirror")
-        self.assertEqual(server_status("127.0.0.1", watching.server_address[1])["glide"],
+        self.assertEqual(server_status("127.0.0.1", watching.port)["glide"],
                          {"mode": "watch", "decisions": 1})
 
         self.assertEqual(self.ask(watching, "zzz qqq"), "big-model")
@@ -232,38 +200,42 @@ class SwitchUpV1Tests(unittest.TestCase):
         self.assertEqual(self.ask(live, "Write the readme documentation section for install"), "big-model")
         self.assertEqual(json.loads(self.glide_log().splitlines()[-1])["reason"], "no_route")
 
-        self.assertIn("no route now", self.run_cli("glide", "rollback", "--category", tests_category))
+        demoted = self.call(api.demote_route, tests_category)
+        self.assertEqual(demoted["category"], tests_category)
+        self.assertIsNone(demoted["restored"])
         self.assertEqual(self.ask(live, asked), "big-model")
-        summary = json.loads(self.run_cli("glide", "log"))
+        history = json.loads((self.state / "routes.json").read_text())["history"]
+        self.assertEqual([entry["action"] for entry in history], ["accept", "rollback"])
+        summary = self.call(api.route_log)
         self.assertEqual(summary["calls"], 5)
         self.assertEqual(summary["by_mode"], {"watch": 2, "live": 3})
         self.assertEqual(summary["routed"], 2)  # the watched route and the one live route
         self.assertNotIn(SECRET_WORD, self.glide_log())
 
-    def test_the_flags_reach_talon_the_bar_and_fledge(self):
+    def test_the_options_reach_the_tests_the_bar_and_the_comparison(self):
         self.build_store()
-        self.run_cli("trajectories")
+        self.call(api.build_trajectories)
         category = self.category_of("tests")
         holdout = self.state / "trajectories" / "holdout.jsonl"
-        self.run_cli("bench", "--holdout", str(holdout), "--max-cases", "2", "--seed", "other",
-                     "--max-context-chars", "100000", "--only", category)
+        self.call(api.make_tests, holdout_path=holdout, max_cases=2, seed="other", max_context_chars=100000,
+                  only=[category])
         index = json.loads((self.state / "bench" / "index.json").read_text())
         self.assertEqual((list(index["categories"]), index["seed"]), ([category], "other"))
         self.assertEqual(index["categories"][category]["cases"], 2)
 
-        self.run_cli("bar", "--draft")
-        self.run_cli("bar", "--approve", category, "--min-score", "0.75", "--max-cost-usd", "1",
-                     "--max-cost-ratio", "2", "--min-cases", "2", "--max-gap", "0.1")
+        self.call(api.draft_bar)
+        self.call(api.approve_bar, category, min_score=0.75, max_cost_usd=1, max_cost_ratio=2, min_cases=2,
+                  max_gap=0.1)
         rule = json.loads((self.state / "bar.json").read_text())["categories"][category]
         self.assertEqual((rule["max_cost_usd"], rule["max_cost_ratio"], rule["min_cases"], rule["max_gap"]),
                          (1.0, 2.0, 2, 0.1))
 
         prices = self.root / "prices.json"
         prices.write_text(json.dumps({"big-model": {"input": 3, "output": 15}, "mock-": {"input": 0.1, "output": 0.5}}))
-        flags = ["--reference", "mock:mirror", "--candidate", "mock:mirror", "--candidate", "mock:echo", "--category", category,
-                 "--prices", str(prices), "--max-cases", "1", "--timeout", "5", "--base-url", "http://127.0.0.1:9"]
-        self.run_cli("trial", *flags)
-        self.run_cli("fledge", *flags[:-6], "--fresh")
+        options = dict(reference="mock:mirror", categories=[category], prices=str(prices))
+        self.call(api.compare_models, ["mock:mirror", "mock:echo"], max_cases=1, timeout=5,
+                  base_url="http://127.0.0.1:9", **options)
+        self.call(api.compare_models, ["mock:mirror", "mock:echo"], fresh=True, **options)
         results = json.loads((self.state / "trials" / index["categories"][category]["slug"] / "results.json").read_text())
         mirror = next(row for row in results["candidates"] if row["candidate"] == "mock:mirror")
         self.assertEqual((results["tests"]["cases"], mirror["cases"]), (2, 2))
@@ -272,9 +244,9 @@ class SwitchUpV1Tests(unittest.TestCase):
         self.assertLess(mirror["cost_ratio"], 2)
         self.assertTrue(mirror["passed"])
 
-        self.run_cli("route", "accept", "--category", category, "--candidate", "mock:mirror")
-        with self.assertRaises(SystemExit):
-            self.run_cli("glide", "accept", "--category", category, "--candidate", "mock:echo")
+        self.call(api.promote_route, category, candidate="mock:mirror")
+        with self.assertRaises(api.ContractError):
+            self.call(api.promote_route, category, candidate="mock:echo")
         routes = json.loads((self.state / "routes.json").read_text())
         self.assertEqual(routes["routes"][category]["candidate"], "mock:mirror")
         self.assertEqual([entry["action"] for entry in routes["history"]], ["accept"])

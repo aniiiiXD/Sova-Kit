@@ -455,7 +455,7 @@ class CandidateTests(unittest.TestCase):
         for spec in ("openai:gpt-x", "anthropic:made-up", "bedrock:made-up", "groq"):
             with self.subTest(spec=spec), self.assertRaises(providers.ProviderError) as caught:
                 trial.build_candidate(spec)
-            self.assertIn("--remote", str(caught.exception))
+            self.assertIn("remote=True", str(caught.exception))
 
     def test_key_reaches_the_adapter_and_nothing_else(self):
         env = {"SWITCHIT_OPENAI_API_KEY": FAKE_KEY, "GROQ_API_KEY": FAKE_KEY}

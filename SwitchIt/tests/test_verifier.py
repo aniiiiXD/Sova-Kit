@@ -14,7 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from switchit import bench, cli, kumite, shinpan, trajectories, verifier
+from switchit import api, kumite, shinpan, trajectories, verifier
+from switchit.contracts import ContractError
 from switchit.importers.claude_code import import_claude_code
 from switchit.importers.codex import import_codex
 from switchit.normalization import make_call
@@ -302,25 +303,28 @@ class CoverageTests(RepoCase):
         self.assertIsNone(report["total"]["repo_present"])
         self.assertEqual(report["total"]["rebuildable_recorded"], 3)  # recorded commits taken on trust
 
-    def test_cli_prints_counts_and_no_paths(self):
+    def test_api_returns_counts_and_no_paths(self):
         state = Path(self.tmp) / "state"
         (state / "trajectories").mkdir(parents=True)
         rows = self.rows()
         for name, part in (("train.jsonl", rows[:3]), ("holdout.jsonl", rows[3:])):
             (state / "trajectories" / name).write_text("".join(json.dumps(r) + "\n" for r in part), encoding="utf-8")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = cli.main(["verify", "coverage", "--state-dir", str(state), "--check-local", "--infer-commit"])
-        self.assertEqual(code, 0)
-        text = out.getvalue()
-        self.assertIn("6 kata, 3 rebuildable, 3 replay-only", text)
+        report = api.verify_coverage(state_dir=state, check_local=True, infer_commit=True)
+        total = report["total"]
+        self.assertEqual(report["splits"], ["train", "holdout"])
+        self.assertEqual((total["kata"], total["rebuildable_recorded"] + total["rebuildable_inferred"],
+                          total["replay_only"]), (6, 3, 3))
+        text = json.dumps(report)
         self.assertNotIn(self.repo, text)
         self.assertNotIn(os.path.realpath(self.repo), text)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            cli.main(["verify", "coverage", "--state-dir", str(state), "--split", "holdout"])
-        self.assertIn("3 kata", out.getvalue())
-        self.assertIn("--check-local", out.getvalue())
+        holdout = api.verify_coverage(state_dir=state, split="holdout")
+        self.assertEqual(holdout["total"]["kata"], 3)
+        self.assertFalse(holdout["checked_local"])
+        self.assertIn("Pass check_local=True.", verifier.format_coverage(holdout)[-1])
+        with self.assertRaises(ContractError):
+            api.verify_coverage(state_dir=state, split="neither")
+        with self.assertRaises(api.NotReadyError):
+            api.verify_coverage(state_dir=Path(self.tmp) / "nothing")
 
 
 # ---------------------------------------------------------------------------
@@ -369,21 +373,18 @@ class SandboxTests(RepoCase):
 
     def test_commands_are_refused_without_a_runner(self):
         kata = repo_kata("k", self.repo, commit=self.first)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), verifier.open_sandbox(kata, {}) as box:
+        with self.assertNoLogs("switchit.verifier"), verifier.open_sandbox(kata, {}) as box:
             self.assertIsNone(box.runner)
             answer = box("Bash", {"command": "true"})
             self.assertEqual((answer["ok"], answer["kind"]), (False, "shell"))
             self.assertIn("refused", answer["content"])
             result = box.finish({"rollout_id": "r1", "stop": "final_reply"})
         self.assertIsNone(result["passed"])
-        self.assertIn("--allow-host", result["error"])
-        self.assertEqual(err.getvalue(), "")
+        self.assertIn("allow_host", result["error"])
 
     def test_host_runs_warn_loudly(self):
         kata = repo_kata("k", self.repo, commit=self.first)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), verifier.open_sandbox(kata, HOST) as box:
+        with self.assertLogs("switchit.verifier", "WARNING") as logged, verifier.open_sandbox(kata, HOST) as box:
             answer = box("Bash", {"command": "python3 -c \"print('hi from the copy')\""})
             self.assertTrue(answer["ok"])
             self.assertIn("hi from the copy", answer["content"])
@@ -391,7 +392,7 @@ class SandboxTests(RepoCase):
             failed = box("Bash", {"command": "python3 -c \"import sys; sys.exit(3)\""})
             self.assertFalse(failed["ok"])
             self.assertIn("[exit code 3]", failed["content"])
-        self.assertIn("ON THIS MACHINE", err.getvalue())
+        self.assertIn("ON THIS MACHINE", "\n".join(logged.output))
 
     def test_blocklist(self):
         outside = Path(self.tmp) / "outside"
@@ -896,7 +897,7 @@ class KumiteTests(RepoCase):
         self.assertEqual({line["verifier"] for line in stored}, {"sandbox"})
         self.assertRepoUntouched()
 
-    def test_cli_verify_rollout_then_kumite_uses_it(self):
+    def test_api_verify_rollouts_then_kumite_uses_it(self):
         state = Path(self.tmp) / "state"
         (state / "trajectories").mkdir(parents=True)
         (state / "trajectories" / "holdout.jsonl").write_text(
@@ -904,32 +905,53 @@ class KumiteTests(RepoCase):
         out_dir = kumite.kumite_dir(state, CLAN)
         rows, _, _ = self.run_both(out_dir)
         self.assertEqual(rows["mock:wrong"]["success_rate"], 1.0)
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli.main(["verify", "rollout", "--state-dir", str(state), "--clan", CLAN, "--allow-host"])
-        self.assertEqual(code, 0)
-        self.assertIn("Verified 2 rollout(s)", out.getvalue())
-        self.assertIn("passed 1, failed 1", out.getvalue())
-        self.assertNotIn(self.repo, out.getvalue())
-        self.assertIn("ON THIS MACHINE", err.getvalue())
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            cli.main(["verify", "rollout", "--state-dir", str(state), "--clan", CLAN, "--allow-host",
-                      "--student", "mock:fixer"])
-        self.assertIn("Verified 1 rollout(s)", out.getvalue())
+        with self.assertLogs("switchit.verifier", "WARNING") as logged:
+            found = api.verify_rollouts(CLAN, state_dir=state, sandbox={"allow_host": True})
+        self.assertIn("ON THIS MACHINE", "\n".join(logged.output))
+        self.assertEqual(len(found["results"]), 2)
+        self.assertEqual((found["tally"]["passed"], found["tally"]["failed"]), (1, 1))
+        self.assertEqual(found["verified_file"], str(out_dir / verifier.VERIFIED_FILE))
+        self.assertEqual(found["notes"], [])
+        self.assertNotIn(self.repo, json.dumps(found["tally"]))
+        again = api.verify_rollouts(CLAN, state_dir=state, sandbox={"allow_host": True}, candidates=["mock:fixer"])
+        self.assertEqual(len(again["results"]), 1)
         rows, fixer, _ = self.run_both(out_dir)  # replay mode again: stored rollouts reused, verdicts replaced
         self.assertEqual(len(fixer.requests), 0)
         self.assertEqual(rows["mock:wrong"]["success_rate"], 0.0)
         self.assertRepoUntouched()
 
-    def test_kumite_flags(self):
-        args = cli.build_parser().parse_args(["kumite", "--student", "mock:mirror", "--verifier", "sandbox",
-                                              "--allow-host", "--image", "local/x:1", "--command-timeout", "5",
-                                              "--infer-commit"])
-        options = verifier.options_from(args)
-        self.assertEqual((args.verifier, options["image"], options["allow_host"], options["command_timeout"],
-                          options["infer"]), ("sandbox", "local/x:1", True, 5, True))
-        self.assertEqual(cli.build_parser().parse_args(["kumite", "--student", "mock:mirror"]).verifier, "replay")
+    def test_api_verify_rollouts_without_a_runner_and_refusals(self):
+        state = Path(self.tmp) / "state"
+        (state / "trajectories").mkdir(parents=True)
+        (state / "trajectories" / "holdout.jsonl").write_text(
+            json.dumps(repo_kata("codex:k", self.repo, commit=self.first)) + "\n", encoding="utf-8")
+        with self.assertRaises(api.NotReadyError):
+            api.verify_rollouts(CLAN, state_dir=state)  # no stored rollouts yet
+        self.run_both(kumite.kumite_dir(state, CLAN))
+        found = api.verify_rollouts(CLAN, state_dir=state, candidates=["mock:fixer"])
+        self.assertTrue(any("allow_host is off" in note for note in found["notes"]))
+        self.assertIsNone(found["results"][0]["passed"])
+        with self.assertRaises(ContractError):
+            api.verify_rollouts(CLAN, state_dir=state, rollout_ids=["no-such-rollout"])
+        with self.assertRaises(ContractError):
+            api.verify_rollouts(CLAN, state_dir=state, sandbox={"cpus": "-1"})
+        with self.assertRaises(ContractError):
+            api.verify_rollouts(CLAN, state_dir=state, sandbox="allow_host")
+        self.assertRepoUntouched()
+
+    def test_sandbox_options(self):
+        options = verifier.sandbox_options(allow_host=True, image="local/x:1", command_timeout=5, infer_commit=True)
+        self.assertEqual((options["image"], options["allow_host"], options["command_timeout"], options["infer"]),
+                         ("local/x:1", True, 5, True))
+        self.assertEqual(api.sandbox_options(image="local/x:1"), verifier.sandbox_options(image="local/x:1"))
+        default = verifier.sandbox_options()
+        self.assertEqual((default["image"], default["allow_host"], default["infer"]), (None, False, False))
+        self.assertIsNone(verifier.runner_for(default))
+        for bad in ({"cpus": "-1"}, {"memory": "lots"}, {"pids_limit": 2}, {"image": "--privileged"}):
+            with self.subTest(bad=bad), self.assertRaises(ContractError):
+                verifier.sandbox_options(**bad)
+        with self.assertRaises(TypeError):
+            verifier.sandbox_options(allow_hosts=True)  # a typo is not silently ignored
 
 
 if __name__ == "__main__":

@@ -1,6 +1,4 @@
 """Teacher data: made-up kata, scripted teachers, the cache, the dollar cap and the leak refusal (no network)."""
-import contextlib
-import io
 import json
 import os
 from pathlib import Path
@@ -9,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from switchit import bench, cli, distill, forge
+from switchit import api, bench, distill, forge
 from switchit.contracts import ContractError
 from tests.test_forge import CLAN, PREPARE, TRAIN, HOLDOUT, kata, make_state, read_jsonl
 
@@ -165,7 +163,7 @@ class DistillTests(unittest.TestCase):
         adapter = Scripted()
         with self.assertRaisesRegex(ContractError, "no price"):
             self.build(adapter, live=True, max_usd=1.0, prices={})
-        with self.assertRaisesRegex(ContractError, "max-usd"):
+        with self.assertRaisesRegex(ContractError, "max_usd"):
             self.build(adapter, live=True, prices=PRICES)
         with self.assertRaisesRegex(ContractError, "no price"):
             self.build(adapter, live=True, max_usd=1.0, prices={"big-model": {"input": 3.0}})
@@ -236,7 +234,7 @@ class PlanAndCommandTests(unittest.TestCase):
     def test_plan_without_teacher_data_says_what_to_run(self):
         plan = forge.build_plan(self.state, CLAN, "distill")
         self.assertFalse(plan["runnable"])
-        self.assertEqual(plan["requires"], ["run 'sova forge distill' first"])
+        self.assertEqual(plan["requires"], ["run api.distill(category, teacher) first"])
         self.assertNotIn("not built", json.dumps(plan))
 
     def test_plan_with_teacher_data_is_the_sft_plan_on_that_folder(self):
@@ -262,51 +260,43 @@ class PlanAndCommandTests(unittest.TestCase):
             forge.build_plan(self.state, CLAN, "distill",
                              dataset_dir=self.state / "forge" / bench.category_slug(CLAN) / "dataset")
 
-    def test_cli_smoke_with_a_mock_teacher_then_plan(self):
-        base = ["--state-dir", str(self.state), "--clan", CLAN]
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = cli.main(["forge", "distill", *base, "--teacher", "mock:canned", "--max-tokens", "1024",
-                             "--max-points-per-kata", "2"])
-        self.assertEqual(code, 0)
-        self.assertIn("leakage check: 0 shared", out.getvalue())
-        self.assertIn("--method distill", out.getvalue())
+    def test_api_with_a_mock_teacher_then_plan(self):
+        built = api.distill(CLAN, "mock:canned", state_dir=self.state, max_tokens=1024, max_points_per_task=2)
+        self.assertEqual(built["out"], str(clan_folder(self.state) / "dataset"))
+        self.assertGreater(built["leakage_check"]["holdout_trajectories"], 0)
         manifest = forge.load_dataset(clan_folder(self.state) / "dataset")
+        self.assertEqual(manifest["dataset_digest"], built["dataset_digest"])
         self.assertEqual(manifest["distill"]["teacher"], "mock:canned")
         self.assertEqual(manifest["distill"]["max_points_per_kata"], 2)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(cli.main(["forge", "plan", *base, "--method", "distill"]), 0)
-        self.assertIn("runnable now: yes", out.getvalue())
-        self.assertIn("spec-distill.json", out.getvalue())
-        spec = json.loads((clan_folder(self.state).parent / "spec-distill.json").read_text())
-        self.assertEqual(spec["dataset"]["path"], str((clan_folder(self.state) / "dataset").resolve()))
-        self.assertEqual(spec["teacher"], "mock:canned")
+        if PREPARE.is_file():
+            planned = api.training_plan(CLAN, "distill", state_dir=self.state)
+            self.assertTrue(planned["plan"]["runnable"])
+            self.assertFalse(planned["plan"]["launched"])
+            self.assertEqual(Path(planned["spec_path"]).name, "spec-distill.json")
+            spec = json.loads((clan_folder(self.state).parent / "spec-distill.json").read_text())
+            self.assertEqual(spec["dataset"]["path"], str((clan_folder(self.state) / "dataset").resolve()))
+            self.assertEqual(spec["teacher"], "mock:canned")
 
-    def test_cli_refuses_a_live_teacher_without_remote(self):
-        base = ["--state-dir", str(self.state), "--clan", CLAN, "--teacher", "openai:gpt-example"]
-        with self.assertRaises(SystemExit) as raised, contextlib.redirect_stderr(io.StringIO()):
-            cli.main(["forge", "distill", *base, "--max-usd", "1", "--prices", str(Path(self._folder.name) / "p.json")])
-        self.assertIn("--remote", str(raised.exception))
+    def test_api_refuses_a_live_teacher_without_remote(self):
+        with self.assertRaises(api.ProviderError) as raised:
+            api.distill(CLAN, "openai:gpt-example", state_dir=self.state, max_usd=1, prices=PRICES)
+        self.assertIn("remote=True", str(raised.exception))
         self.assertFalse((self.state / "forge").exists())
 
-    def test_cli_live_without_price_or_cap_is_refused(self):
-        # a live teacher is built only with --remote; here the adapter is faked in by patching the builder
+    def test_api_live_without_price_or_cap_is_refused(self):
+        # a live teacher is built only with remote=True; here the adapter is faked in by patching the builder
         from unittest import mock
         from switchit import trial
         fake = teacher(Scripted(), live=True)
-        base = ["forge", "distill", "--state-dir", str(self.state), "--clan", CLAN, "--teacher", "openai:big-model",
-                "--remote"]
-        prices = Path(self._folder.name) / "prices.json"
-        prices.write_text(json.dumps(PRICES))
         with mock.patch.object(trial, "build_candidate", return_value=fake):
-            with self.assertRaises(SystemExit) as no_price:
-                cli.main(base + ["--max-usd", "1"])
-            with self.assertRaises(SystemExit) as no_cap:
-                cli.main(base + ["--prices", str(prices)])
+            with self.assertRaises(ContractError) as no_price:
+                api.distill(CLAN, "openai:big-model", state_dir=self.state, remote=True, max_usd=1)
+            with self.assertRaises(ContractError) as no_cap:
+                api.distill(CLAN, "openai:big-model", state_dir=self.state, remote=True, prices=PRICES)
         self.assertIn("no price", str(no_price.exception))
-        self.assertIn("--max-usd", str(no_cap.exception))
+        self.assertIn("max_usd", str(no_cap.exception))
         self.assertEqual(fake["adapter"].requests, [])
+        self.assertFalse((clan_folder(self.state) / "dataset").exists())
 
     @unittest.skipUnless(PREPARE.is_file(), "needs the Sova-Kit checkout")
     def test_prepare_stages_teacher_data_unchanged(self):

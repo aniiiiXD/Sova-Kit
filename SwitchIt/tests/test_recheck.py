@@ -2,8 +2,6 @@
 judging against the belt and demoting only when asked. Made-up data in temp folders; no network beyond
 localhost fakes; no live model is contacted."""
 
-import contextlib
-import io
 import json
 import tempfile
 import threading
@@ -13,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from switchit import bar, bench, cli, providers, recheck, routelog, router, shinpan
+from switchit import api, bar, bench, providers, recheck, routelog, router, shinpan
 from switchit.contracts import ContractError, fingerprint
 from switchit.proxy import serve
 
@@ -342,10 +340,10 @@ class SpendTests(unittest.TestCase):
         with self.assertRaises(providers.ProviderError):
             self.world.run("openai:gpt-sensei", max_usd=1.0, prices=self.prices)
         self.assertFalse((self.world.state / "recheck").exists())
-        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
-            cli.main(["katana", "recheck", "--state-dir", str(self.world.state), "--clan", CLAN,
-                      "--sensei", "openai:gpt-sensei", "--traces", str(self.world.traces)])
-        self.assertIn("--remote", str(caught.exception))
+        with self.assertRaises(providers.ProviderError) as caught:
+            api.recheck(CLAN, "openai:gpt-sensei", state_dir=self.world.state, traces=self.world.traces)
+        self.assertIn("remote=True", str(caught.exception))
+        self.assertFalse((self.world.state / "recheck").exists())
 
     def test_a_live_model_without_a_cap_or_a_price_is_refused_before_any_call(self):
         adapter = Scripted()
@@ -532,46 +530,52 @@ class WholeTaskTests(unittest.TestCase):
             self.world.run(judge="rules")
 
 
-class CommandTests(unittest.TestCase):
-    """`sova katana recheck` with an offline mock sensei that echoes the last user message."""
+class ApiTests(unittest.TestCase):
+    """`api.recheck` with an offline mock sensei that echoes the last user message."""
 
     def setUp(self):
         self.world = World(self)
         self.world.route()
 
-    def cli(self, *extra, command="katana"):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli.main([command, "recheck", "--state-dir", str(self.world.state), "--clan", CLAN,
-                             "--sensei", "mock:echo", "--traces", str(self.world.traces), *extra])
-        return code, out.getvalue(), err.getvalue()
+    def recheck(self, **options):
+        return api.recheck(CLAN, "mock:echo", state_dir=self.world.state, traces=self.world.traces, **options)
 
-    def test_a_bad_route_exits_1_and_is_demoted_only_with_apply(self):
+    def test_a_bad_route_is_below_the_bar_and_demoted_only_with_apply(self):
         self.world.calls(30, GOOD)  # a tool call where the echoing sensei answers in text
         before = self.world.routes_bytes()
-        code, out, err = self.cli()
-        self.assertEqual(code, 1)
-        self.assertIn("below its belt", err)
-        self.assertIn("Nothing changed", out)
-        self.assertNotIn(PRIVATE, out + err)
+        report = self.recheck()
+        self.assertEqual((report["verdict"], report["below_bar"], report["applied"]), ("below_belt", True, None))
+        self.assertTrue(Path(report["report"]).is_file())
+        self.assertNotIn(PRIVATE, json.dumps(report) + "\n".join(recheck.format_report(report)))
         self.assertEqual(self.world.routes_bytes(), before)
-        code, out, _ = self.cli("--apply", command="glide")
-        self.assertEqual(code, 1)
-        self.assertIn("has no route now", out)
+        report = self.recheck(apply=True)
+        self.assertTrue(report["below_bar"])
+        self.assertEqual((report["applied"]["action"], report["applied"]["removed"], report["applied"]["restored"]),
+                         ("demote", STUDENT, None))
         self.assertNotIn(CLAN, router.load_routes(self.world.state / "routes.json")["routes"])
 
-    def test_a_good_route_exits_0(self):
+    def test_a_good_route_is_ok(self):
         echo = {"text": f"MOCK ECHO: fix the failing test {PRIVATE}", "tool_calls": []}
         self.world.calls(30, echo)
-        code, out, _ = self.cli("--apply")
-        self.assertEqual(code, 0)
-        self.assertIn("verdict: ok", out)
+        report = self.recheck(apply=True)
+        self.assertEqual((report["verdict"], report["below_bar"], report["applied"]), ("ok", False, None))
+        self.assertIn("  verdict: ok", recheck.format_report(report))
 
-    def test_too_few_calls_exits_0_and_says_so(self):
+    def test_too_few_calls_demote_nothing(self):
         self.world.calls(5, GOOD)
-        code, out, _ = self.cli("--apply")
-        self.assertEqual(code, 0)
-        self.assertIn("nothing is demoted", out)
+        before = self.world.routes_bytes()
+        report = self.recheck(apply=True)
+        self.assertEqual((report["verdict"], report["below_bar"], report["applied"]), ("too_few_calls", False, None))
+        self.assertEqual(self.world.routes_bytes(), before)
+
+    def test_refusals(self):
+        with self.assertRaises(ContractError):
+            self.recheck(sample=0)
+        with self.assertRaises(ContractError):
+            self.recheck(max_usd=-1)
+        with self.assertRaises(ContractError):
+            api.recheck("no such kind", "mock:echo", state_dir=self.world.state, traces=self.world.traces)
+        self.assertFalse((self.world.state / "recheck").exists())
 
 
 class RollbackTests(unittest.TestCase):

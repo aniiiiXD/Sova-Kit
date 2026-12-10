@@ -1,14 +1,12 @@
 """Grading: metrics on hand-computed cases, planted clans recovered, stable, no leaks, paired retraining stats."""
-import contextlib
 import copy
-import io
 import json
 import math
 from pathlib import Path
 import tempfile
 import unittest
 
-from switchit import cli, grading, storage
+from switchit import api, grading, storage
 from switchit import trajectories as trajectories_module
 from switchit.trajectories import build_trajectories, segregate
 
@@ -202,11 +200,7 @@ class NearDuplicateSplitTests(unittest.TestCase):
         self.assertEqual(short_tails, [(12, 3), (12, 9), (22, 2), (22, 4)])
 
     def test_clans_planted_reports_no_near_duplicate_leak(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = cli.main(["grading", "clans", "--planted", "--seeds", "1", "--resamples", "1", "--json"])
-        self.assertEqual(code, 0)
-        split = json.loads(out.getvalue())["split"]
+        split = api.grade_job_types(planted=True, seeds=1, resamples=1)["split"]
         self.assertGreater(split["leaks"]["near_duplicate_pairs"], 0)
         self.assertEqual(split["leaks"]["near_duplicate_pairs_across"], 0)
         self.assertEqual(split["planted_retries_across"], {"exact": 0, "near": 0})
@@ -429,14 +423,8 @@ class RetrainGateTests(unittest.TestCase):
                 grading.read_results(Path(folder) / "twice.json")
 
 
-class CommandTests(unittest.TestCase):
-    def run_cli(self, *argv):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = cli.main(list(argv))
-        return code, out.getvalue()
-
-    def test_retrain_exit_codes_follow_the_gate(self):
+class ApiTests(unittest.TestCase):
+    def test_retrain_gate_verdicts(self):
         gate = RetrainGateTests()
         good_base, good_candidate = gate.pair()
         bad_base, bad_candidate = gate.pair(repaired=6, regressed=5)
@@ -446,20 +434,16 @@ class CommandTests(unittest.TestCase):
                                 ("bad-cand", bad_candidate)):
                 paths[name] = Path(folder) / f"{name}.json"
                 paths[name].write_text(json.dumps(list(table.values())))
-            code, text = self.run_cli("grading", "retrain", "--base", str(paths["good-base"]), "--candidate", str(paths["good-cand"]))
-            self.assertEqual(code, 0)
-            self.assertIn("gate: PASS", text)
-            self.assertIn("repaired 12", text)
-            code, text = self.run_cli("grading", "retrain", "--base", str(paths["bad-base"]), "--candidate", str(paths["bad-cand"]))
-            self.assertEqual(code, 1)
-            self.assertIn("gate: FAIL", text)
-            self.assertIn("mcnemar_significant", text)
+            good = api.retrain_gate(paths["good-base"], paths["good-cand"])
+            self.assertIs(good["gate"]["passed"], True)
+            self.assertEqual(good["summary"]["repaired"], 12)
             out = Path(folder) / "verdict.json"
-            code, text = self.run_cli("grading", "retrain", "--base", str(paths["bad-base"]), "--candidate",
-                                      str(paths["bad-cand"]), "--json", "--out", str(out))
-            self.assertEqual(code, 1)
-            self.assertFalse(json.loads(text)["gate"]["passed"])
-            self.assertEqual(json.loads(out.read_text()), json.loads(text))
+            bad = api.retrain_gate(paths["bad-base"], paths["bad-cand"], out=out)
+            self.assertIs(bad["gate"]["passed"], False)  # the CLI's exit 1
+            self.assertTrue(any(reason.startswith("mcnemar_significant") for reason in bad["gate"]["reasons"]))
+            self.assertEqual(json.loads(out.read_text()), json.loads(json.dumps(bad)))
+            with self.assertRaisesRegex(api.ContractError, "retrain gate:"):
+                api.retrain_gate(Path(folder) / "missing.json", paths["good-cand"])
 
     def test_retrain_with_training_digests_file(self):
         gate = RetrainGateTests()
@@ -470,40 +454,38 @@ class CommandTests(unittest.TestCase):
             for name, table in (("base", base), ("cand", candidate)):
                 (Path(folder) / f"{name}.json").write_text(json.dumps(list(table.values())))
             (Path(folder) / "train.json").write_text(json.dumps([grading.digest("question 3")]))
-            code, text = self.run_cli("grading", "retrain", "--base", str(Path(folder) / "base.json"),
-                                      "--candidate", str(Path(folder) / "cand.json"),
-                                      "--train-digests", str(Path(folder) / "train.json"))
-            self.assertEqual(code, 1)
-            self.assertIn("no_training_case_in_evaluation", text)
+            result = api.retrain_gate(Path(folder) / "base.json", Path(folder) / "cand.json",
+                                      train_digests=Path(folder) / "train.json")
+            self.assertIs(result["gate"]["passed"], False)
+            self.assertTrue(any(reason.startswith("no_training_case_in_evaluation")
+                                for reason in result["gate"]["reasons"]))
 
-    def test_clans_planted_prints_scores(self):
-        code, text = self.run_cli("grading", "clans", "--planted", "--per-kind", "12", "--seeds", "2", "--resamples", "1")
-        self.assertEqual(code, 0)
-        for part in ("recovery of 5 planted kinds", "stability:", "split:", "classifier", "drift:"):
-            self.assertIn(part, text)
+    def test_grade_job_types_planted_has_every_score(self):
+        report = api.grade_job_types(planted=True, per_kind=12, seeds=2, resamples=1)
+        for part in ("recovery", "stability", "split", "classifier", "drift"):
+            self.assertIn(part, report)
 
-    def test_clans_on_a_store_prints_counts_and_scores_never_content(self):
+    def test_grade_job_types_on_a_store_gives_counts_and_scores_never_content(self):
         corpus = grading.planted_corpus(2, 22)
         with tempfile.TemporaryDirectory() as folder:
             storage.save_store(storage.build_store(corpus["calls"]), Path(folder) / storage.STORE_FILE)
-            code, text = self.run_cli("grading", "clans", "--state-dir", folder, "--seeds", "2", "--resamples", "1")
-            self.assertEqual(code, 0)
-            code, as_json = self.run_cli("grading", "clans", "--state-dir", folder, "--seeds", "2", "--resamples", "1", "--json")
-            self.assertEqual(code, 0)
-            report = json.loads(as_json)
+            out = Path(folder) / "grading.json"
+            report = api.grade_job_types(state_dir=folder, seeds=2, resamples=1, out=out)
+            self.assertEqual(json.loads(out.read_text()), json.loads(json.dumps(report)))
             self.assertNotIn("recovery", report)  # no answer key for real data
             self.assertIn("unsure_rate", report["drift"])
             self.assertGreater(report["classifier"]["held_back"], 0)
             forbidden = [word for spec in grading.KINDS.values() for word in spec["words"]]
             forbidden += list(corpus["truth"])[:20] + ["codex", "claude-code", "planted", "src/", "pytest"]
-            for shown in (text, as_json):
-                for word in forbidden:
-                    self.assertNotIn(word, shown)
+            shown = json.dumps(report)
+            for word in forbidden:
+                self.assertNotIn(word, shown)
 
-    def test_clans_without_a_store_says_what_to_do(self):
-        with tempfile.TemporaryDirectory() as folder, self.assertRaises(SystemExit) as stop:
-            self.run_cli("grading", "clans", "--state-dir", folder)
-        self.assertIn("--planted", str(stop.exception))
+    def test_grade_job_types_without_a_store_says_what_to_do(self):
+        with tempfile.TemporaryDirectory() as folder, self.assertRaises(api.NotReadyError) as stop:
+            api.grade_job_types(state_dir=folder)
+        self.assertIn("planted=True", str(stop.exception))
+        self.assertIsInstance(stop.exception, FileNotFoundError)
 
 
 if __name__ == "__main__":

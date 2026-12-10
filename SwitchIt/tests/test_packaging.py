@@ -14,7 +14,7 @@ class PackagingTests(unittest.TestCase):
     def test_packaged_skills_match_canonical_source(self):
         for skill in ('switchit', 'perch', 'pellet'):
             canonical = (ROOT / f'skills/{skill}/SKILL.md').read_bytes()
-            for package in ('npm', 'harness-js'):
+            for package in ('npm',):
                 relative = f'{package}/skills/{skill}/SKILL.md'
                 with self.subTest(path=relative):
                     self.assertEqual((ROOT / relative).read_bytes(), canonical)
@@ -36,10 +36,6 @@ class PackagingTests(unittest.TestCase):
                                      cwd=folder, capture_output=True, text=True, timeout=10)
             self.assertEqual(invalid.returncode, 2)
             self.assertFalse((Path(folder) / '--help').exists())
-
-    @unittest.skipUnless(shutil.which('node') and shutil.which('npm'), 'Node/npm distribution checks need Node and npm')
-    def test_node_bridge_and_packed_contents(self):
-        self._node_suite('harness-js/test', '*.test.js')
 
     @unittest.skipUnless(shutil.which('node') and shutil.which('npm'), 'Node/npm distribution checks need Node and npm')
     def test_node_skill_installer_and_packed_contents(self):

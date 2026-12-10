@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from switchit import bench, bestofn, cli, forge, shinpan, verifier
+from switchit import api, bench, bestofn, forge, shinpan, verifier
 from switchit.contracts import ContractError
 
 KIT = Path(__file__).resolve().parents[2]
@@ -136,7 +136,7 @@ class RefusalTests(unittest.TestCase):
             live = student(policy, provider="fireworks", model="student-model")
             with self.assertRaisesRegex(ContractError, "no price"):
                 bestofn.build(state, CLAN, live, max_usd=1.0)
-            with self.assertRaisesRegex(ContractError, "give --max-usd"):
+            with self.assertRaisesRegex(ContractError, "give max_usd"):
                 bestofn.build(state, CLAN, live, prices={"student-model": {"input": 1.0, "output": 1.0}})
             judge = shinpan.LLMJudge(Policy(), "llm:fireworks:judge-model/r1", remote=True)
             with self.assertRaisesRegex(ContractError, "judge .* no price"):
@@ -714,31 +714,30 @@ class NoOpStudentTests(unittest.TestCase):
         self.assertFalse(bestofn._verified_ok({**good, "verifier_version": 1}))
 
 
-class CommandTests(unittest.TestCase):
-    def test_sova_forge_bestofn_with_a_mock_student(self):
+class ApiTests(unittest.TestCase):
+    def test_api_best_of_n_with_a_mock_student(self):
         with tempfile.TemporaryDirectory() as folder:
             state = make_state(folder)
-            with contextlib.redirect_stdout(io.StringIO()) as printed:
-                code = cli.main(["forge", "bestofn", "--state-dir", str(state), "--clan", CLAN,
-                                 "--student", "mock:mirror", "--n", "2"])
-            self.assertEqual(code, 0)
-            out = printed.getvalue()
-            self.assertIn("leakage check: 0 shared", out)
-            self.assertIn("kata won 4 of 4", out)
-            self.assertNotIn("Fix the failing parser tests", out)  # counts, never message content
+            report = api.best_of_n(CLAN, "mock:mirror", state_dir=state, n=2)
+            self.assertIsNone(report["stopped"])
+            self.assertEqual(report["notes"], [])
+            self.assertEqual(report["out"], str(dataset(state)))
+            self.assertGreater(report["manifest"]["leakage_check"]["holdout_trajectories"], 0)
+            self.assertEqual((report["manifest"]["bestofn"]["kata_won"], report["manifest"]["bestofn"]["kata_run"]),
+                             (4, 4))
+            self.assertNotIn("Fix the failing parser tests", json.dumps(report))  # counts and ids, never content
             manifest = forge.load_dataset(dataset(state))
             self.assertEqual(manifest["bestofn"]["student"], "mock:mirror")
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli.main(["forge", "bestofn", "--state-dir", str(state), "--clan", CLAN,
-                                           "--student", "mock:mirror", "--n", "2", "--judge", "verifier"]), 0)
+            again = api.best_of_n(CLAN, "mock:mirror", state_dir=state, n=2, judge="verifier")
+            self.assertIsNone(again["stopped"])
+            self.assertEqual(len(again["notes"]), 1)  # no docker and allow_host off: commands refused in the sandbox
 
     def test_a_live_student_needs_remote(self):
         with tempfile.TemporaryDirectory() as folder:
             state = make_state(folder)
-            with self.assertRaises(SystemExit) as stopped, contextlib.redirect_stdout(io.StringIO()):
-                cli.main(["forge", "bestofn", "--state-dir", str(state), "--clan", CLAN,
-                          "--student", "fireworks:some-model"])
-            self.assertIn("--remote", str(stopped.exception))
+            with self.assertRaises(api.ProviderError) as stopped:
+                api.best_of_n(CLAN, "fireworks:some-model", state_dir=state)
+            self.assertIn("remote=True", str(stopped.exception))
             self.assertFalse(folder_of(state).exists())
 
 

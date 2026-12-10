@@ -528,17 +528,39 @@ class GlideProxyTests(unittest.TestCase):
         self.assertEqual(router.asked[0]["provider"], "local")
         self.assertEqual(router.asked[0]["messages"], [{"role": "user", "content": "hello"}])
 
-    def test_watch_needs_a_classifier_and_the_flags_build_the_router(self):
-        import argparse
-        from switchit import cli, proxy, roost
-        with self.assertRaises(SystemExit) as caught:
-            cli.main(["perch", "--watch", "--state-dir", str(self.state), "--port", "0"])
-        self.assertIn("switchit trajectories", str(caught.exception))
+    def test_start_relay_needs_a_classifier_for_routing_and_builds_the_router(self):
+        from switchit import api, roost
+        common = dict(port=0, state_dir=str(self.state), out_dir=self.state / "traces", routes={"local": self.up})
+        with self.assertRaises(api.ContractError) as caught:
+            api.start_relay(watch=True, **common)
+        self.assertIn("build_trajectories", str(caught.exception))
+        with self.assertRaisesRegex(api.ContractError, "not both"):
+            api.start_relay(watch=True, live=True, **common)
+        with self.assertRaisesRegex(api.ContractError, "allow_remote_hosts"):
+            api.start_relay(host="0.0.0.0", **common)
+        with self.assertRaisesRegex(api.ContractError, "routes needs"):
+            api.start_relay(**{**common, "routes": {"local": "not-a-url"}})
         roost.save(self.taxonomy, self.state / "taxonomy.json")
-        flags = {"watch": False, "live": True, "state_dir": str(self.state)}
-        router = proxy._router_from_args(argparse.Namespace(**flags))
-        self.assertEqual((router.mode, router.routes_path), ("live", self.state / "routes.json"))
-        self.assertEqual(router.log.out_dir, self.state / "routelog")
-        self.assertEqual(proxy._router_from_args(argparse.Namespace(**{**flags, "live": False, "watch": True})).mode,
-                         "watch")
-        self.assertIsNone(proxy._router_from_args(argparse.Namespace(**{**flags, "live": False})))
+        self.real_router("live")  # writes routes.json: this kind of call goes to gpt-small
+        said = []
+        with api.start_relay(live=True, log=said.append, **common) as relay:
+            info = relay.info()
+            self.assertEqual((relay.router.mode, relay.router.routes_path), ("live", self.state / "routes.json"))
+            self.assertEqual((info["routing"], info["route_log_dir"]), ("live", str(self.state / "routelog")))
+            self.assertEqual(info["extra_routes"], {"local": f"{relay.url}/u/local/v1"})
+            request = urllib.request.Request(f"{relay.url}/u/local/v1/chat/completions",
+                                             data=json.dumps(self.chat(TESTS_TEXT)).encode(), method="POST",
+                                             headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=10) as answer:
+                self.assertEqual(json.loads(answer.read()), CHAT_ANSWER)
+            self.assertEqual(FakeUpstream.seen[-1]["body"]["model"], "gpt-small")
+            self.assertEqual(relay.recorded, 1)
+            status = api.relay_status(port=relay.port, out_dir=self.state / "traces")
+            self.assertTrue(status["running"])
+            self.assertEqual(status["today"]["calls"], 1)
+        self.assertTrue(any("recorded" in line for line in said), said)
+        self.assertFalse(api.relay_status(port=relay.port)["running"])
+        with api.start_relay(watch=True, **common) as relay:
+            self.assertEqual(relay.router.mode, "watch")
+        with api.start_relay(**common) as relay:
+            self.assertIsNone(relay.router)

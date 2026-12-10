@@ -32,7 +32,7 @@ class ModuleBoundaryTests(unittest.TestCase):
                 loaded = set(json.loads(completed.stdout))
                 self.assertFalse(loaded.intersection({
                     "switchit.core", "switchit.runner",
-                    "switchit.cli", "switchit.providers",
+                    "switchit.api", "switchit.providers",
                     "switchit.replay", "switchit.reporting",
                 }))
 

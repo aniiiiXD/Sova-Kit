@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from switchit import bar, cli, endpoints, forge, hideout, providers, proxy, routelog, router, rounds, trial
+from switchit import api, bar, endpoints, forge, hideout, providers, proxy, routelog, router, rounds, trial
 from switchit.contracts import ContractError
 from switchit.sagemaker_adapter import SageMakerAdapter
 from tests.test_bestofn import CLAN, KIT, PREPARE, make_state
@@ -149,14 +149,6 @@ class ServerCase(unittest.TestCase):
         endpoints.add(record, self.state, replace=True)
         return record
 
-    def cli(self, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                code = cli.main(list(argv))
-            except SystemExit as stop:
-                code = stop.code
-        return code, out.getvalue(), err.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -165,52 +157,51 @@ class ServerCase(unittest.TestCase):
 
 
 class RegistryTests(ServerCase):
-    def test_add_list_check_remove_from_the_command_line_and_no_secret_is_stored(self):
+    def test_register_list_check_remove_through_the_api_and_no_secret_is_stored(self):
         state = str(self.state)
-        code, out, _ = self.cli("endpoint", "add", "--state-dir", state, "--name", "mine", "--base-url",
-                                f"{self.url}/good/v1", "--model", "disciple", "--key-env", KEY_ENV,
-                                "--header", "X-Team=dojo", "--timeout", "20")
-        self.assertEqual(code, 0, out)
+        made = api.register_endpoint("mine", state_dir=state, base_url=f"{self.url}/good/v1", model="disciple",
+                                     key_env=KEY_ENV, headers={"X-Team": "dojo"}, timeout=20)
+        self.assertEqual((made["endpoint"]["endpoint"], made["endpoint"]["key"]), ("mine", "set"))
+        self.assertNotIn(KEY, json.dumps(made))
         stored = (self.state / "endpoints.json").read_text()
         self.assertNotIn(KEY, stored)
         record = json.loads(stored)["endpoints"]["mine"]
         self.assertEqual((record["key_env"], record["model"], record["headers"], record["timeout"]),
                          (KEY_ENV, "disciple", {"X-Team": "dojo"}, 20))
-        code, out, _ = self.cli("endpoint", "list", "--state-dir", state)
-        self.assertIn(f"endpoint:mine  {self.url}/good/v1  model disciple  key: ${KEY_ENV} set", out)
-        self.assertNotIn(KEY, out)
-        code, out, _ = self.cli("endpoint", "check", "--state-dir", state, "--name", "mine")
-        self.assertEqual(code, 0)
-        self.assertIn("record valid; key set", out)
+        listed = api.list_endpoints(state_dir=state)
+        [row] = listed["endpoints"]
+        self.assertEqual((row["endpoint"], row["base_url"], row["model"], row["key_env"], row["key"]),
+                         ("mine", f"{self.url}/good/v1", "disciple", KEY_ENV, "set"))
+        self.assertNotIn(KEY, json.dumps(listed))
+        report = api.check_endpoint("mine", state_dir=state)
+        self.assertTrue(report["ok"] and report["valid"])
+        self.assertEqual((report["key"], report["remote"]), ("set", False))
         self.assertEqual(Server.seen, [])  # offline by default
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop(KEY_ENV)
-            code, out, err = self.cli("endpoint", "check", "--state-dir", state, "--name", "mine")
-        self.assertEqual(code, 1)
-        self.assertIn("key not set", out)
-        code, out, _ = self.cli("endpoint", "remove", "--state-dir", state, "--name", "mine")
-        self.assertEqual(code, 0)
+            report = api.check_endpoint("mine", state_dir=state)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["key"], "not set")
+        self.assertEqual(api.remove_endpoint("mine", state_dir=state)["removed"]["endpoint"], "mine")
         self.assertEqual(json.loads((self.state / "endpoints.json").read_text())["endpoints"], {})
 
-    def test_remote_check_sends_one_made_up_request_and_prints_only_status_and_latency(self):
+    def test_remote_check_sends_one_made_up_request_and_reports_only_status_and_latency(self):
         self.register()
-        code, out, _ = self.cli("endpoint", "check", "--state-dir", str(self.state), "--name", "mine", "--remote")
-        self.assertEqual(code, 0, out)
-        self.assertIn("remote: ok (HTTP 200)", out)
-        self.assertIn(" ms", out)
-        self.assertNotIn("pytest", out)  # the reply is never printed
+        report = api.check_endpoint("mine", state_dir=str(self.state), remote=True)
+        self.assertTrue(report["ok"], report)
+        self.assertEqual((report["status"], report["http_status"]), ("ok", 200))
+        self.assertIsInstance(report["latency_ms"], int)
+        self.assertNotIn("pytest", json.dumps(report))  # the reply is never kept
         [seen] = Server.seen
         self.assertEqual(seen["path"], "/good/v1/chat/completions")
         self.assertEqual(seen["headers"]["authorization"], f"Bearer {KEY}")
         self.assertEqual(seen["body"]["model"], "disciple")
         self.assertEqual(seen["body"]["messages"], endpoints.PROBE["messages"])
         self.register("broken", path="fail")
-        code, out, _ = self.cli("endpoint", "check", "--state-dir", str(self.state), "--name", "broken", "--remote",
-                                "--json")
-        self.assertEqual(code, 1)
-        report = json.loads(out)
+        report = api.check_endpoint("broken", state_dir=str(self.state), remote=True)
+        self.assertFalse(report["ok"])
         self.assertEqual((report["status"], report["http_status"]), ("failed", 500))
-        self.assertNotIn(KEY, out)
+        self.assertNotIn(KEY, json.dumps(report))
 
     def test_refusals_write_nothing(self):
         bad = [
@@ -244,9 +235,9 @@ class RegistryTests(ServerCase):
             with self.subTest(change=change), self.assertRaises(ContractError):
                 endpoints.make_record("mine", **values)
         self.assertFalse((self.state / "endpoints.json").exists())
-        code, _, err = self.cli("endpoint", "add", "--state-dir", str(self.state), "--name", "mine", "--base-url",
-                                "https://gpu.example.com/v1", "--model", "m", "--key-env", "sk-abcdefghijklmnopqrstuv")
-        self.assertNotEqual(code, 0)
+        with self.assertRaises(ContractError):
+            api.register_endpoint("mine", state_dir=str(self.state), base_url="https://gpu.example.com/v1", model="m",
+                                  key_env="sk-abcdefghijklmnopqrstuv")
         self.assertFalse((self.state / "endpoints.json").exists())
 
     def test_what_is_allowed(self):
@@ -266,13 +257,14 @@ class RegistryTests(ServerCase):
         record = endpoints.make_record("p", base_url="https://api.example.com/v1", model="m", key_env="OPENAI_API_KEY",
                                        allow_provider_key=True)
         endpoints.validate(record)  # the allowance is kept with the record
-        code, _, err = self.cli("endpoint", "add", "--state-dir", str(self.state), "--name", "p", "--base-url",
-                                "https://api.example.com/v1", "--model", "m", "--key-env", "OPENAI_API_KEY")
-        self.assertNotEqual(code, 0)
-        code, _, err = self.cli("endpoint", "add", "--state-dir", str(self.state), "--name", "p", "--base-url",
-                                "https://api.example.com/v1", "--model", "m", "--key-env", "OPENAI_API_KEY",
-                                "--allow-provider-key")
-        self.assertEqual(code, 0, err)
+        with self.assertRaises(ContractError):
+            api.register_endpoint("p", state_dir=str(self.state), base_url="https://api.example.com/v1", model="m",
+                                  key_env="OPENAI_API_KEY")
+        made = api.register_endpoint("p", state_dir=str(self.state), base_url="https://api.example.com/v1", model="m",
+                                     key_env="OPENAI_API_KEY", allow_provider_key=True)
+        self.assertEqual(made["endpoint"]["endpoint"], "p")
+        with self.assertRaisesRegex(ContractError, "replace=True"):
+            api.register_endpoint("p", state_dir=str(self.state), base_url="https://api.example.com/v1", model="m")
 
     def test_sagemaker_is_one_kind_of_endpoint(self):
         record = endpoints.make_record("hosted", kind="sagemaker", sagemaker_endpoint="qwen-hideout/qwen-adapter",
@@ -349,24 +341,36 @@ class AdapterSpecTests(ServerCase):
         self.register()
         parsed = trial.parse_candidate("endpoint:mine")
         self.assertEqual((parsed["provider"], parsed["model"]), ("endpoint", "mine"))
-        with self.assertRaisesRegex(providers.ProviderError, "--remote"):
+        with self.assertRaisesRegex(providers.ProviderError, "remote=True"):
             trial.build_candidate("endpoint:mine", state_dir=self.state)
         candidate = trial.build_candidate("endpoint:mine", remote=True, state_dir=self.state,
                                           base_url="http://elsewhere.invalid")
         record = endpoints.get("mine", self.state)
         self.assertEqual(candidate["spec"], {"kind": "endpoint", "endpoint": "mine",
                                              "fingerprint": endpoints.fingerprint(record)})
-        self.assertEqual(candidate["adapter"].base_url, f"{self.url}/good/v1")  # --base-url does not apply
+        self.assertEqual(candidate["adapter"].base_url, f"{self.url}/good/v1")  # base_url does not apply
         with self.assertRaises(ContractError):
             trial.build_candidate("endpoint:nobody", remote=True, state_dir=self.state)
         with self.assertRaises(ContractError):
             trial.parse_candidate("endpoint:")
 
-    def test_the_cli_state_dir_is_where_endpoint_names_are_looked_up(self):
+    def test_the_state_dir_in_use_is_where_endpoint_names_are_looked_up(self):
         self.register()
         endpoints.use_state_dir(self.state)
         candidate = trial.build_candidate("endpoint:mine", remote=True)  # as a judge or teacher is built
         self.assertEqual(candidate["adapter"].endpoint, "mine")
+        endpoints.use_state_dir(None)
+        seen = []
+
+        def build_inside(**kwargs):
+            seen.append(trial.build_candidate("endpoint:mine", remote=True)["adapter"].endpoint)
+            return {"status": "ok"}
+
+        # The API resolves endpoint:NAME in the call's own state_dir, and only while the call runs.
+        with mock.patch.object(endpoints, "check", side_effect=lambda *args, **kwargs: build_inside()):
+            api.check_endpoint("mine", state_dir=str(self.state))
+        self.assertEqual(seen, ["mine"])
+        self.assertIsNone(endpoints._default_state_dir)
 
     def test_a_duel_runs_against_the_served_model(self):
         self.register()
@@ -385,9 +389,6 @@ class AdapterSpecTests(ServerCase):
         built = providers.build_adapter("endpoint", {"endpoint": "mine", "state_dir": self.state}, remote=False)
         with self.assertRaises(providers.RemoteDisabledError):
             built.replay({"messages": [{"role": "user", "content": "hi"}]})
-        self.assertEqual(cli._target("endpoint:mine"), "endpoint:mine")
-        parsed = cli.build_parser().parse_args(["replay", "--target", "endpoint:mine"])
-        self.assertEqual(parsed.target, "endpoint:mine")
         self.assertIn("endpoint", providers.LIVE_ADAPTERS)
 
     def test_temperature_and_seed_reach_the_server(self):
@@ -512,19 +513,19 @@ class RoutingTests(ServerCase):
         self.register()
         self.routes()
         state = str(self.state)
-        add = ("endpoint", "add", "--state-dir", state, "--name", "mine", "--base-url", f"{self.url}/text/v1",
-               "--model", "disciple", "--key-env", KEY_ENV, "--replace")
-        code, _, _ = self.cli(*add)
-        self.assertIn("is the route for", str(code))
-        code, _, _ = self.cli("endpoint", "remove", "--state-dir", state, "--name", "mine")
-        self.assertIn("is the route for", str(code))
+        add = dict(state_dir=state, base_url=f"{self.url}/text/v1", model="disciple", key_env=KEY_ENV,
+                   replace=True)
+        with self.assertRaisesRegex(ContractError, "is the route for"):
+            api.register_endpoint("mine", **add)
+        with self.assertRaisesRegex(ContractError, "is the route for"):
+            api.remove_endpoint("mine", state_dir=state)
         self.assertEqual(endpoints.get("mine", self.state)["base_url"], f"{self.url}/good/v1")
         same = endpoints.make_record("mine", base_url=f"{self.url}/good/v1", model="disciple", key_env=KEY_ENV,
                                      timeout=30)
         endpoints.add(same, self.state, replace=True)  # a timeout is not where the calls go: allowed
-        code, _, err = self.cli(*add, "--force")
-        self.assertEqual(code, 0, err)
-        self.assertIn("warning: endpoint:mine is the route for", err)
+        with self.assertLogs("switchit.endpoints", "WARNING") as said:
+            api.register_endpoint("mine", force=True, **add)
+        self.assertIn("endpoint:mine is the route for", "\n".join(said.output))
         # Perch will not send the clan's calls to the new address until a new duel and promotion
         server = self.start()
         with contextlib.redirect_stderr(io.StringIO()):
@@ -534,9 +535,8 @@ class RoutingTests(ServerCase):
         self.assertIn("EndpointChanged", self.logged()[-1]["detail"])
         hideout.plan("Qwen/Qwen2.5-1.5B-Instruct", "mine", "123456789012.dkr.ecr.eu-west-1.amazonaws.com/x:t",
                      region="eu-west-1", root=self.folder / "bundles")
-        code, _, _ = self.cli("hideout", "status", "--name", "mine", "--out", str(self.folder / "bundles"),
-                              "--register", "--replace", "--state-dir", state)
-        self.assertIn("is the route for", str(code))
+        with self.assertRaisesRegex(ContractError, "is the route for"):
+            api.register_hosted_endpoint("mine", out_dir=self.folder / "bundles", replace=True, state_dir=state)
 
     def test_strike_falls_back_on_a_redirect(self):
         self.register(path="redirect")
@@ -576,7 +576,7 @@ class RoutingTests(ServerCase):
                                             region="eu-west-1"), self.state)
         self.assertEqual(build("my-endpoint").region, "eu-west-1")  # its registered region
 
-    def test_katana_promote_routes_a_clan_to_an_endpoint(self):
+    def test_promote_route_sends_a_kind_of_work_to_an_endpoint(self):
         self.register()
         state = str(self.state)
         results = self.state / "trials" / "slug" / "results.json"
@@ -591,13 +591,11 @@ class RoutingTests(ServerCase):
         bar.set_rule(belt, CATEGORY, reviewed=True, min_score=0.9, max_cost_ratio=1.0)
         bar.save(belt, self.state / "bar.json")
         with mock.patch.object(trial, "trial_dir", return_value=results.parent):
-            code, out, err = self.cli("katana", "promote", "--state-dir", state, "--clan", CATEGORY,
-                                      "--endpoint", "nobody")
-            self.assertNotEqual(code, 0)
-            code, out, err = self.cli("katana", "promote", "--state-dir", state, "--clan", CATEGORY,
-                                      "--endpoint", "mine")
-        self.assertEqual(code, 0, err)
-        self.assertIn("endpoint:mine", out)
+            with self.assertRaisesRegex(ContractError, "register_endpoint"):
+                api.promote_route(CATEGORY, endpoint="nobody", state_dir=state)
+            promoted = api.promote_route(CATEGORY, endpoint="mine", state_dir=state)
+        self.assertEqual((promoted["candidate"], promoted["hosted"], promoted["hosted_target"]),
+                         ("endpoint:mine", True, "endpoint:mine"))
         entry = router.load_routes(self.state / "routes.json")["routes"][CATEGORY]
         self.assertEqual((entry["provider"], entry["model"], entry["candidate"]), ("endpoint", "mine", "endpoint:mine"))
         self.assertEqual(entry["endpoint_fingerprint"], row["endpoint_fingerprint"])
@@ -605,11 +603,9 @@ class RoutingTests(ServerCase):
         # a record changed after the duel cannot be promoted on that duel
         router.rollback(self.state / "routes.json", CATEGORY)
         self.register(path="text")
-        with mock.patch.object(trial, "trial_dir", return_value=results.parent):
-            code, out, err = self.cli("katana", "promote", "--state-dir", state, "--clan", CATEGORY,
-                                      "--endpoint", "mine")
-        self.assertNotEqual(code, 0)
-        self.assertIn("has changed since the duel", str(code))
+        with mock.patch.object(trial, "trial_dir", return_value=results.parent), \
+                self.assertRaisesRegex(ContractError, "has changed since the duel"):
+            api.promote_route(CATEGORY, endpoint="mine", state_dir=state)
         self.assertNotIn(CATEGORY, router.load_routes(self.state / "routes.json")["routes"])
 
 
@@ -619,16 +615,15 @@ class RoutingTests(ServerCase):
 
 
 class HideoutRegisterTests(ServerCase):
-    def test_status_register_records_a_sagemaker_endpoint_without_any_aws_call(self):
+    def test_register_hosted_endpoint_records_a_sagemaker_endpoint_without_any_aws_call(self):
         root = self.folder / "bundles"
         hideout.plan("Qwen/Qwen2.5-1.5B-Instruct", "qwen-hideout", "123456789012.dkr.ecr.eu-west-1.amazonaws.com/x:t",
                      region="eu-west-1", adapter="s3://bucket/path/model.tar.gz", root=root)
         with mock.patch("subprocess.run", side_effect=AssertionError("no process")), \
                 mock.patch("urllib.request.urlopen", side_effect=AssertionError("no network")):
-            code, out, err = self.cli("hideout", "status", "--name", "qwen-hideout", "--out", str(root), "--register",
-                                      "--state-dir", str(self.state))
-        self.assertEqual(code, 0, err)
-        self.assertIn("Registered endpoint:qwen-hideout", out)
+            made = api.register_hosted_endpoint("qwen-hideout", out_dir=root, state_dir=str(self.state))
+        self.assertTrue(made["planned"])
+        self.assertEqual(made["record"]["name"], "qwen-hideout")
         record = endpoints.get("qwen-hideout", self.state)
         self.assertEqual(record["kind"], "sagemaker")
         self.assertEqual(record["sagemaker"], {"endpoint": "qwen-hideout/qwen-hideout-adapter", "region": "eu-west-1"})
@@ -649,17 +644,16 @@ class SpecTests(unittest.TestCase):
 
     def test_forge_plan_writes_a_portable_spec_and_no_runner_by_default(self):
         manifest = forge.build_dataset(self.state, CLAN)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(cli.main(["forge", "plan", "--state-dir", str(self.state), "--clan", CLAN,
-                                       "--method", "sft"]), 0)
+        made = api.training_plan(CLAN, "sft", state_dir=str(self.state))
         folder = forge.forge_dir(self.state, CLAN)
         spec = json.loads((folder / "spec-sft.json").read_text())
         plan = json.loads((folder / "plan-sft.json").read_text())
         self.assertIsNone(plan["runner"])
         self.assertNotIn("SAGEMAKER", json.dumps(plan))
         self.assertEqual(plan["spec"], str(folder / "spec-sft.json"))
-        self.assertIn("runner: none", out.getvalue())
+        self.assertIsNone(made["plan"]["runner"])
+        self.assertEqual(made["spec_path"], str(folder / "spec-sft.json"))
+        self.assertEqual(made["plan_path"], str(folder / "plan-sft.json"))
         self.assertEqual((spec["spec_version"], spec["kind"], spec["method"], spec["runnable"]),
                          (1, "sova-training-spec", "sft", True))
         self.assertEqual(spec["base_model"]["name"], "Qwen/Qwen2.5-1.5B-Instruct")
@@ -795,13 +789,11 @@ class EvaluateTests(ServerCase):
 
     def test_evaluate_scores_the_drills_like_the_gate_and_round_results_consumes_them(self):
         state = str(self.state)
-        code, out, err = self.cli("forge", "round", "evaluate", "--state-dir", state, "--round", self.round_id,
-                                  "--endpoint", "trained", "--base-endpoint", "base")
-        self.assertNotEqual(code, 0)  # needs --remote
+        with self.assertRaisesRegex(ContractError, "remote=True"):
+            api.evaluate_round(self.round_id, "trained", base_endpoint="base", state_dir=state)
         self.assertEqual(Server.seen, [])
-        code, out, err = self.cli("forge", "round", "evaluate", "--state-dir", state, "--round", self.round_id,
-                                  "--endpoint", "trained", "--base-endpoint", "base", "--remote")
-        self.assertEqual(code, 0, err)
+        made = api.evaluate_round(self.round_id, "trained", base_endpoint="base", remote=True, state_dir=state)
+        self.assertIsInstance(made["folder"], str)
         folder, document = rounds.load_round(self.state, self.round_id)
         drills = rounds.round_drills(folder)
         self.assertEqual(len(Server.seen), 2 * len(drills["cases"]))
@@ -819,12 +811,11 @@ class EvaluateTests(ServerCase):
             {"name": "bash", "arguments": {"command": "pytest -q"}}]})
         self.assertEqual(lines[0]["adapter"]["score"], expected["score"])
         self.assertEqual(lines[0]["base"]["outcome"], "no_tool_call")
-        code, out, err = self.cli("forge", "round", "results", "--state-dir", state, "--round", self.round_id,
-                                  "--evaluated", "--min-cases", "1", "--json")
-        gate = json.loads(out)["gate"]
+        outcome = api.round_results(self.round_id, evaluated=True, min_cases=1, state_dir=state)
+        gate = outcome["gate"]
         # The trained model calls `bash pytest -q` everywhere: it passes the 4 bash drills the base (text only)
         # fails and regresses none, but 4 repaired of 8 is not significant (exact McNemar p = 0.125): discard.
-        self.assertEqual(code, 1)
+        self.assertFalse(outcome["passed"])
         self.assertEqual(gate["verdict"], "discard")
         summary = gate["comparison"]["summary"]
         self.assertEqual((summary["paired_cases"], summary["repaired"], summary["regressed"]), (8, 4, 0))
@@ -866,12 +857,10 @@ class EvaluateTests(ServerCase):
         lines = json.loads(Path(made["evaluation"]["files"]["replay"]).read_text())
         self.assertEqual(len(lines), 6)
         self.assertNotIn("error", json.dumps(lines))  # a failed call is never a scored fail
-        code, out, err = self.cli("forge", "round", "results", "--state-dir", str(self.state), "--round",
-                                  self.round_id, "--evaluated", "--min-cases", "1")
-        self.assertIn("is partial", str(code))
-        code, out, err = self.cli("forge", "round", "results", "--state-dir", str(self.state), "--round",
-                                  self.round_id, "--evaluated", "--min-cases", "1", "--allow-partial", "--json")
-        gate = json.loads(out)["gate"]
+        with self.assertRaisesRegex(ContractError, "is partial"):
+            api.round_results(self.round_id, evaluated=True, min_cases=1, state_dir=str(self.state))
+        gate = api.round_results(self.round_id, evaluated=True, min_cases=1, allow_partial=True,
+                                 state_dir=str(self.state))["gate"]
         self.assertEqual(gate["comparison"]["summary"]["paired_cases"], 6)
         self.assertEqual(gate["inputs"]["evaluated"]["counts"]["errored"], {"candidate": 0, "base": 2})
         report = (rounds.load_round(self.state, self.round_id)[0] / "report.md").read_text()
@@ -889,12 +878,11 @@ class EvaluateTests(ServerCase):
     def test_a_stopped_run_is_partial_and_says_where_it_stopped(self):
         made = rounds.evaluate(self.state, self.round_id, "trained", base_endpoint="base", remote=True, max_cases=3)
         self.assertTrue(made["evaluation"]["partial"])
-        self.assertIn("--max-cases 3", made["evaluation"]["stopped"])
-        code, out, err = self.cli("forge", "round", "results", "--state-dir", str(self.state), "--round",
-                                  self.round_id, "--evaluated", "--min-cases", "1", "--allow-partial", "--json")
-        evaluated = json.loads(out)["gate"]["inputs"]["evaluated"]
+        self.assertRegex(made["evaluation"]["stopped"], r"max[_-]cases[ =]3")
+        evaluated = api.round_results(self.round_id, evaluated=True, min_cases=1, allow_partial=True,
+                                      state_dir=str(self.state))["gate"]["inputs"]["evaluated"]
         self.assertEqual((evaluated["counts"]["evaluated"], evaluated["counts"]["total"]), (3, 8))
-        self.assertIn("--max-cases 3", evaluated["stopped"])
+        self.assertRegex(evaluated["stopped"], r"max[_-]cases[ =]3")
 
     def test_base_results_can_come_from_a_file_and_a_cap_needs_a_price(self):
         folder, _ = rounds.load_round(self.state, self.round_id)
@@ -912,7 +900,7 @@ class EvaluateTests(ServerCase):
         self.assertGreater(made["evaluation"]["spend_usd"], 0)
         self.assertTrue(Path(made["evaluation"]["files"]["replay"]).is_file())
         Server.seen = []
-        with self.assertRaisesRegex(ContractError, "no drill was evaluated: --max-usd: the next drill could cost"):
+        with self.assertRaisesRegex(ContractError, "no drill was evaluated: (--)?max[_-]usd(=[^:]*)?: the next drill could cost"):
             rounds.evaluate(self.state, self.round_id, "trained", remote=True, max_usd=1e-9,
                             prices={"disciple": {"input": 1.0, "output": 1.0}})  # priced by the served model
         self.assertEqual(Server.seen, [])
@@ -920,9 +908,8 @@ class EvaluateTests(ServerCase):
     def test_without_a_base_only_candidate_results_are_written(self):
         made = rounds.evaluate(self.state, self.round_id, "trained", remote=True)
         self.assertEqual(set(made["evaluation"]["files"]), {"candidate"})
-        code, out, err = self.cli("forge", "round", "results", "--state-dir", str(self.state), "--round",
-                                  self.round_id, "--evaluated")
-        self.assertIn("no evaluation with a base", str(code))
+        with self.assertRaisesRegex(ContractError, "no evaluation with a base"):
+            api.round_results(self.round_id, evaluated=True, state_dir=str(self.state))
 
 
 if __name__ == "__main__":

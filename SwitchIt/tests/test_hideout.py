@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from switchit import cli, hideout, providers, routelog, router
+from switchit import api, hideout, providers, routelog, router
 from switchit.contracts import ContractError
 from switchit.proxy import serve
 from switchit.sagemaker_adapter import SageMakerAdapter
@@ -216,24 +216,26 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(other["planned"])
         self.assertIn("--region us-west-2", other["command"])
 
-    def test_the_command_line_plans_and_prints_status(self):
-        parser = cli.build_parser()
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            args = parser.parse_args(["hideout", "plan", "--model", "Qwen/Qwen2.5-1.5B-Instruct", "--name", "cli-one",
-                                      "--image", IMAGE, "--out", str(self.root), "--env", "OPTION_A=1"])
-            self.assertEqual(args.func(args), 0)
-            args = parser.parse_args(["hideout", "status", "--name", "cli-one", "--out", str(self.root)])
-            self.assertEqual(args.func(args), 0)
-        shown = out.getvalue()
-        self.assertIn("Nothing was sent to AWS", shown)
-        self.assertIn("HIDEOUT_APPROVED=yes bash", shown)
-        self.assertIn("sova duel --student sagemaker:cli-one", shown)
-        self.assertIn("not run", shown)
-        with self.assertRaises(SystemExit) as caught:  # a missing image is a plain error, not a guess
-            with contextlib.redirect_stderr(io.StringIO()) as said:
-                cli.main(["hideout", "plan", "--model", "a/b", "--name", "no-image", "--out", str(self.root)])
+    def test_the_api_plans_and_returns_status(self):
+        with mock.patch("subprocess.run") as run, mock.patch("urllib.request.urlopen") as net:
+            manifest = api.plan_hosting("Qwen/Qwen2.5-1.5B-Instruct", "api-one", IMAGE, out_dir=self.root,
+                                        env={"OPTION_A": "1"})
+            found = api.hosting_status("api-one", out_dir=self.root)
+        run.assert_not_called()
+        net.assert_not_called()
+        self.assertEqual(manifest["student"], "sagemaker:api-one")
+        self.assertEqual(self.read("model.json", "api-one")["PrimaryContainer"]["Environment"]["OPTION_A"], "1")
+        self.assertTrue(found["planned"])
+        self.assertTrue(found["command"].startswith("aws sagemaker describe-endpoint --endpoint-name api-one"))
+        readme = (self.bundle("api-one") / "README.md").read_text()
+        self.assertIn("HIDEOUT_APPROVED=yes bash", readme)
+        self.assertIn("api.register_hosted_endpoint('api-one')", readme)
+        self.assertIn("api.compare_models(['endpoint:api-one']", readme)
+        self.assertNotIn("sova ", readme + (self.bundle("api-one") / "deploy.sh").read_text())
+        with self.assertRaises(api.ContractError) as caught:  # a missing image is a plain error, not a guess
+            api.plan_hosting("a/b", "no-image", None, out_dir=self.root)
         self.assertIn("never guessed", str(caught.exception))
+        self.assertFalse(self.bundle("no-image").exists())
 
 
 # ---------------------------------------------------------------------------

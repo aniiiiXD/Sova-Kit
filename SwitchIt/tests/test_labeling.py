@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from switchit import cli, kumite, labeling, shinpan
+from switchit import api, kumite, labeling, shinpan
 from switchit.contracts import ContractError
 
 CLAN = "pytest + failing + .py"
@@ -291,7 +291,7 @@ class CsvTests(LabelFileCase):
         with self.assertRaises(ContractError) as refused:
             labeling.import_csv(self.csv, self.rollouts, self.labels)
         self.assertIn("row 2", str(refused.exception))
-        self.assertIn("--overwrite", str(refused.exception))
+        self.assertIn("overwrite=True", str(refused.exception))
         self.assertEqual(self.labels.read_text(), before)  # the new r2 was not added either
         result = labeling.import_csv(self.csv, self.rollouts, self.labels, overwrite=True)
         self.assertEqual((result["added"], result["changed"]), (1, 1))
@@ -361,8 +361,8 @@ class CalibrationTests(LabelFileCase):
         self.assertTrue(report["calibrated"])
 
 
-class CommandTests(unittest.TestCase):
-    """Through cli.main with the stored rollouts of a made-up clan and a scripted stdin."""
+class ApiTests(unittest.TestCase):
+    """Through switchit.api with the stored rollouts of a made-up clan and scripted answers."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -379,33 +379,66 @@ class CommandTests(unittest.TestCase):
         (self.folder / shinpan.VERDICTS_FILE).write_text(json.dumps(verdict) + "\n")
         self.labels = self.state / "shinpan" / "labels.jsonl"
 
-    def run_cli(self, stdin, *argv):
-        out = io.StringIO()
-        with patch("sys.stdin", io.StringIO(stdin)), contextlib.redirect_stdout(out):
-            self.assertEqual(cli.main(["shinpan", "label", *argv, "--state-dir", str(self.state)]), 0)
-        return out.getvalue()
+    def interactive(self, *answers, **options):
+        shown = []
+        counts = api.label_interactively(Keys(*answers), show=shown.append, state_dir=self.state, **options)
+        return counts, "\n".join(shown)
 
-    def test_a_session_through_the_cli(self):
-        printed = self.run_cli("y\nn\ny\n")
+    def test_an_interactive_session(self):
+        counts, shown = self.interactive("y", "n", "y")
         self.assertEqual(set(shinpan.read_labels(self.labels)), {"r0", "r1", "r3"})  # r2 is a provider error
-        self.assertIn("stored reason", printed)
-        self.assertIn("DESTRUCTIVE", printed)
-        self.assertIn("Labelled yes 2, no 1", printed)
-        self.assertIn("sova shinpan calibrate --labels", printed)
-        self.assertIn(f"at least {shinpan.MIN_LABELS} labels", printed)
-        again = self.run_cli("q\n")
-        self.assertIn("Labelled yes 0, no 0", again)
-        self.assertNotIn("rollout: r0", again)
+        self.assertEqual((counts["yes"], counts["no"]), (2, 1))
+        self.assertEqual(counts["labels_path"], str(self.labels))
+        self.assertIn("stored reason", shown)
+        self.assertIn("DESTRUCTIVE", shown)
+        self.assertTrue(any("api.calibrate_judge(labels=" in line for line in counts["next"]))
+        self.assertTrue(any(f"at least {shinpan.MIN_LABELS} labels" in line for line in counts["next"]))
+        again, shown = self.interactive("q")
+        self.assertEqual((again["yes"], again["no"], again["shown"]), (0, 0, 0))
+        self.assertNotIn("rollout: r0", shown)
+
+    def test_nothing_is_printed_without_a_show_callable(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            api.label_interactively(Keys("y", "q"), state_dir=self.state)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(len(shinpan.read_labels(self.labels)), 1)
 
     def test_blind_student_filter_and_limit(self):
-        printed = self.run_cli("s\ns\n", "--blind", "--student", "mock:b", "--limit", "1")
-        self.assertNotIn("mock:b", printed.split("Next:")[0].split("labels go to")[1])
-        self.assertNotIn("stored reason", printed)
-        self.assertEqual(printed.count("label? ["), 1)
+        keys = Keys("s", "s")
+        shown = []
+        counts = api.label_interactively(keys, show=shown.append, state_dir=self.state, blind=True,
+                                         candidates=["mock:b"], limit=1)
+        text = "\n".join(shown)
+        self.assertNotIn("mock:b", text)
+        self.assertNotIn("stored reason", text)
+        self.assertEqual((counts["shown"], counts["skipped"]), (1, 1))
+        self.assertEqual(keys.prompts, 1)
 
-    def test_export_edit_import_through_the_cli(self):
+    def test_label_cards_then_add_labels(self):
+        cards = api.label_cards(state_dir=self.state)
+        self.assertEqual({card["rollout_id"] for card in cards["cards"]}, {"r0", "r1", "r3"})
+        self.assertEqual((cards["labelled"], cards["remaining"]), (0, 3))
+        self.assertTrue(all(card["category"] == CLAN for card in cards["cards"]))
+        self.assertTrue(any("stored reason" in "\n".join(card["lines"]) for card in cards["cards"]))
+        blind = api.label_cards(state_dir=self.state, blind=True, limit=1)
+        self.assertEqual(len(blind["cards"]), 1)
+        self.assertNotIn("stored reason", "\n".join(blind["cards"][0]["lines"]))
+        added = api.add_labels({"r0": "yes", "r1": False}, state_dir=self.state)
+        self.assertEqual((added["added"], added["total"]), (2, 2))
+        self.assertEqual(shinpan.read_labels(self.labels), {"r0": True, "r1": False})
+        self.assertEqual({card["rollout_id"] for card in api.label_cards(state_dir=self.state)["cards"]}, {"r3"})
+        for bad in ({"r0": "no"}, {"nope": "yes"}, {"r3": "maybe"}, {"r3": 1}):
+            with self.subTest(labels=bad), self.assertRaises(ContractError):
+                api.add_labels(bad, state_dir=self.state)
+        self.assertEqual(shinpan.read_labels(self.labels), {"r0": True, "r1": False})  # refusals wrote nothing
+        with self.assertRaises(ContractError):  # one bad label refuses the whole call
+            api.add_labels({"r3": "yes", "r0": "no"}, state_dir=self.state)
+        self.assertNotIn("r3", shinpan.read_labels(self.labels))
+
+    def test_export_edit_import(self):
         target = self.state / "out.csv"
-        self.assertIn("Exported 3 rollouts", self.run_cli("", "--export", str(target)))
+        self.assertEqual(api.export_labels(target, state_dir=self.state)["rows"], 3)
         with target.open(encoding="utf-8", newline="") as stream:
             rows = list(csv.DictReader(stream))
         rows[0]["label"] = "yes"
@@ -413,8 +446,8 @@ class CommandTests(unittest.TestCase):
             writer = csv.DictWriter(stream, fieldnames=labeling.CSV_COLUMNS)
             writer.writeheader()
             writer.writerows(rows)
-        printed = self.run_cli("", "--import", str(target))
-        self.assertIn("Imported 1 new labels", printed)
+        imported = api.import_labels(target, state_dir=self.state)
+        self.assertEqual((imported["added"], imported["total"]), (1, 1))
         self.assertEqual(len(shinpan.read_labels(self.labels)), 1)
 
     def test_a_named_model_judge_is_never_built_or_contacted(self):
@@ -425,32 +458,37 @@ class CommandTests(unittest.TestCase):
                                          "error": None}) + "\n")
         with patch("switchit.trial.build_candidate", side_effect=AssertionError("built a candidate")), \
                 patch("switchit.shinpan.build_judge", side_effect=AssertionError("built a judge")):
-            printed = self.run_cli("q\n", "--judge", "fireworks:some-model")
-        self.assertIn("model said so", printed)
-        self.assertIn("--judge fireworks:some-model", printed)
+            counts, shown = self.interactive("q", judge="fireworks:some-model")
+            cards = api.label_cards(state_dir=self.state, judge="fireworks:some-model")
+        self.assertIn("model said so", shown)
+        self.assertIn("model said so", "\n".join(cards["cards"][0]["lines"]))
+        self.assertTrue(any("judge='fireworks:some-model'" in line for line in counts["next"]))
 
     def test_refusals(self):
-        with self.assertRaises(SystemExit) as refused:
-            self.run_cli("", "--export", "a.csv", "--import", "b.csv")
-        self.assertIn("separate steps", str(refused.exception))
-        with self.assertRaises(SystemExit):
-            self.run_cli("", "--overwrite")
         target = self.state / "again.csv"
-        self.run_cli("", "--export", str(target))
-        with self.assertRaises(SystemExit) as exists:
-            self.run_cli("", "--export", str(target))
+        api.export_labels(target, state_dir=self.state)
+        with self.assertRaises(ContractError) as exists:
+            api.export_labels(target, state_dir=self.state)
         self.assertIn("already exists", str(exists.exception))
-        self.assertIn("Exported 3 rollouts", self.run_cli("", "--export", str(target), "--overwrite"))
+        self.assertEqual(api.export_labels(target, state_dir=self.state, overwrite=True)["rows"], 3)
+        with self.assertRaises(ContractError):
+            api.label_cards(state_dir=self.state, limit=0)
+        with self.assertRaises(ContractError):
+            api.label_interactively("not callable", state_dir=self.state)
         empty = self.state / "empty"
-        with patch("sys.stdin", io.StringIO("")), self.assertRaises(SystemExit) as nothing:
-            cli.main(["shinpan", "label", "--state-dir", str(empty)])
-        self.assertIn("No stored rollouts", str(nothing.exception))
+        for call in (lambda: api.label_cards(state_dir=empty), lambda: api.add_labels({}, state_dir=empty),
+                     lambda: api.label_interactively(Keys(), state_dir=empty),
+                     lambda: api.export_labels(self.state / "x.csv", state_dir=empty),
+                     lambda: api.import_labels(target, state_dir=empty)):
+            with self.assertRaises(api.NotReadyError) as nothing:
+                call()
+            self.assertIn("No stored rollouts", str(nothing.exception))
 
     def test_calibrate_still_works_alongside(self):
-        self.run_cli("y\ny\nn\n")
-        with contextlib.redirect_stdout(io.StringIO()) as printed:
-            cli.main(["shinpan", "calibrate", "--labels", str(self.labels), "--state-dir", str(self.state)])
-        self.assertIn("Shinpan rules/v1", printed.getvalue())
+        self.interactive("y", "y", "n")
+        calibration = api.calibrate_judge(self.labels, state_dir=self.state)
+        self.assertEqual(calibration["report"]["judge"], "rules/v1")
+        self.assertEqual(calibration["report"]["labels"], 3)
 
 
 if __name__ == "__main__":

@@ -380,7 +380,7 @@ class FileTests(unittest.TestCase):
 
     def test_load_index_on_a_missing_folder_says_to_run_talon(self):
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(ContractError, "Run 'shuriken' \\(talon\\) first"):
+            with self.assertRaisesRegex(ContractError, "Make the tests first"):
                 bench.load_index(Path(folder) / "nothing")
 
     def test_a_bad_line_or_missing_holdout_is_refused(self):

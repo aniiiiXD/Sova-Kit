@@ -6,7 +6,7 @@ import random
 import tempfile
 import unittest
 
-from switchit import cli, grading, storage
+from switchit import api, grading, storage
 from switchit.normalization import make_call
 from switchit.trajectories import (NEAR_DUPLICATE, build_trajectories, check_separation, near_duplicate_pairs,
                                    opening_tokens, segregate, split_store_file)
@@ -309,15 +309,16 @@ class NearDuplicateTests(unittest.TestCase):
         self.assertEqual(NEAR_DUPLICATE, 0.8)
 
 
-class CommandTests(unittest.TestCase):
-    def test_command_writes_the_split(self):
+class ApiTests(unittest.TestCase):
+    def test_build_trajectories_writes_the_split(self):
         calls = []
         for index in range(10):
             calls += logged_session(f"codex:s{index}", f"Task {index}")
         with tempfile.TemporaryDirectory() as folder:
             storage.save_store(store_of(calls), Path(folder) / "store.db")
-            self.assertEqual(cli.main(["trajectories", "--state-dir", folder, "--holdout", "0.3"]), 0)
+            built = api.build_trajectories(state_dir=folder, holdout=0.3)
             out = Path(folder) / "trajectories"
+            self.assertEqual(built["out_dir"], str(out))
             self.assertEqual(sorted(p.name for p in out.iterdir()),
                              ["holdout.jsonl", "set_aside.json", "summary.json", "train.jsonl"])
             rows = [json.loads(line) for name in ("train.jsonl", "holdout.jsonl")
@@ -325,6 +326,7 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(len(rows), 10)
             summary = json.loads((out / "summary.json").read_text())
             self.assertEqual(summary["by_agent"]["codex"]["train"] + summary["by_agent"]["codex"]["holdout"], 10)
+            self.assertEqual(built["summary"], summary)
 
 
 class StoreFileTests(unittest.TestCase):

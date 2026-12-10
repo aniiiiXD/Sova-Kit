@@ -1,14 +1,12 @@
 """Kumite: whole made-up kata played by mock and scripted students, judged by Shinpan, resumed,
 re-judged, carried onto duel rows and checked again by the katana. Offline, in temp folders."""
-import contextlib
 import copy
-import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from switchit import bar, bench, cli, kumite, providers, router, shinpan, trial, verifier
+from switchit import api, bar, bench, kumite, providers, router, shinpan, trial, verifier
 from switchit.contracts import ContractError, fingerprint
 
 CLAN = "pytest + failing + .py"
@@ -384,7 +382,9 @@ class DuelTests(unittest.TestCase):
         self.assertIn("success_gap_above_belt", str(refused.exception))
 
 
-class CommandTests(unittest.TestCase):
+class ApiTests(unittest.TestCase):
+    """Through switchit.api: run_whole_tasks, calibrate_judge and approve_bar, as a caller would."""
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -393,16 +393,20 @@ class CommandTests(unittest.TestCase):
         rows = made_up_kata(10)
         (self.state / "trajectories" / "holdout.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
 
-    def run_cli(self, *argv):
-        with contextlib.redirect_stdout(io.StringIO()) as printed:
-            self.assertEqual(cli.main(list(argv) + ["--state-dir", str(self.state)]), 0)
-        return printed.getvalue()
+    def whole_tasks(self, candidates, **options):
+        found = api.run_whole_tasks(candidates, state_dir=self.state, **options)
+        self.assertEqual(list(found["categories"]), [CLAN])
+        return found, found["categories"][CLAN]
 
-    def test_kumite_calibrate_and_the_belt(self):
-        printed = self.run_cli("kumite", "--sensei", "mock:mirror", "--student", "mock:mirror", "--student", "mock:echo")
-        self.assertIn("Kumite: " + CLAN, printed)
-        self.assertIn("off-script", printed)
-        self.assertIn("NOT calibrated", printed)
+    def rows(self, entry):
+        return {row["candidate"]: row for row in entry["results"]["students"]}
+
+    def test_whole_tasks_calibrate_and_the_bar(self):
+        found, entry = self.whole_tasks(["mock:mirror", "mock:echo"], reference="mock:mirror")
+        self.assertEqual(entry["results_file"], str(kumite.kumite_dir(self.state, CLAN) / kumite.RESULTS_FILE))
+        self.assertIn("off_script_rate", self.rows(entry)["mock:echo"])
+        self.assertFalse(entry["results"]["judge_calibrated"])
+        self.assertEqual(found["notes"], [])  # a reference was given
         folder = kumite.kumite_dir(self.state, CLAN)
         rollouts = kumite.read_rollouts(folder / kumite.ROLLOUTS_FILE)
         self.assertEqual(len(rollouts), 30)
@@ -410,20 +414,33 @@ class CommandTests(unittest.TestCase):
         labels.write_text("".join(json.dumps({"rollout_id": r["rollout_id"],
                                               "label": "no" if r["student"] == "mock:echo" else "yes"}) + "\n"
                                   for r in rollouts))
-        printed = self.run_cli("shinpan", "calibrate", "--labels", str(labels))
-        self.assertIn("Shinpan rules/v1: calibrated", printed)
+        calibration = api.calibrate_judge(labels, state_dir=self.state)
+        self.assertTrue(calibration["calibrated"])
+        self.assertEqual(calibration["report"]["judge"], "rules/v1")
+        self.assertEqual(calibration["calibration_file"], str(shinpan.calibration_path(self.state)))
         self.assertTrue(shinpan.is_calibrated(self.state, "rules/v1"))
-        printed = self.run_cli("kumite", "--sensei", "mock:mirror", "--student", "mock:mirror", "--student",
-                               "mock:echo", "--rejudge")
-        self.assertIn("judge: rules/v1 (calibrated)", printed)
-        printed = self.run_cli("belt", "--approve", CLAN, "--min-success", "0.6", "--max-success-gap", "0.05")
-        self.assertIn("min_success 0.6", printed)
+        _, entry = self.whole_tasks(["mock:mirror", "mock:echo"], reference="mock:mirror", rejudge=True)
+        self.assertTrue(entry["results"]["judge_calibrated"])
+        self.assertEqual(entry["results"]["judge"], "rules/v1")
+        approved = api.approve_bar(CLAN, state_dir=self.state, min_success=0.6, max_success_gap=0.05)
+        self.assertEqual((approved["rule"]["min_success"], approved["rule"]["max_success_gap"]), (0.6, 0.05))
         rule = bar.resolve(bar.load(self.state / "bar.json"), CLAN)
         self.assertEqual((rule["min_success"], rule["max_success_gap"], rule["reviewed"]), (0.6, 0.05, True))
-        printed = self.run_cli("kumite", "--student", "mock:mirror", "--max-kata", "3")
-        self.assertIn("fail (success_gap_above_belt)", printed)  # no sensei, so no gap to check
-        printed = self.run_cli("kumite", "--sensei", "mock:mirror", "--student", "mock:mirror", "--max-kata", "3")
-        self.assertIn("  pass", printed)
+        found, entry = self.whole_tasks(["mock:mirror"], max_tasks=3)
+        row = self.rows(entry)["mock:mirror"]
+        self.assertFalse(row["passed"])
+        self.assertIn("success_gap_above_belt", row["reasons"])  # no reference, so no gap to check
+        self.assertTrue(any("No reference given" in note for note in found["notes"]))
+        _, entry = self.whole_tasks(["mock:mirror"], reference="mock:mirror", max_tasks=3)
+        self.assertTrue(self.rows(entry)["mock:mirror"]["passed"])
+
+    def test_judge_rollouts_judges_again_without_contacting_a_candidate(self):
+        self.whole_tasks(["mock:mirror"], reference="mock:mirror")
+        folder = kumite.kumite_dir(self.state, CLAN)
+        before = (folder / kumite.ROLLOUTS_FILE).read_text()
+        found = api.judge_rollouts(["fireworks:never-contacted"], state_dir=self.state, reference="mock:mirror")
+        self.assertEqual((folder / kumite.ROLLOUTS_FILE).read_text(), before)  # nothing was run again
+        self.assertIn(CLAN, found["categories"])
 
     def write_verified(self, outcomes):
         """verified.jsonl for made-up rollouts: outcome is True, False, None (left to the judge) or 'empty'."""
@@ -443,36 +460,36 @@ class CommandTests(unittest.TestCase):
         labels = self.state / "labels.jsonl"
         labels.write_text("".join(json.dumps({"rollout_id": key, "label": "yes" if value is True or key == "judged"
                                               else "no"}) + "\n" for key, value in outcomes.items()))
-        printed = self.run_cli("shinpan", "calibrate", "--source", "verifier", "--labels", str(labels))
-        self.assertIn(f"Shinpan {verifier.CALIBRATION_ID}: calibrated", printed)
-        self.assertIn("2 labelled rollout(s) were not decided by the Verifier", printed)
+        calibration = api.calibrate_judge(labels, state_dir=self.state, source="verifier")
+        self.assertTrue(calibration["calibrated"])
+        self.assertEqual(calibration["report"]["judge"], verifier.CALIBRATION_ID)
+        self.assertEqual(calibration["unmatched"], 2)  # not decided by the Verifier
         entry = shinpan.load_calibration(self.state)["judges"][verifier.CALIBRATION_ID]
         self.assertEqual((entry["labels"], entry["unmatched"], entry["false_pass"]), (24, 2, 0.0))
         self.assertFalse(shinpan.is_calibrated(self.state, "rules/v1"))  # the judge's entry is its own
         # three of your no's that the Verifier passed: false-pass 0.25, over the 0.1 the judge must meet too
         flipped = {key: (True if key in ("v01", "v03", "v05") else value) for key, value in outcomes.items()}
         self.write_verified(flipped)
-        printed = self.run_cli("shinpan", "calibrate", "--source", "verifier", "--labels", str(labels))
-        self.assertIn("NOT calibrated", printed)
+        self.assertFalse(api.calibrate_judge(labels, state_dir=self.state, source="verifier")["calibrated"])
         self.assertFalse(shinpan.is_calibrated(self.state, verifier.CALIBRATION_ID))
-        with self.assertRaises(SystemExit):
-            cli.main(["shinpan", "calibrate", "--source", "verifier", "--judge", "mock:mirror", "--labels", str(labels),
-                      "--state-dir", str(self.state)])
+        with self.assertRaises(ContractError):
+            api.calibrate_judge(labels, state_dir=self.state, source="verifier", judge="mock:mirror")
 
     def test_refusals(self):
-        with self.assertRaises(SystemExit) as stopped:
-            cli.main(["kumite", "--student", "fireworks:some-model", "--state-dir", str(self.state)])
-        self.assertIn("--remote", str(stopped.exception))
-        with self.assertRaises(SystemExit):
-            cli.main(["kumite", "--student", "mock:mirror", "--judge", "fireworks", "--state-dir", str(self.state)])
-        with self.assertRaises(SystemExit) as stopped:
-            cli.main(["kumite", "--student", "mock:mirror", "--state-dir", str(self.state / "empty")])
+        with self.assertRaises(providers.ProviderError) as stopped:
+            api.run_whole_tasks(["fireworks:some-model"], state_dir=self.state)
+        self.assertIn("remote=True", str(stopped.exception))
+        with self.assertRaises(providers.ProviderError):  # a model judge is live too
+            api.run_whole_tasks(["mock:mirror"], judge="fireworks", state_dir=self.state)
+        with self.assertRaises(api.NotReadyError) as stopped:
+            api.run_whole_tasks(["mock:mirror"], state_dir=self.state / "empty")
         self.assertIn("No holdout", str(stopped.exception))
-        with self.assertRaises(SystemExit):
-            cli.main(["belt", "--min-success", "0.5", "--state-dir", str(self.state)])
-        with self.assertRaises(SystemExit):
-            cli.main(["belt", "--approve", CLAN, "--min-success", "2", "--state-dir", str(self.state)])
+        with self.assertRaises(ContractError):
+            api.approve_bar(CLAN, min_success=2, state_dir=self.state)
+        with self.assertRaises(ContractError):
+            api.run_whole_tasks(["mock:mirror"], verifier="nonsense", state_dir=self.state)
         self.assertFalse((self.state / "bar.json").exists())
+        self.assertFalse((self.state / "kumite").exists())  # nothing ran
 
 
 if __name__ == "__main__":
