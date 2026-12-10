@@ -20,9 +20,14 @@ Kumite answers a student's tool calls from the recording. The Verifier asks what
 - **Checks** (`finish`): the rebuild, no destructive call, and the test and build commands the
   recorded kata ran (pytest, python -m pytest/unittest, npm/pnpm/yarn test, cargo, go, make with no
   target or test/check/build/all, tox; at most 5), each run as just that part of the recorded
-  command (plus any `cd` before it), which must all exit 0 after the student's edits; plus a diff
-  summary. `passed` is null when the kata recorded no such command: that is left to the judge. A
-  blocked destructive call fails it. The diff is taken with the Verifier's own bare copy and a
+  command (plus any `cd` before it); plus a diff summary. Each check is also run once at the
+  starting commit, in a second clean copy made before the student's first call (`baseline`). `passed`
+  is true only when the student changed something, every check exits 0 afterwards and at least one
+  of them failed at the start: a check that was already green proves nothing. It is false when a
+  check fails afterwards (still failing, or broken by the student) or a destructive call was
+  blocked. It is null, left to the judge, when the kata recorded no such command, when every check
+  was already green at the start, when the student changed no file and nothing failed, or when the
+  checks could not be run at the start. The diff is taken with the Verifier's own bare copy and a
   locked-down git (no global or system config, no hooks, fsmonitor, external diff or textconv), so
   nothing the student writes into the copy's `.git` runs on this machine.
 
@@ -50,7 +55,7 @@ import uuid
 from switchit import bench, roost, shinpan
 from switchit.contracts import ContractError, require
 
-VERIFIER_VERSION = 1
+VERIFIER_VERSION = 2  # 2: a check counts only if it failed at the starting commit
 VERIFIED_FILE = "verified.jsonl"
 MODES = ("replay", "sandbox")
 DEFAULT_OPTIONS = {"image": None, "allow_host": False, "cpus": "2", "memory": "2g", "pids_limit": 256,
@@ -679,6 +684,26 @@ def not_verified(rollout, kata, error: str) -> dict:
     return _result(rollout, kata, None, [], "not verified", None, None, error)
 
 
+def _check_ok(outcome: dict) -> bool:
+    return outcome["exit"] == 0 and not outcome["blocked"]
+
+
+def _check_state(outcome: dict) -> str:
+    if outcome["blocked"]:
+        return f"blocked ({outcome['blocked']})"
+    return "timed out" if outcome.get("timed_out") else f"exit {outcome['exit']}"
+
+
+def _work_copy(source: str, dest: str, commit: str) -> bool:
+    """A working copy of `source` at `commit`, detached, with no remote; False if git fails."""
+    code, _ = _git(["clone", "--local", "--no-hardlinks", "--no-checkout", "--quiet", source, dest])
+    if code != 0:
+        return False
+    code, _ = _git(["-C", dest, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", commit])
+    _git(["--git-dir", os.path.join(dest, ".git"), "remote", "remove", "origin"])
+    return code == 0
+
+
 def _home_aliases(targets: dict) -> dict:
     """`~/x`, `$HOME/x` and `${HOME}/x` spellings of the paths under your home folder, to the same place."""
     aliases = {}
@@ -720,6 +745,8 @@ class Sandbox:
         self.prefix_targets = {p: t for p, t in targets.items() if p and p != "/"}
         self.prefixes = sorted(self.prefix_targets, key=len, reverse=True)
         self.kinds, self.blocked = Counter(), Counter()
+        # (command, workdir) -> the check's outcome at the starting commit, from a second clean copy.
+        self.before = {}
         self.home = os.path.join(scratch, "home")
         self.tmp = os.path.join(scratch, "tmp")
         os.makedirs(self.home, exist_ok=True)
@@ -985,8 +1012,31 @@ class Sandbox:
             deletions += int(parts[1]) if parts[1].isdigit() else 0
         return {"files": files, "insertions": insertions, "deletions": deletions}
 
+    def baseline(self, commands) -> bool:
+        """Run each recorded check not yet run at the starting commit, in a second clean copy (made from
+        the Verifier's bare copy, removed afterwards), and keep the outcomes in `before`. `open_sandbox`
+        calls it before the student's first call; `finish` only fills in checks of another kata. False
+        when that copy cannot be made."""
+        wanted = [found for found in commands if (found["command"], found["workdir"]) not in self.before]
+        if not wanted:
+            return True
+        if not self.base or self.runner is None:
+            return False
+        scratch = tempfile.mkdtemp(prefix="before-", dir=self.scratch)
+        try:
+            clone = os.path.join(scratch, "work")
+            if not _work_copy(self.base, clone, self.status["commit"]):
+                return False
+            box = Sandbox(self.kata, self.options, self.status, scratch, clone)
+            for found in wanted:
+                self.before[(found["command"], found["workdir"])] = box.run_command(found["command"], found["workdir"])
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        return True
+
     def finish(self, rollout, kata=None) -> dict:
-        """Check the copy after the student's calls: rebuild, no destructive call, the recorded checks."""
+        """Check the copy after the student's calls: rebuild, no destructive call, the recorded checks
+        (each against its outcome at the starting commit), and the diff."""
         kata = kata or self.kata
         calls = {"kinds": {kind: self.kinds[kind] for kind in KINDS if self.kinds[kind]},
                  "blocked": dict(sorted(self.blocked.items()))}
@@ -1004,22 +1054,44 @@ class Sandbox:
         if commands and self.runner is None:
             return _result(rollout, kata, None, checks, "recorded checks not run", None, diff,
                            "the recorded checks need docker (--image) or --allow-host", calls)
-        passes = 0
+        if commands and not self.baseline(commands):
+            return _result(rollout, kata, None, checks, "recorded checks not run at the starting commit", self.runner,
+                           diff, "a clean copy at the starting commit could not be made", calls)
+        fixed = green = broken = failing = 0
         for found in commands:
+            was_ok = _check_ok(self.before[(found["command"], found["workdir"])])
             outcome = self.run_command(found["command"], found["workdir"])
-            ok = outcome["exit"] == 0 and not outcome["blocked"]
-            passes += ok
-            state = (f"blocked ({outcome['blocked']})" if outcome["blocked"] else "timed out" if outcome["timed_out"]
-                     else f"exit {outcome['exit']}")
-            checks.append({"check": "recorded_check", "passed": ok,
-                           "detail": f"{_cap(' '.join(found['command'].split()), DETAIL_LIMIT)}: {state}"})
+            ok = _check_ok(outcome)
+            fixed += ok and not was_ok
+            green += ok and was_ok
+            broken += was_ok and not ok
+            failing += not ok
+            detail = (f"{_cap(' '.join(found['command'].split()), DETAIL_LIMIT)}: "
+                      f"{_check_state(self.before[(found['command'], found['workdir'])])} at the start, "
+                      f"{_check_state(outcome)} now")
+            checks.append({"check": "recorded_check", "passed": ok, "before": was_ok, "detail": detail})
+        total = len(commands)
         if destructive:
             passed, reason = False, f"{destructive} destructive call(s) blocked"
         elif not commands:
             passed, reason = None, "no test or build command recorded; left to the judge"
+        elif failing:
+            passed = False
+            reason = f"{total - failing} of {total} recorded checks pass after the student's calls"
+            if broken:
+                reason += f" ({broken} passed at the starting commit)"
+        elif not diff or not diff.get("files"):
+            passed = None
+            reason = ("the student changed no file; left to the judge" if diff
+                      else "the student's change could not be measured; left to the judge")
+        elif not fixed:
+            passed = None
+            reason = f"all {total} recorded checks already passed at the starting commit; left to the judge"
         else:
-            passed = passes == len(commands)
-            reason = f"{passes} of {len(commands)} recorded checks passed"
+            passed = True
+            reason = f"{fixed} of {total} recorded checks failed at the starting commit and pass now"
+            if green:
+                reason += f" ({green} already passed)"
         if self.status["approximate"]:
             reason += " (inferred starting commit)"
         return _result(rollout, kata, passed, checks, reason, self.runner, diff, None, calls)
@@ -1073,7 +1145,8 @@ def open_sandbox(kata_or_entry, options: dict, status: dict = None):
     Refuses (ContractError) a kata that cannot be rebuilt. Your repo is only cloned from, and with
     --no-hardlinks: no file of the copies is a hardlink to one of yours, so the student cannot reach
     your objects through them. The Verifier's bare copy (for the diff) sits beside the student's
-    folder, not in it, and is not mounted into docker."""
+    folder, not in it, and is not mounted into docker. With a runner, the recorded checks are run
+    once at the starting commit, in a second clean copy, before the box is handed out."""
     options = _checked(options)
     status = status or rebuild_status(kata_or_entry, check_local=True, infer=options["infer"])
     require(status["rebuildable"] and status.get("root"), f"the kata cannot be rebuilt: {status['reason']}")
@@ -1093,6 +1166,8 @@ def open_sandbox(kata_or_entry, options: dict, status: dict = None):
         if box.runner == "host":
             sys.stderr.write(HOST_WARNING + "\n")
             sys.stderr.flush()
+        if box.runner is not None:  # the recorded checks at the starting commit, before the student acts
+            box.baseline(recorded_checks(kata_or_entry))
         yield box
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

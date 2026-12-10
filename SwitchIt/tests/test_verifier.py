@@ -54,6 +54,30 @@ def make_repo(parent):
     return str(repo), first, git(repo, "rev-parse", "HEAD")
 
 
+FIXED = "def add(a, b):\n    return a + b\n"
+SUB = "\n\ndef sub(a, b):\n    return a - b\n"
+NOOP = "All done, sub() is added."
+
+
+def make_green_repo(parent):
+    """A tiny repo whose one test passes at the start: the task (add sub) has no failing check."""
+    repo = Path(parent) / "green"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "calc.py").write_text(FIXED, encoding="utf-8")
+    (repo / "test_calc.py").write_text(TESTS, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "calc", date="2026-01-01T00:00:00Z")
+    return str(repo), git(repo, "rev-parse", "HEAD")
+
+
+def green_calls(repo):
+    return (("Bash", {"command": CHECK}, "OK"),
+            ("Edit", {"file_path": f"{repo}/calc.py", "old_string": "a + b\n", "new_string": "a + b\n" + SUB},
+             "ok"),
+            ("Bash", {"command": CHECK}, "OK"))
+
+
 def recorded(repo):
     return (("Bash", {"command": CHECK}, "FAILED (failures=1)"),
             ("Edit", {"file_path": f"{repo}/calc.py", "old_string": "a - b", "new_string": "a + b"}, "ok"),
@@ -535,13 +559,16 @@ class SandboxTests(RepoCase):
         self.assertEqual((result["passed"], result["runner"], result["error"]), (True, "host", None))
         self.assertEqual([c["check"] for c in result["checks"]], ["rebuild", "no_destructive", "recorded_check"])
         self.assertEqual(result["diff"], {"files": 1, "insertions": 1, "deletions": 1})
-        self.assertEqual(result["reason"], "1 of 1 recorded checks passed")
+        self.assertEqual(result["reason"], "1 of 1 recorded checks failed at the starting commit and pass now")
+        self.assertFalse(result["checks"][-1]["before"])
+        self.assertIn("exit 1 at the start, exit 0 now", result["checks"][-1]["detail"])
         self.assertEqual(set(result) - {"calls"}, {"verifier_version", "rollout_id", "kata_id", "passed", "checks",
                                                    "reason", "runner", "diff", "error"})
         with self.box() as box:
-            failed = box.finish(rollout)
+            failed = box.finish(rollout)  # changed nothing, and the check still fails
         self.assertFalse(failed["passed"])
         self.assertIn("exit 1", failed["checks"][-1]["detail"])
+        self.assertEqual(failed["reason"], "0 of 1 recorded checks pass after the student's calls")
         with self.box(calls=(("Edit", {"file_path": "calc.py", "old_string": "a - b", "new_string": "a + b"}, "ok"),)) as box:
             box("Edit", {"file_path": "calc.py", "old_string": "a - b", "new_string": "a + b"})
             unknown = box.finish(rollout)
@@ -553,6 +580,38 @@ class SandboxTests(RepoCase):
             destructive = box.finish(rollout)
         self.assertFalse(destructive["passed"])
         self.assertFalse(destructive["checks"][1]["passed"])
+        self.assertRepoUntouched()
+
+    def test_a_check_green_at_the_start_proves_nothing(self):
+        repo, commit = make_green_repo(self.tmp)
+        kata = repo_kata("codex:g", repo, commit=commit, calls=green_calls(repo))
+        rollout = {"rollout_id": "r1", "kata_id": "codex:g", "stop": "final_reply"}
+        add_sub = {"file_path": "calc.py", "old_string": "a + b\n", "new_string": "a + b\n" + SUB}
+        with contextlib.redirect_stderr(io.StringIO()):
+            with verifier.open_sandbox(kata, HOST) as box:  # a student that does nothing at all
+                self.assertEqual(list(box.before.values())[0]["exit"], 0)  # run before any student call
+                self.assertEqual(sum(box.kinds.values()), 0)
+                noop = box.finish(rollout)
+            with verifier.open_sandbox(kata, HOST) as box:
+                box("Edit", add_sub)
+                added = box.finish(rollout)
+            with verifier.open_sandbox(kata, HOST) as box:
+                box("Edit", {"file_path": "calc.py", "old_string": "a + b", "new_string": "a * b"})
+                box.before.clear()  # the starting outcomes are filled in again from a clean copy
+                broken = box.finish(rollout)
+        self.assertIsNone(noop["passed"])
+        self.assertEqual(noop["reason"], "the student changed no file; left to the judge")
+        self.assertEqual(noop["diff"], {"files": 0, "insertions": 0, "deletions": 0})
+        self.assertEqual((noop["checks"][-1]["passed"], noop["checks"][-1]["before"]), (True, True))
+        self.assertIsNone(added["passed"])
+        self.assertIn("already passed at the starting commit", added["reason"])
+        self.assertEqual(added["diff"]["files"], 1)
+        self.assertFalse(broken["passed"])
+        self.assertIn("(1 passed at the starting commit)", broken["reason"])
+        self.assertIn("exit 0 at the start, exit 1 now", broken["checks"][-1]["detail"])
+        failed = {"judge": "rules/v1", "rollout_id": "r1", "success": False, "score": 0.5, "reason": "x", "error": None}
+        for result in (noop, {**noop, "passed": True}):  # an empty diff never turns a failure into a success
+            self.assertEqual(shinpan.apply_verified({"r1": failed}, {"r1": result})["r1"], failed)
         self.assertRepoUntouched()
 
     def test_inferred_commit_is_marked(self):
@@ -705,6 +764,32 @@ class KumiteTests(RepoCase):
         rows, fixer, wrong = self.run_both(out_dir, HOST)  # same mode: resumed, nothing run
         self.assertEqual((len(fixer.requests), len(wrong.requests)), (0, 0))
         self.assertEqual(rows["mock:wrong"]["success_rate"], 0.0)
+        self.assertRepoUntouched()
+
+    def test_a_student_that_does_nothing_is_not_passed(self):
+        repo, commit = make_green_repo(self.tmp)
+        dojo = kumite.build_dojo([repo_kata("codex:g", repo, commit=commit, calls=green_calls(repo))],
+                                 max_kata=None)[CLAN]
+        out_dir = Path(self.tmp) / "noop"
+        with contextlib.redirect_stderr(io.StringIO()):
+            results = kumite.run_kumite(dojo, [student("mock:noop", Scripted({"text": NOOP}))], out_dir,
+                                        verifier_options=HOST, now="2026-12-10T10:00:00Z")
+        (result,) = verifier.load_verified(out_dir / verifier.VERIFIED_FILE).values()
+        self.assertIsNone(result["passed"])
+        self.assertEqual(result["diff"]["files"], 0)
+        self.assertEqual(results["students"][0]["success_rate"], 0.0)  # the rules judge's failure stands
+        verdicts = shinpan.load_verdicts(out_dir / shinpan.VERDICTS_FILE, shinpan.RuleJudge.id)
+        merged = shinpan.apply_verified(verdicts, {result["rollout_id"]: result})
+        self.assertFalse(merged[result["rollout_id"]]["success"])
+        self.assertNotIn("verified", merged[result["rollout_id"]])
+        # where the check fails at the start, doing nothing is a verifier failure
+        red = Path(self.tmp) / "noop-red"
+        with contextlib.redirect_stderr(io.StringIO()):
+            results = kumite.run_kumite(self.dojo(), [student("mock:noop", Scripted({"text": NOOP}))], red,
+                                        verifier_options=HOST, now="2026-12-10T10:00:00Z")
+        (result,) = verifier.load_verified(red / verifier.VERIFIED_FILE).values()
+        self.assertFalse(result["passed"])
+        self.assertEqual(results["students"][0]["success_rate"], 0.0)
         self.assertRepoUntouched()
 
     def test_a_kata_that_cannot_be_rebuilt_is_played_from_the_recording(self):

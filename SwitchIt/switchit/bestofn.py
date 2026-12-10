@@ -231,7 +231,13 @@ def _judge_model(judge) -> tuple:
 
 
 def _verified_ok(verified) -> bool:
-    return isinstance(verified, dict) and isinstance(verified.get("passed"), bool) and not verified.get("error")
+    """A verifier result that decides: this version, a true or false `passed`, no error, and not a pass
+    with an empty diff (a student that changed nothing is left to the rules judge)."""
+    if not (isinstance(verified, dict) and verified.get("verifier_version") == verifier.VERIFIER_VERSION
+            and isinstance(verified.get("passed"), bool) and not verified.get("error")):
+        return False
+    diff = verified.get("diff")
+    return not (verified["passed"] and isinstance(diff, dict) and not diff.get("files"))
 
 
 def _success(line: dict) -> bool:

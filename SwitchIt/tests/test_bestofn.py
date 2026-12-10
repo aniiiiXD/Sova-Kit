@@ -596,6 +596,120 @@ class VerifierTests(unittest.TestCase):
             self.assertEqual(report["manifest"]["bestofn"]["kata_won"], 4)
 
 
+GIT_ENV = {"GIT_AUTHOR_NAME": "Test Author", "GIT_AUTHOR_EMAIL": "author@example.invalid",
+           "GIT_COMMITTER_NAME": "Test Author", "GIT_COMMITTER_EMAIL": "author@example.invalid",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+CHECK = "python3 -m unittest -q test_calc"
+ADD_TEST = ("import unittest\nfrom calc import add\n\n\nclass AddTest(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+SUB_TEST = ADD_TEST.replace("from calc import add", "from calc import add, sub") + (
+    "\n    def test_sub(self):\n        self.assertEqual(sub(5, 3), 2)\n")
+SUB = "\n\ndef sub(a, b):\n    return a - b\n"
+ADD_SUB = {"path": "calc.py", "old": "a + b\n", "new": "a + b\n" + SUB}
+NOOP_REPLY = "All done, sub() is added."
+FIX_REPLY = "Added sub(); the tests pass."
+TRIES = {"noop": [{"text": NOOP_REPLY}],
+         "fix": [{"tool_calls": [{"name": "edit", "arguments": ADD_SUB}]},
+                 {"tool_calls": [{"name": "bash", "arguments": {"command": CHECK}}]}, {"text": FIX_REPLY}]}
+
+
+class Tries:
+    """A scripted student: attempt k of kata `ta` plays the script named in `plan[k]`."""
+
+    bounds_output = True
+
+    def __init__(self, plan):
+        self.scripts = {bestofn.attempt_seed(SEED, "ta", k): TRIES[name] for k, name in enumerate(plan)}
+
+    def replay(self, request, case=None):
+        turn = int(case["case_id"].rsplit(":", 1)[1])
+        script = self.scripts[request.get("seed")]
+        return {"text": "", "tool_calls": [], "error": None,
+                "usage": {"input_tokens": 1000, "output_tokens": 50, "basis": "recorded"},
+                **script[min(turn, len(script) - 1)]}
+
+
+class NoOpStudentTests(unittest.TestCase):
+    """The real Verifier sandbox, on this machine in a temp copy, over a made-up git repo."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, GIT_ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.tmp = holder.name
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True,
+                              env={**os.environ, **GIT_ENV, "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
+                                   "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z"}).stdout.strip()
+
+    def run_build(self, tests):
+        """Two tries at "add sub()": k=0 does nothing in one turn, k=1 adds it in three."""
+        repo = Path(self.tmp) / "proj"
+        repo.mkdir()
+        self.git(repo, "init", "-q", "-b", "main")
+        (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        (repo / "test_calc.py").write_text(tests, encoding="utf-8")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "calc")
+        row = kata("ta", "s1", "Add sub() to calc.py")
+        steps = [row["steps"][0], {**row["steps"][1], "timestamp": "2026-02-01T00:00:00Z"}]
+        for number, (name, arguments, result) in enumerate((("bash", {"command": CHECK}, "OK"),
+                                                            ("edit", ADD_SUB, "edited"),
+                                                            ("bash", {"command": CHECK}, "OK"))):
+            steps.append({"role": "assistant", "text": "", "model": "sensei-1",
+                          "tool_calls": [call(name, arguments, f"ta-{number}")]})
+            steps.append({"role": "tool", "text": result, "name": name, "tool_call_id": f"ta-{number}"})
+        steps.append({"role": "assistant", "text": FIX_REPLY, "model": "sensei-1", "tool_calls": []})
+        row.update(steps=steps, workspace={"cwd": str(repo), "branch": "main", "commit": self.git(repo, "rev-parse", "HEAD"),
+                                           "repo_url": None})
+        state = make_state(self.tmp, train=[row])
+        with contextlib.redirect_stderr(io.StringIO()):
+            report = bestofn.build(state, CLAN, student(Tries(["noop", "fix"])), n=2, judge="verifier",
+                                   verifier_options={"allow_host": True})
+        lines = {line["k"]: line for line in bestofn.read_attempts(folder_of(state) / bestofn.ATTEMPTS_FILE).values()}
+        examples = read_jsonl(dataset(state) / "train.jsonl") + read_jsonl(dataset(state) / "validation.jsonl")
+        self.assertEqual(self.git(repo, "status", "--porcelain"), "")
+        return report, lines, examples
+
+    def replies(self, examples):
+        return [m["content"] for row in examples for m in row["messages"] if m["role"] == "assistant"]
+
+    def test_a_check_green_at_the_start_does_not_pass_a_student_that_does_nothing(self):
+        report, lines, examples = self.run_build(ADD_TEST)
+        noop, fix = lines[0], lines[1]
+        self.assertTrue(noop["sandboxed"] and fix["sandboxed"])
+        self.assertEqual((noop["rollout"]["turns"], fix["rollout"]["turns"]), (1, 3))
+        self.assertIsNone(noop["verified"]["passed"])
+        self.assertEqual(noop["verified"]["diff"]["files"], 0)
+        self.assertIsNone(fix["verified"]["passed"])  # its check was green before it too: proves nothing
+        self.assertEqual((noop["judged_by"], fix["judged_by"]), ("rules/v1", "rules/v1"))
+        self.assertFalse(noop["verdict"]["success"])
+        self.assertEqual(report["manifest"]["bestofn"]["kata_won"], 1)
+        self.assertNotIn(NOOP_REPLY, self.replies(examples))
+        self.assertIn(FIX_REPLY, self.replies(examples))
+
+    def test_a_check_red_at_the_start_lets_the_verifier_decide(self):
+        report, lines, examples = self.run_build(SUB_TEST)
+        noop, fix = lines[0], lines[1]
+        self.assertFalse(noop["verified"]["passed"])
+        self.assertTrue(fix["verified"]["passed"], fix["verified"]["checks"])
+        self.assertEqual((noop["judged_by"], fix["judged_by"]), ("verifier", "verifier"))
+        self.assertEqual((noop["verdict"]["success"], fix["verdict"]["success"]), (False, True))
+        self.assertNotIn(NOOP_REPLY, self.replies(examples))
+        self.assertIn(FIX_REPLY, self.replies(examples))
+
+    def test_a_stale_or_empty_diff_pass_never_decides(self):
+        good = {"verifier_version": verifier.VERIFIER_VERSION, "passed": True, "error": None,
+                "diff": {"files": 1, "insertions": 3, "deletions": 0}}
+        self.assertTrue(bestofn._verified_ok(good))
+        self.assertTrue(bestofn._verified_ok({**good, "passed": False, "diff": {"files": 0}}))
+        self.assertFalse(bestofn._verified_ok({**good, "diff": {"files": 0, "insertions": 0, "deletions": 0}}))
+        self.assertFalse(bestofn._verified_ok({**good, "verifier_version": 1}))
+
+
 class CommandTests(unittest.TestCase):
     def test_sova_forge_bestofn_with_a_mock_student(self):
         with tempfile.TemporaryDirectory() as folder:
