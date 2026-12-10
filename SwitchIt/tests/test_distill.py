@@ -195,6 +195,24 @@ class DistillTests(unittest.TestCase):
         self.build(again, live=True, prices=PRICES, max_usd=1.0, max_tokens=1024)
         self.assertEqual(again.requests, [])
 
+    def test_providers_send_the_reply_limit(self):
+        from unittest import mock
+        from switchit import providers
+        request = {"messages": [{"role": "user", "content": "hi"}], "tools": [], "max_tokens": 321}
+        seen = []
+
+        def stop(*args, **kwargs):
+            seen.append(args[1] if len(args) > 1 else kwargs.get("payload"))
+            raise OSError("stop")
+
+        openai = providers.OpenAICompatibleAdapter(model="m", api_key="x", remote=True)
+        with mock.patch.object(openai, "_post", side_effect=lambda payload: stop(None, payload)):
+            openai.replay(request)
+        anthropic = providers.AnthropicAdapter(model="m", api_key="x", remote=True)
+        with mock.patch.object(providers, "post_json", side_effect=stop):
+            anthropic.replay(request)
+        self.assertEqual([payload["max_tokens"] for payload in seen], [321, 321])
+
     def test_cap_too_small_for_one_call_asks_nothing(self):
         adapter = Scripted()
         with self.assertRaisesRegex(ContractError, "unanswered"):

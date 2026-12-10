@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import math
 from pathlib import Path
 import shlex
 import sys
@@ -31,6 +32,7 @@ SPEND_FILE = "spend.json"
 DEFAULT_POINTS_PER_KATA = 8
 MAX_CONSECUTIVE_ERRORS = 5
 ERROR_LIMIT = 300
+PROVIDER_OVERHEAD_TOKENS = 200
 
 
 def distill_dir(state_dir, clan: str) -> Path:
@@ -121,9 +123,18 @@ def _clean(result) -> tuple:
     return text, calls, None
 
 
-def _ask(candidate: dict, context: list, tools: list, case_id: str):
+def _worst_input_tokens(context: list, tools: list) -> int:
+    """A deliberately high count for the prompt: characters / 2.5 plus the tool list, plus room for
+    the provider's own framing. Dearer than `forge.estimate_tokens`, so the cap errs on the safe side."""
+    size = sum(forge._chars(message) for message in context)
+    size += len(json.dumps(list(tools), ensure_ascii=False)) if tools else 0
+    return max(forge.estimate_tokens(context, tools), math.ceil(size / 2.5)) + PROVIDER_OVERHEAD_TOKENS
+
+
+def _ask(candidate: dict, context: list, tools: list, case_id: str, max_tokens: int):
     try:
-        return candidate["adapter"].replay({"messages": context, "tools": tools}, {"case_id": case_id})
+        return candidate["adapter"].replay({"messages": context, "tools": tools, "max_tokens": max_tokens},
+                                           {"case_id": case_id})
     except Exception as error:  # a provider failure is one unanswered point, not a dead run
         return {"error": f"{type(error).__name__}: {error}"}
 
@@ -253,15 +264,16 @@ def build(state_dir, clan: str, teacher: dict, max_usd: float = None, prices: di
             continue
         if stopped:
             continue
-        request = {"messages": point["context"], "tools": tools}
+        request = {"messages": point["context"], "tools": tools, "max_tokens": max_tokens}
         worst = None
         if live:
-            worst = bar_rules.cost_usd(forge.estimate_tokens(point["context"], tools), max_tokens, price)
+            worst = bar_rules.cost_usd(_worst_input_tokens(point["context"], tools), max_tokens, price)
             if spend["usd"] + worst > max_usd:
                 stopped = (f"the next call could cost up to ${worst:.4f} and ${spend['usd']:.4f} of the "
                            f"${max_usd} cap is spent")
                 continue
-        result = _ask(teacher, point["context"], tools, "d" + fingerprint([point["trajectory_id"], point["index"]])[:12])
+        result = _ask(teacher, point["context"], tools, "d" + fingerprint([point["trajectory_id"], point["index"]])[:12],
+                     max_tokens)
         asked_now += 1
         text, calls, error = _clean(result)
         used = trial._tokens(request, result if isinstance(result, dict) else {})
@@ -271,6 +283,9 @@ def build(state_dir, clan: str, teacher: dict, max_usd: float = None, prices: di
             spend["calls"] += 1
             spend["basis"] = _basis(spend["basis"], used["usage_basis"])
             atomic_write_json(spend_path, spend)
+            if not stopped and spend["usd"] > max_usd:
+                stopped = (f"the cap was exceeded by ${spend['usd'] - max_usd:.4f}: the call cost more than its "
+                           f"estimate (${spend['usd']:.4f} spent of a ${max_usd} cap)")
         if error:
             errors += 1
             streak += 1
