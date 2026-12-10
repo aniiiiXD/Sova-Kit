@@ -792,6 +792,7 @@ def _register_switchup_v1(subparsers, add_state_args) -> None:
     from .hideout import register as register_hideout; register_hideout(subparsers)  # noqa: E702
     kumite.register(subparsers, add_state_args)
     __import__("switchit.forge", fromlist=["register"]).register(subparsers, add_state_args)  # Forge
+    __import__("switchit.distill", fromlist=["register"]).register(subparsers, add_state_args)
 
 
 def build_parser() -> argparse.ArgumentParser:

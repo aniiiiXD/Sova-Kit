@@ -507,7 +507,8 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
     root = root or kit_root()
     prepare = load_prepare(root)
     prepare_path = root / "SwitchUp" / "LoRA-Route" / "prepare.py"
-    dataset_dir = Path(dataset_dir) if dataset_dir else forge_dir(state_dir, clan) / "dataset"
+    dataset_dir = Path(dataset_dir) if dataset_dir else (
+        forge_dir(state_dir, clan) / ("distill/dataset" if method == "distill" else "dataset"))
     job = job_name or _job_name(clan, method)
     data_root = kit_data_dir(root)
     launch = (data_root / "runs" / "sagemaker" / job / "launch.sh") if data_root else None
@@ -516,6 +517,12 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
             "launched": False,
             "approval": "Nothing was launched and no AWS API was called. Running launch.sh starts billable "
                         "SageMaker time: approve the exact command, instance, duration cap and cost first."}
+    if method == "distill" and not (dataset_dir / "manifest.json").is_file():
+        plan.update(runnable=False, instance=prepare.INSTANCE, rate_usd_per_hour=prepare.RATE,
+                    requires=["run 'sova forge distill' first"],
+                    note="No teacher data yet: 'sova forge distill' asks a teacher model at your decision points "
+                         "and builds the dataset this plan stages.")
+        return plan
     if method == "deepdream":
         hours = prepare.RUNTIME_SECONDS / 3600
         plan.update(runnable=False, instance=prepare.INSTANCE, rate_usd_per_hour=prepare.RATE,
@@ -556,20 +563,13 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
                          "case by case; it passes only when the low end of the 95% range of the score gain is "
                          "above zero. Then duel the served disciple against the sensei under the belt.")
         return plan
-    instance, rate = DISTILL_INSTANCE
-    total = SETUP_SECONDS + DISTILL_COMPUTE_FACTOR * seconds["training"] + seconds["paired_replay"]
-    plan.update(runnable=False, training_method="token-level distillation (GKD-style), not built",
-                instance=instance, rate_usd_per_hour=rate,
-                estimate_seconds={**seconds, "training": DISTILL_COMPUTE_FACTOR * seconds["training"],
-                                  "total": total},
-                expected_cost_usd=round(rate * total / 3600, 3),
-                closest_runnable={"method": "sft", "command": sft_command},
-                requires=["an open-weights sensei whose token probabilities the job can read "
-                          "(API models return at most a few top log-probabilities)",
-                          "a Retraining/forge_distill.py the worker dispatches to"],
-                note="Your kata were written by your sensei, so 'sft' on them already is sequence-level "
-                     "distillation from it. Token-level distillation needs the sensei's full distributions.")
-    return plan
+    # distill: SFT on the teacher's answers, staged and gated exactly like sft
+    require(manifest.get("method") == "distill",
+            f"{dataset_dir} is not teacher data; build it with 'sova forge distill'")
+    staged = build_plan(state_dir, clan, "sft", dataset_dir=dataset_dir, job_name=job, root=root)
+    staged.update(method="distill", teacher=manifest["distill"]["teacher"],
+                  data_spend_usd=manifest["spend"]["usd"])
+    return staged
 
 
 # ---------------------------------------------------------------------------
