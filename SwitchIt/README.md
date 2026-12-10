@@ -185,6 +185,19 @@ sova forge plan --clan CLAN --method sft         # exact command, machine, durat
 
 `forge plan --method sft` gives the command that stages the run through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`). It trains a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct on one `ml.g5.xlarge`, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. `distill` and `deepdream` plans say what they still need. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
 
+#### Labeling rollouts
+
+A judge is only trusted once it agrees with you, and that needs your yes or no on real rollouts. `sova shinpan label` shows one stored rollout at a time as a short card: the opening request, what the recorded session did, how the student's run ended, its final reply, its off-script calls (destructive ones flagged) and, if one is stored, the judge's verdict. Press `y` (finished the task), `n` (did not), `s` (skip), `q` (quit) or `?`. Every answer is saved at once, so quitting loses nothing, and a rollout you labelled is never shown again. Skips are asked again next time. It never runs a judge or a student.
+
+```sh
+sova shinpan label --blind [--clan CLAN] [--limit 30]      # labels go to <state-dir>/shinpan/labels.jsonl
+sova shinpan label --export rollouts.csv                   # label in a spreadsheet instead (fill the label column)
+sova shinpan label --import rollouts.csv [--overwrite]     # read it back; a changed label needs --overwrite
+sova shinpan calibrate --labels <state-dir>/shinpan/labels.jsonl
+```
+
+Use `--blind` for calibration labels: it hides the student and the verdict, because seeing the verdict pulls your answer toward it. Rollouts that stopped on a provider error are skipped, and the order is mixed across students (`--seed` changes it). Calibration needs at least 20 labels with some no's among them. An import that has any unknown rollout id or bad value changes nothing and names the rows; cells that start with `=`, `+`, `-` or `@` are written with a leading `'` so a spreadsheet will not run them.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
