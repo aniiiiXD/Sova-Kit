@@ -185,6 +185,20 @@ sova forge plan --clan CLAN --method sft         # exact command, machine, durat
 
 `forge plan --method sft` gives the command that stages the run through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`). It trains a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct on one `ml.g5.xlarge`, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. `distill` and `deepdream` plans say what they still need. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
 
+#### Verify: check a student's work for real
+
+Kumite answers tool calls from the recording. **Verify** rebuilds the repo a kata started from and runs the student's calls for real, in a throwaway copy.
+
+```sh
+sova verify coverage --check-local --infer-commit        # how many kata can be rebuilt here (counts only)
+sova kumite --student KIND:CHEAPER --verifier sandbox --image IMAGE    # run kata in a sandbox
+sova verify rollout --clan CLAN --image IMAGE            # check rollouts already stored
+```
+
+- **Starting state**: import now keeps each session's folder and branch (Claude Code, Codex) and commit (Codex). A kata can be rebuilt when that folder is a git repo on this machine and holds the commit. `--infer-commit` uses the branch's last commit before the session started, marked approximate. Everything else, including stores imported before this, is replay-only and judged as before.
+- **Sandbox**: the repo is copied with `git clone --local --no-checkout` into a temp folder and the commit checked out there. Your repo and working tree are only read. Read, write, edit and patch tools run inside the copy; paths that lead outside it are blocked. Shell commands run in docker with no network, CPU, memory and process caps and a timeout, in an image you name (nothing is pulled). Without docker they are refused unless you pass `--allow-host`, which warns on every run. `rm -rf`, sudo, git push, `curl | sh` and writes outside the copy are never run. Other tools get an "unsupported" answer.
+- **Checks**: the test and build commands the recorded kata ran (pytest, unittest, npm/yarn test, cargo, go, make, tox; up to 5) must all pass after the student's edits, and nothing destructive may have been tried. Results go to `kumite/<clan>/verified.jsonl` with a diff summary. When the kata ran no such command the answer is left to the judge; otherwise it replaces the judge's verdict, with a reason starting `verifier:`.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
