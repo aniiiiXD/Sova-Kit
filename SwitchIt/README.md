@@ -199,6 +199,23 @@ sova verify rollout --clan CLAN --image IMAGE            # check rollouts alread
 - **Sandbox**: the repo is copied (`git clone --no-hardlinks`, so no file is shared with yours) into a temp folder and the commit checked out there. Your repo and working tree are only read. A second, bare copy stays outside the student's folder for the diff. Read, write, edit and patch tools run inside the copy; paths that lead outside it are blocked. Shell commands run in docker with no network, CPU, memory and process caps and a timeout, in an image you name (nothing is pulled); only the student's copy is mounted. Without docker they are refused unless you pass `--allow-host`, which warns on every run. `rm -rf`, sudo, git push, `curl | sh`, writes outside the copy and `cd` out of it are never run. Other tools get an "unsupported" answer. If the copy cannot be made, the kata is played from the recording and its result is an error.
 - **Checks**: the test and build commands the recorded kata ran (pytest, `python -m pytest`/`unittest`, npm/pnpm/yarn test, cargo, go, make with no target or test/check/build/all, tox; up to 5) must all pass after the student's edits, and nothing destructive may have been tried. Only that part of a recorded command runs: `pytest && git push` runs `pytest`, and `pip install pytest` or `grep pytest` is not a check. Results go to `kumite/<clan>/verified.jsonl` with a diff summary, taken with locked-down git so nothing the student writes into the copy's `.git` runs. When the kata ran no such command the answer is left to the judge; otherwise it replaces the judge's verdict, with a reason starting `verifier:`.
 
+#### Best-of-N: learn from the student's own best tries
+
+The student tries each of a clan's train kata several times. A judge picks the attempts that finished the job, and the best one per kata becomes a training example. Each failed try of the same kata is kept as a pair against the winner, for preference training later.
+
+```sh
+sova forge bestofn --clan CLAN --student KIND:MODEL --n 4 --prices prices.json --max-usd 5 --remote
+sova forge bestofn --clan CLAN --student KIND:MODEL --judge verifier --image IMAGE ...   # check attempts for real where the repo can be rebuilt
+sova forge plan --clan CLAN --method sft --dataset STATE/forge/CLAN/bestofn/dataset
+```
+
+- **Only train kata.** Every train kata of the clan is checked against the sealed kata and the drills first. If any shares a session, an opening request or a decision point, nothing is asked and nothing is written.
+- **Judges.** `rules` (default, offline), a model (`--judge fireworks:MODEL`, needs `--remote`), or `verifier`. With `verifier`, an attempt runs in a sandbox when the kata's repo can be rebuilt, and the checks decide. Otherwise the rules judge. Each attempt records who judged it.
+- **Clean winners only.** A winner must have run in the sandbox, or every tool call it made must have matched a recorded one, so no `[no recorded result for this call]` ends up in training. Ties go to the higher score, then fewer turns, then the earlier try. Identical tries count once.
+- **Pairs.** The winner and a failed try share their first messages. The pair is those messages, then the winner's next message (chosen) and the failed try's (rejected). They go in `pairs.jsonl` beside the examples, with the same token budget, scrubbing and split.
+- **Money.** A live student or judge needs a price and `--max-usd`. Before each live call the worst case is priced, and the run stops cleanly if it could go over. Every attempt is kept in `forge/<clan>/bestofn/attempts.jsonl`, so running again continues where it stopped and pays for nothing twice. `--fresh` starts over.
+- **Not yet wired:** the provider adapters do not pass `--temperature` or the per-attempt seed to live models yet. Live tries use the provider's default sampling until they do.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
