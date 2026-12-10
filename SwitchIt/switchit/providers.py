@@ -10,6 +10,8 @@ Adapter kinds:
 - ``openai``     — live OpenAI-compatible HTTP adapter (also local vLLM).
 - ``anthropic``  — live Anthropic Messages adapter.
 - ``bedrock``    — live Amazon Bedrock Converse adapter (requires boto3).
+- ``sagemaker``  — live adapter for a model you host on your own SageMaker
+  endpoint (``switchit.sagemaker_adapter``; SigV4 in the standard library).
 
 Remote safety rules:
 
@@ -491,18 +493,18 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             payload["tool_choice"] = "auto"
         started = time.monotonic()
         try:
-            body = post_json(
-                f"{self.base_url}/chat/completions",
-                payload,
-                headers=self._headers(),
-                timeout=self.timeout,
-            )
+            body = self._post(payload)
         except urllib.error.HTTPError as error:
             return self._error_result(error, started)
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             return self._error_result(error, started)
         latency_ms = int((time.monotonic() - started) * 1000)
         return self.parse_response(body, latency_ms)
+
+    def _post(self, payload: dict) -> dict:
+        """Send one chat payload and return the parsed JSON answer; a subclass may change how."""
+        return post_json(f"{self.base_url}/chat/completions", payload,
+                         headers=self._headers(), timeout=self.timeout)
 
     def _headers(self) -> dict:
         headers = {
@@ -843,7 +845,7 @@ ADAPTER_KINDS = {
     "bedrock": BedrockConverseAdapter,
 }
 
-LIVE_ADAPTERS = ("openai", "anthropic", "bedrock")
+LIVE_ADAPTERS = ("openai", "anthropic", "bedrock", "sagemaker")
 
 # ---------------------------------------------------------------------------
 # Provider presets — OpenAI-compatible endpoints with the details filled in,
@@ -977,9 +979,23 @@ def build_adapter(kind: str, config: dict | None = None, remote: bool = False) -
         kind = "openai"
         config = {**resolved, **{k: v for k, v in config.items() if v is not None}}
         config["kind"] = "openai"
+    if kind == "sagemaker":
+        from switchit.sagemaker_adapter import SageMakerAdapter  # lazy: it imports this module
+
+        return SageMakerAdapter(
+            model=config.get("model") or "",
+            region=config.get("region"),
+            base_url=config.get("base_url"),
+            timeout=config.get("timeout", DEFAULT_TIMEOUT_SECONDS),
+            remote=remote,
+            access_key_id=config.get("access_key_id"),
+            secret_access_key=config.get("secret_access_key"),
+            session_token=config.get("session_token"),
+            payload_model=config.get("payload_model"),
+        )
     if kind not in ADAPTER_KINDS:
         raise ProviderError(
-            f"Unknown adapter or preset {kind!r}; known kinds: {', '.join(sorted(ADAPTER_KINDS))}; "
+            f"Unknown adapter or preset {kind!r}; known kinds: {', '.join(sorted([*ADAPTER_KINDS, 'sagemaker']))}; "
             f"known presets: {', '.join(sorted(PROVIDER_PRESETS))}"
         )
     if kind == "recorded":
