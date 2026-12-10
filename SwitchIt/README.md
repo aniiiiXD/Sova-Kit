@@ -133,6 +133,30 @@ Nothing routes by itself: it takes a belt you approved, a duel that passed it an
 
 How good is it: [Grading](docs/testing-methodology.md) (`sova grading clans --planted`, `sova grading clans`, `sova grading retrain --base ... --candidate ...`) scores trajectory building, the split, clans and the classifier against a planted corpus, and gives a paired gate verdict for retraining results.
 
+#### Hideout: host your models
+
+A student does not have to live at someone else's API. **Hideout** plans a model on your own SageMaker endpoint, and the same `duel`, `belt` and `katana` rules then apply to it.
+
+```sh
+sova hideout plan --model Qwen/Qwen2.5-1.5B-Instruct --instance ml.g5.xlarge --name qwen-hideout \
+  --image ACCOUNT.dkr.ecr.REGION.amazonaws.com/IMAGE:TAG [--region us-east-1] [--env OPTION_MAX_MODEL_LEN=2048]
+                                                       # writes a bundle under runs/hideout/qwen-hideout; no AWS call
+HIDEOUT_APPROVED=yes bash .../runs/hideout/qwen-hideout/deploy.sh   # after you approve the commands and cost
+sova hideout status --name qwen-hideout                # prints the aws command that shows its state; does not run it
+sova duel --student sagemaker:qwen-hideout --sensei KIND:MODEL --prices prices.json --remote
+sova katana promote --clan CLAN                        # only if it earned the belt
+sova perch --strike                                    # that clan's calls are answered by your endpoint
+bash .../runs/hideout/qwen-hideout/teardown.sh         # billing stops when the endpoint is deleted
+```
+
+- **The bundle**: Model, EndpointConfig and Endpoint request JSON for an OpenAI-chat-compatible LMI or vLLM container, `deploy.sh`, `teardown.sh`, a README and a cost estimate. `deploy.sh` refuses unless `HIDEOUT_APPROVED=yes`, so creating billable resources is always your decision, made on the exact commands.
+- **`--image` is required** and never guessed; the error points to AWS's list of available images. `--env` refuses names that look like secrets (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`).
+- **Cost**: a small table of us-east-1 on-demand prices with its source, marked *check current AWS pricing*. An instance not in the table gets no estimate. The endpoint bills until it is deleted.
+- **`--adapter s3://.../model.tar.gz`** serves a LoRA adapter as an inference component on a base component, and `sagemaker:ENDPOINT/COMPONENT` names it. That wiring is **unverified against live AWS**; the generated README says so.
+- **`sagemaker:ENDPOINT`** calls `InvokeEndpoint` with an OpenAI chat body, signed with SigV4 in the standard library (checked against AWS's published examples). Keys come only from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, the region from `AWS_REGION`; they are never written down, and live use needs `--remote`.
+- **Strike**: a route to a `sagemaker:` student applies whichever provider the call arrived on, and Perch answers OpenAI chat calls from your endpoint, in the client's shape (JSON, or an event stream if it asked to stream). If the endpoint fails, or the call is not OpenAI chat, the call goes to the model the client asked for and the mission log says so. `--shadow` only logs.
+- **Not verified**: a real endpoint, the container image you choose, and the price table. No AWS call is made by anything in the kit's tests.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

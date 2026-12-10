@@ -788,6 +788,7 @@ def _register_switchup_v1(subparsers, add_state_args) -> None:
     _register_fledge(subparsers, add_state_args)
     _register_glide(subparsers, add_state_args)
     from .grading import register; register(subparsers, add_state_args)  # noqa: E702
+    from .hideout import register as register_hideout; register_hideout(subparsers)  # noqa: E702
 
 
 def build_parser() -> argparse.ArgumentParser:

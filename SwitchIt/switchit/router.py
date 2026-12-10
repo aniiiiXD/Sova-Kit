@@ -25,6 +25,7 @@ from .storage import atomic_write_json
 ROUTES_VERSION = 1
 REASONS = ("route", "no_route", "unsure", "same_model", "other_provider", "error")
 TRIAL_VERSION = 1
+HOSTED_PROVIDERS = ("sagemaker",)  # a route to a model you host applies on whichever provider the call arrived on
 _BAR_NUMBERS = ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases")
 
 
@@ -65,13 +66,15 @@ def choose(category, original_model: str, routes: dict, provider: str = None) ->
     """The model to use for a category and why; the first of five rules that applies.
 
     An unknown category (None, or one with no route) always keeps `original_model`. A route only
-    applies on the provider it was tried on, because v1 cannot translate a request between APIs."""
+    applies on the provider it was tried on, because v1 cannot translate a request between APIs; a route
+    to a model you host (`HOSTED_PROVIDERS`) is the exception, because Perch sends it OpenAI-shaped."""
     if category is None:
         return _kept(original_model, "unsure")
     route = ((routes or {}).get("routes") or {}).get(category)
     if not isinstance(route, dict) or not isinstance(route.get("model"), str) or not route["model"]:
         return _kept(original_model, "no_route")
-    if provider is not None and route.get("provider") is not None and route["provider"] != provider:
+    if (provider is not None and route.get("provider") is not None and route["provider"] != provider
+            and route["provider"] not in HOSTED_PROVIDERS):
         return _kept(original_model, "other_provider", route)
     if route["model"] == original_model:
         return _kept(original_model, "same_model", route)
@@ -229,10 +232,19 @@ class Router:
 
     def _decision(self, found: dict, chosen: dict, original_model) -> dict:
         model = chosen["model"]
-        return {"mode": self.mode, "category": found.get("category"), "confidence": found.get("confidence"),
-                "original_model": original_model, "chosen_model": model,
-                "send_model": model if self.mode == "live" else original_model,
-                "reason": chosen["reason"], "detail": found.get("reason")}
+        decision = {"mode": self.mode, "category": found.get("category"), "confidence": found.get("confidence"),
+                    "original_model": original_model, "chosen_model": model,
+                    "send_model": model if self.mode == "live" else original_model,
+                    "reason": chosen["reason"], "detail": found.get("reason")}
+        hosted = (chosen.get("route") or {}).get("provider")
+        if chosen["reason"] == "route" and hosted in HOSTED_PROVIDERS:
+            decision["hosted"] = hosted  # Perch calls this endpoint itself instead of changing the model name
+        return decision
+
+    def note_fallback(self, decision: dict, provider, trace_id, detail: str) -> None:
+        """Log that a hosted route failed and the call went to the model the client asked for."""
+        failed = {**decision, "chosen_model": decision["original_model"], "reason": "error"}
+        self._write_log(failed, detail, provider, trace_id)
 
     def decide(self, messages: list, original_model: str, provider: str = None, trace_id: str = None) -> dict:
         """Classify, choose, log, and return the decision; any failure keeps the original model."""

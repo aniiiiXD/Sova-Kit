@@ -34,7 +34,7 @@ from switchit.contracts import ContractError, require, version
 from switchit.storage import atomic_write_json
 
 TRIAL_VERSION = 1
-LIVE_KINDS = ("openai", "anthropic", "bedrock")
+LIVE_KINDS = ("openai", "anthropic", "bedrock", "sagemaker")
 DEFAULT_MOCK_MODE = "mirror"
 TEXT_LIMIT = 600
 ERROR_LIMIT = 300
@@ -114,7 +114,7 @@ def build_candidate(spec: str, remote: bool = False, timeout: int = None, base_u
     if base_url and kind != "mock":
         config["base_url"] = base_url
     secret = {}
-    if kind != "mock" and kind != "bedrock":
+    if kind not in ("mock", "bedrock", "sagemaker"):  # these read their own credentials
         secret["api_key"] = _env_key(kind)
     if kind in providers.PROVIDER_PRESETS and not providers.PROVIDER_PRESETS[kind]["key_envs"]:
         secret["api_key_required"] = False
