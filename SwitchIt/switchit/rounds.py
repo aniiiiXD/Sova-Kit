@@ -112,7 +112,7 @@ def load_round(state_dir, round_id: str) -> tuple:
 
 
 # ---------------------------------------------------------------------------
-# round new
+# new_round
 # ---------------------------------------------------------------------------
 
 
@@ -228,7 +228,7 @@ def new_round(state_dir, clan: str, method: str, dataset=None, after: str = None
 
 
 # ---------------------------------------------------------------------------
-# round results
+# round_results
 # ---------------------------------------------------------------------------
 
 
@@ -515,7 +515,7 @@ def record_results(state_dir, round_id: str, base: dict, candidate: dict, *, mod
 
 
 # ---------------------------------------------------------------------------
-# round list
+# list_rounds
 # ---------------------------------------------------------------------------
 
 
@@ -548,7 +548,7 @@ def list_rounds(state_dir, clan: str = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# round evaluate: the round's drills against a served model, anywhere
+# evaluate: the round's drills against a served model, anywhere
 # ---------------------------------------------------------------------------
 
 EVALUATE_DIR = "evaluate"
@@ -630,7 +630,7 @@ def _score(adapter, drills: dict, case: dict) -> tuple:
 
 def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None, base_results=None,
              remote: bool = False, max_usd: float = None, prices: dict = None, timeout=None,
-             max_cases: int = None) -> dict:
+             max_cases: int = None, stop_check=None) -> dict:
     """Replay the round's drills against a served model at a registered endpoint, scored as the reference
     runner's gate scores them, and write candidate.json (and base.json and replay.json when a base is given).
 
@@ -662,6 +662,8 @@ def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None,
     if max_cases and max_cases < len(drills["cases"]):
         stopped = f"max_cases={max_cases}: the first {max_cases} of {len(drills['cases'])} drills"
     for case in cases:
+        if stop_check is not None:  # raises to stop; nothing of this evaluation is written
+            stop_check()
         if not _fits(drills, case):  # as the worker: skipped on both sides, never sent
             skipped.append(str(case["case_id"]))
             continue

@@ -234,14 +234,16 @@ class LLMJudge:
         return _verdict(self.id, rollout, answer["success"], answer["score"], answer["reason"])
 
 
-def build_judge(spec: str = RULES_JUDGE, remote: bool = False, timeout: int = None, base_url: str = None):
-    """`rules` for the offline judge, else a provider spec (`fireworks`, `fireworks:MODEL`, `mock:...`)
-    for an LLM judge; live providers are refused without `remote`, as in a duel."""
+def build_judge(spec: str = RULES_JUDGE, remote: bool = False, timeout: int = None, base_url: str = None,
+                state_dir=None):
+    """`rules` for the offline judge, else a provider spec (`fireworks`, `fireworks:MODEL`, `endpoint:NAME`,
+    `mock:...`) for an LLM judge; live providers are refused without `remote`, as in a duel. `endpoint:NAME`
+    is looked up in `state_dir`'s endpoints.json."""
     spec = (spec or RULES_JUDGE).strip()
     if spec == RULES_JUDGE:
         return RuleJudge()
     from switchit import trial  # the candidate parser and key handling are shared with duels
-    candidate = trial.build_candidate(spec, remote=remote, timeout=timeout, base_url=base_url)
+    candidate = trial.build_candidate(spec, remote=remote, timeout=timeout, base_url=base_url, state_dir=state_dir)
     judge_id = f"llm:{candidate['provider']}:{candidate['model']}/r{RUBRIC_VERSION}"
     return LLMJudge(candidate["adapter"], judge_id, remote=candidate["provider"] != "mock")
 
@@ -424,15 +426,3 @@ def is_calibrated(state_dir, judge_id: str) -> bool:
     return entry.get("calibrated") is True
 
 
-def format_calibration(report: dict) -> list:
-    def number(value):
-        return "-" if value is None else f"{value:.4f}"
-    state = "calibrated" if report["calibrated"] else "NOT calibrated"
-    lines = [f"Shinpan {report['judge']}: {state}",
-             f"  labels {report['labels']} (yes {report['human_yes']}, no {report['human_no']},"
-             f" not found {report['unmatched']})",
-             f"  agreement {number(report['agreement'])}  false-pass {number(report['false_pass'])}"
-             f"  false-fail {number(report['false_fail'])}"]
-    if not report["calibrated"]:
-        lines.append(f"  needs at least {MIN_LABELS} labels with some no's, and false-pass <= {MAX_FALSE_PASS}")
-    return lines

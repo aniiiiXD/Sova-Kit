@@ -550,6 +550,23 @@ class ApiTests(RoundTestCase):
             api.round_results(round_id, **options)
         self.assertIn("cannot be given digests for train_digests", str(stopped.exception))
 
+    def test_results_refuse_a_misspelled_mode_or_a_bad_gate_number(self):
+        forge.build_dataset(self.state, CLAN)
+        round_id = self.new("sft")["round"]["round_id"]
+        base, candidate = write_results(self.folder, *results())
+        for options, words in ((dict(mode="Improve"), "mode must be one of improve, noninferior"),
+                               (dict(alpha="0.05"), "alpha must be a number"),
+                               (dict(margin=2), "margin must be"),
+                               (dict(pass_threshold="high"), "pass_threshold must be"),
+                               (dict(min_cases=1.5), "min_cases must be a whole number")):
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(ContractError, words):
+                    api.round_results(round_id, state_dir=self.state, base=base, candidate=candidate, **options)
+        folder = rounds.rounds_dir(self.state) / round_id
+        self.assertFalse((folder / "gate.json").exists())  # nothing recorded for a refused call
+        kept = api.round_results(round_id, state_dir=self.state, base=base, candidate=candidate, mode="improve")
+        self.assertIs(kept["passed"], True, kept["gate"])
+
     def test_results_need_one_form_of_input_and_a_known_round(self):
         forge.build_dataset(self.state, CLAN)
         round_id = self.new("sft")["round"]["round_id"]
@@ -574,7 +591,7 @@ class ApiTests(RoundTestCase):
         self.assertIn("no round 'r077-x-sft'", str(stopped.exception))
         with self.assertRaises(ContractError) as stopped:
             api.round_results(round_id, state_dir=self.state, replay=str(self.folder / "missing.json"))
-        self.assertIn("round results:", str(stopped.exception))
+        self.assertIn("round_results:", str(stopped.exception))
         self.assertEqual(rounds.load_round(self.state, round_id)[1]["status"], "planned")
 
     def test_list_with_no_rounds_is_empty(self):

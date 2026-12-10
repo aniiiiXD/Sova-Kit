@@ -225,7 +225,8 @@ def ensure_replay_budget(project, timeout, max_model_calls, max_tokens):
     return count
 
 
-def verify(workspace, name, round_id, *, allow_live=False, timeout=45, max_model_calls=80, max_tokens=None):
+def verify(workspace, name, round_id, *, allow_live=False, timeout=45, max_model_calls=80, max_tokens=None,
+           stop_check=None):
     project, record = workspace.project(name), workspace.round(name, round_id)
     _check_pins(project, record)
     require(record['status'] == 'proposed', 'submit a proposal before verifying')
@@ -233,7 +234,11 @@ def verify(workspace, name, round_id, *, allow_live=False, timeout=45, max_model
     spec, suite = project['workflow'], project['suite']
     adapter = model_adapter(project['connection'], allow_live=allow_live, timeout=timeout)
     registry = RuntimeRegistry()
-    registry.register('provider', lambda recipe, case: ProviderRuntime(adapter, case))
+    def runtime(recipe, case):
+        if stop_check is not None:  # raises to stop before the next case; the round becomes verification_failed
+            stop_check()
+        return ProviderRuntime(adapter, case)
+    registry.register('provider', runtime)
     _, record = workspace.transition(name, round_id, 'proposed', 'verifying', fresh=True,
                                      budget={'max_model_calls': max_model_calls, 'seconds_per_case': timeout,
                                              'tokens_per_case': max_tokens})
@@ -258,14 +263,14 @@ def activate(workspace, name, round_id, *, expected_generation):
 
 
 def run_round(workspace, name, *, optimizer, allow_live=False, timeout=45,
-              max_model_calls=80, max_tokens=None, evidence_limit=20, activate_verified=False):
+              max_model_calls=80, max_tokens=None, evidence_limit=20, activate_verified=False, stop_check=None):
     """Propose and verify one bounded revision against the project's pinned suite."""
     require(allow_live, 'authorize the replay and any optimizer connection with allow_live=True')
     ensure_replay_budget(workspace.project(name), timeout, max_model_calls, max_tokens)
     record = workspace.prepare_round(name, evidence_limit)
     propose(workspace, name, record['id'], optimizer=optimizer, allow_live=True, timeout=timeout)
     record = verify(workspace, name, record['id'], allow_live=True, timeout=timeout,
-                    max_model_calls=max_model_calls, max_tokens=max_tokens)
+                    max_model_calls=max_model_calls, max_tokens=max_tokens, stop_check=stop_check)
     if record['status'] == 'verified' and activate_verified:
         activate(workspace, name, record['id'], expected_generation=record['generation'])
         return workspace.round(name, record['id'])

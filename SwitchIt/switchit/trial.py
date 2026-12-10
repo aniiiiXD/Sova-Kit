@@ -463,39 +463,3 @@ def load_results(path) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _number(value, places: int) -> str:
-    return "-" if value is None else f"{value:.{places}f}"
-
-
-def _verdict(row: dict) -> str:
-    if row.get("reference"):
-        return "sensei (the ceiling)"
-    if row.get("passed") is None:
-        return "-"
-    return "pass" if row["passed"] else f"fail ({', '.join(row.get('reasons') or [])})"
-
-
-def _closing_line(results: dict) -> str:
-    if results.get("bar") is None:
-        return "pick: none (no bar given for this category)"
-    if results.get("pick"):
-        return f"pick: {results['pick']}"
-    return "pick: none (no candidate passed the bar)"
-
-
-def format_table(results: dict) -> list:
-    """Printable lines: a header, one line per candidate, and a last line naming the pick."""
-    rows = results.get("candidates") or []
-    width = max([len("candidate")] + [len(str(row.get("candidate"))) for row in rows])
-    header = (f"{'candidate':<{width}}  {'cases':>5}  {'score':>6}  {'low':>6}  {'gap':>6}  {'same':>6}  "
-              f"{'tool':>6}  {'text':>6}  {'$/case':>10}  {'ratio':>6}  bar")
-    lines = [header]
-    for row in rows:
-        lines.append(
-            f"{str(row.get('candidate')):<{width}}  {row.get('cases', 0):>5}  {_number(row.get('score'), 4):>6}  "
-            f"{_number(row.get('score_low'), 4):>6}  {_number(row.get('gap'), 4):>6}  "
-            f"{_number(row.get('same_action_rate'), 4):>6}  "
-            f"{_number(row.get('tool_score'), 4):>6}  {_number(row.get('text_score'), 4):>6}  "
-            f"{_number(row.get('cost_usd'), 6):>10}  {_number(row.get('cost_ratio'), 4):>6}  {_verdict(row)}")
-    lines.append(_closing_line(results))
-    return lines

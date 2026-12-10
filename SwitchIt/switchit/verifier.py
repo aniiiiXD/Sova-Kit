@@ -262,28 +262,6 @@ def coverage(rows, categories: dict = None, only=None, check_local: bool = False
             "inferred": bool(infer), "rows": rows_out, "total": total}
 
 
-def format_coverage(report: dict) -> list:
-    heads = (("kata", "kata"), ("with_cwd", "cwd"), ("with_branch", "branch"), ("recorded_commit", "commit"),
-             ("repo_present", "repo"), ("commit_present", "in-repo"), ("rebuildable_recorded", "rebuild"),
-             ("rebuildable_inferred", "rebuild~"), ("replay_only", "replay-only"))
-    rows = report["rows"] + [{"clan": "total", "agent": "", **report["total"]}]
-    clan_width = max([4] + [len(str(row["clan"])) for row in rows])
-    agent_width = max([5] + [len(str(row["agent"])) for row in rows])
-
-    def cell(value, width):
-        return f"{'-' if value is None else value:>{width}}"
-
-    lines = [f"{'clan':<{clan_width}}  {'agent':<{agent_width}}  " + "  ".join(f"{h:>{max(len(h), 4)}}" for _, h in heads)]
-    for row in rows:
-        lines.append(f"{str(row['clan']):<{clan_width}}  {str(row['agent']):<{agent_width}}  "
-                     + "  ".join(cell(row[field], max(len(h), 4)) for field, h in heads))
-    if not report["checked_local"]:
-        lines.append("Not checked against the repos on this machine: 'rebuild' trusts recorded commits. Pass check_local=True.")
-    if report["inferred"]:
-        lines.append("rebuild~: commit inferred from the branch and the session's start time (approximate).")
-    return lines
-
-
 # ---------------------------------------------------------------------------
 # Sandbox options
 # ---------------------------------------------------------------------------
@@ -1243,6 +1221,3 @@ def tally(results) -> dict:
     return {name: counts[name] for name in ("passed", "failed", "to_judge", "replay_only", "errors")}
 
 
-def format_tally(counts: dict) -> str:
-    return (f"passed {counts['passed']}, failed {counts['failed']}, left to the judge {counts['to_judge']}, "
-            f"replay-only {counts['replay_only']}, errors {counts['errors']}")

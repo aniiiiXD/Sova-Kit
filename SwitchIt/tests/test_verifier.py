@@ -320,7 +320,6 @@ class CoverageTests(RepoCase):
         holdout = api.verify_coverage(state_dir=state, split="holdout")
         self.assertEqual(holdout["total"]["kata"], 3)
         self.assertFalse(holdout["checked_local"])
-        self.assertIn("Pass check_local=True.", verifier.format_coverage(holdout)[-1])
         with self.assertRaises(ContractError):
             api.verify_coverage(state_dir=state, split="neither")
         with self.assertRaises(api.NotReadyError):
@@ -832,7 +831,6 @@ class KumiteTests(RepoCase):
         self.assertEqual((row["decided_by"], row["judge_calibrated"], row["verifier_calibrated"]),
                          ({"judge": 0, "verifier": 1}, True, False))
         self.assertEqual((row["passed"], row["reasons"]), (False, ["verifier_not_calibrated"]))
-        self.assertIn("verifier: decided 1 verdict(s) (NOT calibrated", "\n".join(kumite.format_table(results)))
         with contextlib.redirect_stderr(io.StringIO()):  # resumed: nothing runs again, only the verdict changes
             results = kumite.run_kumite(self.dojo(), [student("mock:fixer", fixer)], out_dir, rule=rule,
                                         calibrated=False, verifier_calibrated=True, verifier_options=HOST)
@@ -911,7 +909,7 @@ class KumiteTests(RepoCase):
         self.assertEqual(len(found["results"]), 2)
         self.assertEqual((found["tally"]["passed"], found["tally"]["failed"]), (1, 1))
         self.assertEqual(found["verified_file"], str(out_dir / verifier.VERIFIED_FILE))
-        self.assertEqual(found["notes"], [])
+        self.assertEqual(found["notes"], [verifier.HOST_WARNING])  # in the result, not only in the log
         self.assertNotIn(self.repo, json.dumps(found["tally"]))
         again = api.verify_rollouts(CLAN, state_dir=state, sandbox={"allow_host": True}, candidates=["mock:fixer"])
         self.assertEqual(len(again["results"]), 1)

@@ -236,7 +236,6 @@ class ReferenceTests(TrialCase):
         self.assertEqual((mirror["gap"], mirror["gap_high"]), (0.0, 0.0))
         self.assertTrue(mirror["passed"])
         self.assertEqual(results["pick"], "mock:mirror")
-        self.assertIn("sensei (the ceiling)", trial.format_table(results)[1])
 
     def test_a_candidate_far_below_the_reference_fails_on_the_gap(self):
         results = self.run_trial(candidates=[self.reference(), mock("mock:echo", "echo")],
@@ -488,23 +487,21 @@ class ResultsFileTests(TrialCase):
         with self.assertRaises(ContractError):
             trial.load_results(Path(self._tmp.name) / "missing.json")
 
-    def test_format_table_names_the_pick(self):
+    def test_the_results_name_the_pick(self):
         results = self.run_trial(candidates=[mock("mock:mirror", "mirror"), mock("mock:echo", "echo")],
                                  rule=rule(min_score=0.8))
-        lines = trial.format_table(results)
-        self.assertEqual(len(lines), 4)
-        self.assertIn("candidate", lines[0])
-        self.assertIn("score", lines[0])
-        self.assertTrue(lines[1].startswith("mock:mirror") and lines[1].endswith("pass"))
-        self.assertIn("fail (score_below_bar)", lines[2])
-        self.assertEqual(lines[-1], "pick: mock:mirror")
+        mirror, echo = results["candidates"]
+        self.assertEqual((mirror["candidate"], mirror["passed"]), ("mock:mirror", True))
+        self.assertEqual((echo["passed"], echo["reasons"]), (False, ["score_below_bar"]))
+        self.assertEqual(results["pick"], "mock:mirror")
 
-    def test_format_table_without_bar_or_pass(self):
-        lines = trial.format_table(self.run_trial())
-        self.assertTrue(lines[1].endswith("-"))
-        self.assertIn("no bar", lines[-1])
+    def test_the_results_without_bar_or_pass(self):
+        unjudged = self.run_trial()
+        self.assertIsNone(unjudged["pick"])
+        self.assertTrue(all(row["passed"] is None for row in unjudged["candidates"]))
         failing = self.run_trial(candidates=[mock("mock:echo", "echo")], rule=rule(min_score=0.99))
-        self.assertIn("no candidate passed", trial.format_table(failing)[-1])
+        self.assertIsNone(failing["pick"])
+        self.assertFalse(failing["candidates"][0]["passed"])
 
 
 if __name__ == "__main__":

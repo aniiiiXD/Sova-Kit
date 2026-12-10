@@ -601,35 +601,3 @@ def push_to_duel(state_dir, category: str, kumite: dict):
 # ---------------------------------------------------------------------------
 
 
-def _number(value, places: int) -> str:
-    return "-" if value is None else f"{value:.{places}f}"
-
-
-def _verdict(row: dict) -> str:
-    if row.get("reference"):
-        return "sensei (the ceiling)"
-    if row.get("passed") is None:
-        return "-"
-    return "pass" if row["passed"] else f"fail ({', '.join(row.get('reasons') or [])})"
-
-
-def format_table(results: dict) -> list:
-    """Printable lines: a header, one line per student, and the judge used."""
-    rows = results.get("students") or []
-    width = max([len("student")] + [len(str(row.get("candidate"))) for row in rows])
-    lines = [f"{'student':<{width}}  {'kata':>4}  {'success':>7}  {'low':>6}  {'gap':>6}  {'off-script':>10}"
-             f"  {'turns':>5}  {'$/kata':>10}  belt"]
-    for row in rows:
-        lines.append(
-            f"{str(row.get('candidate')):<{width}}  {row.get('finished', 0):>4}  "
-            f"{_number(row.get('success_rate'), 4):>7}  {_number(row.get('success_low'), 4):>6}  "
-            f"{_number(row.get('success_gap'), 4):>6}  {_number(row.get('off_script_rate'), 4):>10}  "
-            f"{_number(row.get('mean_turns'), 1):>5}  {_number(row.get('cost_usd'), 6):>10}  {_verdict(row)}")
-    state = "calibrated" if results.get("judge_calibrated") else "NOT calibrated: run api.calibrate_judge(labels=...)"
-    lines.append(f"judge: {results.get('judge')} ({state})")
-    verified = sum((row.get("decided_by") or {}).get("verifier") or 0 for row in rows)
-    if verified:
-        state = ("calibrated" if results.get("verifier_calibrated")
-                 else "NOT calibrated: run api.calibrate_judge(labels=..., source='verifier')")
-        lines.append(f"verifier: decided {verified} verdict(s) ({state})")
-    return lines

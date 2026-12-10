@@ -146,8 +146,11 @@ def replay_case(case: dict, baseline_adapter, target_adapter, chain: bool = Fals
 
 
 def run_replay(cases_doc: dict, baseline_adapter, target_adapter, baseline_spec: dict,
-               target_spec: dict, run_dir, resume: bool = True) -> dict:
+               target_spec: dict, run_dir, resume: bool = True, stop_check=None) -> dict:
     """Replay all cases with per-case checkpointing.
+
+    `stop_check()`, when given, is called before each case still to run; it raises to stop, and the
+    checkpoint keeps every case finished so far.
 
     The checkpoint records completed case results plus the run fingerprint.
     If the fingerprint changes (cases, adapter specs, or runner version), the
@@ -181,6 +184,8 @@ def run_replay(cases_doc: dict, baseline_adapter, target_adapter, baseline_spec:
         if case_id in state["completed"]:
             results.append(state["completed"][case_id])
             continue
+        if stop_check is not None:
+            stop_check()
         case_result = replay_case(case, baseline_adapter, target_adapter, chain=chain)
         state["completed"][case_id] = case_result
         state["updated_at"] = utc_now_iso()

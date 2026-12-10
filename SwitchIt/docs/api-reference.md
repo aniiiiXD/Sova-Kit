@@ -18,6 +18,9 @@ from switchit import api
 - Nothing reaches the network or spends money unless the caller opts in: `remote=True` (or `live=True`
   for SwitchUp and the relay's routing), and spend caps such as `max_usd` where a call costs money.
   Keys come from the environment only; no function takes a credential.
+- Long calls (replays, comparisons, whole tasks, teacher data, best-of-N, evaluations, re-checks, the
+  Verifier, SwitchUp verification) take `should_stop`, a callable checked between cases; when it returns
+  True the call raises `Stopped`. Each docstring says what is kept, and most resume when called again.
 
 ## Errors
 
@@ -36,6 +39,13 @@ Raised for any provider-side failure, including configuration gaps.
 ### `RemoteDisabledError(ProviderError)`
 
 Raised when a live adapter is used without the explicit remote opt-in.
+
+### `Stopped(BaseException)`
+
+A long call stopped because its `should_stop()` returned True, between two cases.
+
+What finished before it is kept as that function says (most resume where they stopped when called again).
+It derives from BaseException, like KeyboardInterrupt, so no `except Exception` inside a step can swallow it.
 
 ## Capture and sort
 
@@ -119,7 +129,7 @@ Returns {"path", "cases"}.
 ### `replay_cases`
 
 ```python
-replay_cases(*, state_dir=None, target: str = mock, target_model=None, base_url=None, mock_mode: str = mirror, mock_text=None, timeout: int = 60, remote: bool = False, chain: bool = False, run_dir=None, fresh: bool = False) -> dict
+replay_cases(*, state_dir=None, target: str = mock, target_model=None, base_url=None, mock_mode: str = mirror, mock_text=None, timeout: int = 60, remote: bool = False, chain: bool = False, run_dir=None, fresh: bool = False, should_stop=None) -> dict
 ```
 
 Replay the cases in cases.json through the recorded history (baseline) and a target adapter.
@@ -131,6 +141,8 @@ target's tool proposals with recorded tool fixtures, so checks see the workflow'
 offline; no real business tool is run. Resumes from the run folder's checkpoint unless `fresh`.
 
 Returns {"results": path, "run_dir", "verdicts": {verdict: count}}.
+
+`should_stop()` is checked between cases: True raises `Stopped`; finished cases stay checkpointed, and the same call resumes.
 
 ### `write_report`
 
@@ -145,13 +157,15 @@ Returns {"html", "json", "verdicts", "prioritized_fixes"}.
 ### `run_pipeline`
 
 ```python
-run_pipeline(*, state_dir=None, demo: bool = False, agents=None, jsonl=(), otlp=(), langfuse=(), parquet=(), app_config=None, threshold: float = 0.34, max_cases: int = 24, target: str = mock, target_model=None, base_url=None, mock_mode: str = mirror, mock_text=None, timeout: int = 60, remote: bool = False, chain: bool = False, run_dir=None, fresh: bool = False) -> dict
+run_pipeline(*, state_dir=None, demo: bool = False, agents=None, jsonl=(), otlp=(), langfuse=(), parquet=(), app_config=None, threshold: float = 0.34, max_cases: int = 24, target: str = mock, target_model=None, base_url=None, mock_mode: str = mirror, mock_text=None, timeout: int = 60, remote: bool = False, chain: bool = False, run_dir=None, fresh: bool = False, should_stop=None) -> dict
 ```
 
 The whole replay check in one call: import, map, cases, replay, report. Offline unless `remote=True`.
 
 `run_pipeline(demo=True, state_dir="/tmp/switchit-demo")` is the offline smoke test on synthetic data.
 Returns {"import", "workflows", "cases", "replay", "report"}.
+
+`should_stop()` is checked between cases: True raises `Stopped`; passed to `replay_cases`.
 
 ## Tests and the bar
 
@@ -204,7 +218,7 @@ Returns {"path", "rules": {category: rule}}.
 ### `compare_models`
 
 ```python
-compare_models(candidates, *, state_dir=None, reference=None, categories=None, prices=None, remote: bool = False, fresh: bool = False, max_cases: int = None, timeout: int = None, base_url=None, progress=None) -> dict
+compare_models(candidates, *, state_dir=None, reference=None, categories=None, prices=None, remote: bool = False, fresh: bool = False, max_cases: int = None, timeout: int = None, base_url=None, progress=None, should_stop=None) -> dict
 ```
 
 Run candidate models on each kind's tests (one decision point each) and judge them against the bar.
@@ -218,10 +232,12 @@ Resumes earlier cases unless `fresh`. `progress(candidate_id, done, total)` is c
 Returns {"categories": {name: results}, "judged": bool, "notes": [...]}; each results dict has the
 rows per candidate, the verdicts and the `pick` (the cheapest that passed).
 
+`should_stop()` is checked between cases: True raises `Stopped`; finished cases stay stored, and the same call resumes.
+
 ### `run_whole_tasks`
 
 ```python
-run_whole_tasks(candidates, *, state_dir=None, reference=None, categories=None, judge: str = rules, prices=None, remote: bool = False, max_tasks: int = None, rejudge: bool = False, fresh: bool = False, holdout_path=None, seed: str = switchit, timeout: int = None, base_url=None, verifier: str = replay, sandbox=None, progress=None) -> dict
+run_whole_tasks(candidates, *, state_dir=None, reference=None, categories=None, judge: str = rules, prices=None, remote: bool = False, max_tasks: int = None, rejudge: bool = False, fresh: bool = False, holdout_path=None, seed: str = switchit, timeout: int = None, base_url=None, verifier: str = replay, sandbox=None, progress=None, should_stop=None) -> dict
 ```
 
 Candidates (and the reference) run whole held-out tasks; a judge decides whether each finished.
@@ -235,15 +251,18 @@ rollouts again and contacts no candidate. The numbers are carried into the compa
 
 Returns {"categories": {name: {"results", "results_file", "verifier", "pushed_to"}}, "notes": [...]}.
 
+`should_stop()` is checked between cases: True raises `Stopped`; finished rollouts stay stored, and the same call resumes.
+
 ### `judge_rollouts`
 
 ```python
-judge_rollouts(candidates, *, state_dir=None, reference=None, categories=None, judge: str = rules, remote: bool = False, timeout: int = None, holdout_path=None, seed: str = switchit, max_tasks: int = None) -> dict
+judge_rollouts(candidates, *, state_dir=None, reference=None, categories=None, judge: str = rules, prices=None, remote: bool = False, timeout: int = None, holdout_path=None, seed: str = switchit, max_tasks: int = None) -> dict
 ```
 
 Judge the stored whole-task rollouts again (e.g. with a new `judge`); no candidate is contacted.
 
-Only a model judge (`judge="KIND:MODEL"`) needs `remote=True`. Same result as `run_whole_tasks`.
+Only a model judge (`judge="KIND:MODEL"`) needs `remote=True`. `prices` (dict or JSON file) prices the
+stored runs in the table, as in `run_whole_tasks`. Same result as `run_whole_tasks`.
 
 ### `calibrate_judge`
 
@@ -338,7 +357,7 @@ How many tasks recorded their starting repo, and how many can be rebuilt here. C
 ### `verify_rollouts`
 
 ```python
-verify_rollouts(category: str, *, state_dir=None, rollout_ids=None, candidates=None, holdout_path=None, sandbox=None) -> dict
+verify_rollouts(category: str, *, state_dir=None, rollout_ids=None, candidates=None, holdout_path=None, sandbox=None, should_stop=None) -> dict
 ```
 
 Replay stored whole-task rollouts in a sandbox (a temp copy of the task's repo) and append the results
@@ -347,6 +366,8 @@ to verified.jsonl. Shell commands run only in docker (`sandbox={"image": ...}`) 
 
 Run `run_whole_tasks` again (stored rollouts are reused) to use the results.
 Returns {"results", "tally", "verified_file", "notes"}.
+
+`should_stop()` is checked between cases: True raises `Stopped`; verdicts already written stay.
 
 ## Route
 
@@ -399,7 +420,7 @@ Writes no log. Returns the kind, confidence, margin, runner-up and the chosen mo
 ### `recheck`
 
 ```python
-recheck(category: str, reference: str, *, state_dir=None, sample: int = None, days: int = None, traces=None, judge=None, remote: bool = False, max_usd=None, prices=None, seed: str = switchit, apply: bool = False, timeout: int = None) -> dict
+recheck(category: str, reference: str, *, state_dir=None, sample: int = None, days: int = None, traces=None, judge=None, remote: bool = False, max_usd=None, prices=None, seed: str = switchit, apply: bool = False, timeout: int = None, should_stop=None) -> dict
 ```
 
 Re-check a promoted model on the calls it answered live: the `reference` (the model used before,
@@ -408,6 +429,8 @@ Re-check a promoted model on the calls it answered live: the `reference` (the mo
 Live models need `remote=True`; `max_usd` stops before the spend would pass it. `judge` adds an
 advisory whole-task judge. With `apply=True` a route below the bar is demoted (never on too few calls).
 Returns the report: verdict ("ok", "below_belt", "too_few_calls", ...), numbers, spend, and `applied`.
+
+`should_stop()` is checked between cases: True raises `Stopped`; no report is written and no route changes.
 
 ### `Relay`
 
@@ -508,7 +531,7 @@ Returns the manifest with "out".
 ### `distill`
 
 ```python
-distill(category: str, teacher: str, *, state_dir=None, max_usd=None, prices=None, remote: bool = False, max_tokens: int = None, max_points_per_task: int = None, validation: float = None, seed: str = switchit, partial: bool = False, timeout: int = None, out_dir=None, progress=None) -> dict
+distill(category: str, teacher: str, *, state_dir=None, max_usd=None, prices=None, remote: bool = False, max_tokens: int = None, max_points_per_task: int = None, validation: float = None, seed: str = switchit, partial: bool = False, timeout: int = None, out_dir=None, progress=None, should_stop=None) -> dict
 ```
 
 Ask a teacher model at your decision points and build a dataset from its answers.
@@ -518,10 +541,12 @@ Ask a teacher model at your decision points and build a dataset from its answers
 `partial=True` builds from the answered points even if some are unanswered.
 Returns the manifest with "out".
 
+`should_stop()` is checked between cases: True raises `Stopped`; answers stay cached and spend recorded, and the same call resumes.
+
 ### `best_of_n`
 
 ```python
-best_of_n(category: str, student: str, *, state_dir=None, n: int = None, judge: str = rules, temperature: float = None, max_tasks: int = None, pairs_per_task: int = None, max_usd=None, prices=None, remote: bool = False, max_tokens: int = None, validation: float = None, seed: str = switchit, fresh: bool = False, timeout: int = None, out_dir=None, sandbox=None, progress=None) -> dict
+best_of_n(category: str, student: str, *, state_dir=None, n: int = None, judge: str = rules, temperature: float = None, max_tasks: int = None, pairs_per_task: int = None, max_usd=None, prices=None, remote: bool = False, max_tokens: int = None, validation: float = None, seed: str = switchit, fresh: bool = False, timeout: int = None, out_dir=None, sandbox=None, progress=None, should_stop=None) -> dict
 ```
 
 The student tries each train task `n` times; its best clean attempts become examples and its failures
@@ -532,6 +557,8 @@ or a model spec (needs `remote=True`). A live student needs `remote=True` and `m
 stops the run, no dataset is written and the report has `stopped`; kept attempts cost nothing on a rerun.
 Returns the report: attempts, spend, stopped, and the manifest and "out" when a dataset was written.
 
+`should_stop()` is checked between cases: True raises `Stopped`; attempts stay stored and spend recorded, and the same call resumes.
+
 ### `training_plan`
 
 ```python
@@ -541,7 +568,9 @@ training_plan(category: str, method: str, *, state_dir=None, dataset=None, runne
 A portable training spec (spec-METHOD.json, runnable on any GPU; see docs/training-spec.md) and what the
 run would take. Never launches anything.
 
-`method` is sft, distill, bestofn, dpo or deepdream. `runner="sagemaker"` adds the Amazon SageMaker
+`method` is sft, distill, dpo or deepdream (`forge.METHODS`); to train on best-of-N winners, give sft with
+`dataset="<state>/forge/<kind>/bestofn/dataset"` (`new_round` also takes method="bestofn" for that).
+`runner="sagemaker"` adds the Amazon SageMaker
 command and cost. Returns {"plan", "spec_path", "plan_path"}.
 
 ### `new_round`
@@ -558,7 +587,7 @@ Returns {"round", "plan", "folder"}.
 ### `evaluate_round`
 
 ```python
-evaluate_round(round_id: str, endpoint: str, *, state_dir=None, base_endpoint=None, base_results=None, remote: bool = False, max_usd=None, prices=None, max_cases: int = None, timeout=None) -> dict
+evaluate_round(round_id: str, endpoint: str, *, state_dir=None, base_endpoint=None, base_results=None, remote: bool = False, max_usd=None, prices=None, max_cases: int = None, timeout=None, should_stop=None) -> dict
 ```
 
 Replay the round's tests against the trained model served at a registered endpoint, scored like the
@@ -566,6 +595,8 @@ gate. `base_endpoint` (the base model served the same way) or `base_results` (a 
 base side. Needs `remote=True`; `max_usd` with `prices` (by endpoint name or model) stops before
 overspending. Then call `round_results(round_id, evaluated=True)`.
 Returns {"round", "evaluation", "folder"}.
+
+`should_stop()` is checked between cases: True raises `Stopped`; nothing of the evaluation is recorded.
 
 ### `round_results`
 
@@ -663,7 +694,8 @@ ingest_evidence(project: str, events, *, state_dir=None) -> dict
 ```
 
 Import canonical evidence events (a list, or a file: events JSON, a SwitchIt store.db, or calls JSON).
-Redacted on the way in. Returns {"added", "duplicates"}.
+Redacted on the way in. A file that cannot be read or has the wrong shape raises ContractError.
+Returns {"added", "duplicates"}.
 
 ### `add_feedback`
 
@@ -704,21 +736,25 @@ Returns the round summary with "candidate_recipe_id".
 ### `verify_update`
 
 ```python
-verify_update(project: str, round_id: str, *, live: bool = False, timeout: float = 45, max_model_calls: int = 80, max_tokens=None, state_dir=None) -> dict
+verify_update(project: str, round_id: str, *, live: bool = False, timeout: float = 45, max_model_calls: int = 80, max_tokens=None, state_dir=None, should_stop=None) -> dict
 ```
 
 Replay both versions against the same pinned cases and decide. Model calls need `live=True`;
 `max_model_calls` and `max_tokens` bound them. Returns the round summary with "verified": bool.
 
+`should_stop()` is checked between cases: True raises `Stopped`; the round is left verification_failed.
+
 ### `run_update_cycle`
 
 ```python
-run_update_cycle(project: str, optimizer, *, live: bool = False, timeout: float = 45, max_model_calls: int = 80, max_tokens=None, evidence_limit: int = 20, activate: bool = False, state_dir=None) -> dict
+run_update_cycle(project: str, optimizer, *, live: bool = False, timeout: float = 45, max_model_calls: int = 80, max_tokens=None, evidence_limit: int = 20, activate: bool = False, state_dir=None, should_stop=None) -> dict
 ```
 
 Prepare one model-generated improvement and verify it; with `activate=True` a passing candidate is
 activated. Needs `live=True` (the optimizer and replay legs call models).
 Returns the round summary with "passed": bool.
+
+`should_stop()` is checked between cases: True raises `Stopped`; the round is left verification_failed.
 
 ### `activate_update`
 

@@ -50,7 +50,7 @@ def render() -> str:
     rules = module_doc[module_doc.index("Rules every function keeps:"):]
     out = [INTRO, "## " + rules.splitlines()[0].rstrip(":"), "", "\n".join(rules.splitlines()[1:]).strip(), ""]
     errors = [name for name in api.__all__ if inspect.isclass(getattr(api, name))
-              and issubclass(getattr(api, name), Exception)]
+              and issubclass(getattr(api, name), BaseException)]
     out += ["## Errors", ""]
     for name in errors:
         value = getattr(api, name)

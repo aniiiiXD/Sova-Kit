@@ -221,7 +221,7 @@ class CalibrationTests(unittest.TestCase):
             shinpan.save_calibration(folder, report, now="2026-12-10T00:00:00Z")
             self.assertTrue(shinpan.is_calibrated(folder, "rules/v1"))
             self.assertFalse(shinpan.is_calibrated(folder, "llm:fireworks:m/r1"))
-            self.assertIn("calibrated", shinpan.format_calibration(report)[0])
+            self.assertIs(report["calibrated"], True)
 
 
 class VerifierVerdictTests(unittest.TestCase):

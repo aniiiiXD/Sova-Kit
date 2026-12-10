@@ -449,7 +449,6 @@ class WholeTaskTests(unittest.TestCase):
         self.assertEqual((whole["judge"], whole["counted"], whole["not_counted"]),
                          (self.JUDGE_ID, False, "not_calibrated"))
         self.assertEqual((report["verdict"], report["reasons"]), ("ok", []))
-        self.assertIn("advisory", "\n".join(recheck.format_report(report)))
 
     def test_one_failed_task_with_good_calls_stays_ok(self):
         self.world.calls(31, GOOD, start=100)
@@ -462,7 +461,6 @@ class WholeTaskTests(unittest.TestCase):
         self.assertEqual((whole["counted"], whole["not_counted"]), (False, "too_few_tasks"))
         self.assertEqual((report["verdict"], report["reasons"], report["applied"]), ("ok", [], None))
         self.assertEqual(self.world.routes_bytes(), before)
-        self.assertIn("too few tasks", "\n".join(recheck.format_report(report)))
 
     def test_an_all_error_judge_does_not_demote(self):
         self.tasks(25)
@@ -546,7 +544,7 @@ class ApiTests(unittest.TestCase):
         report = self.recheck()
         self.assertEqual((report["verdict"], report["below_bar"], report["applied"]), ("below_belt", True, None))
         self.assertTrue(Path(report["report"]).is_file())
-        self.assertNotIn(PRIVATE, json.dumps(report) + "\n".join(recheck.format_report(report)))
+        self.assertNotIn(PRIVATE, json.dumps(report) + Path(report["report"]).read_text())
         self.assertEqual(self.world.routes_bytes(), before)
         report = self.recheck(apply=True)
         self.assertTrue(report["below_bar"])
@@ -559,7 +557,6 @@ class ApiTests(unittest.TestCase):
         self.world.calls(30, echo)
         report = self.recheck(apply=True)
         self.assertEqual((report["verdict"], report["below_bar"], report["applied"]), ("ok", False, None))
-        self.assertIn("  verdict: ok", recheck.format_report(report))
 
     def test_too_few_calls_demote_nothing(self):
         self.world.calls(5, GOOD)

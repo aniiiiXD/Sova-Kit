@@ -731,6 +731,9 @@ class ApiTests(unittest.TestCase):
             again = api.best_of_n(CLAN, "mock:mirror", state_dir=state, n=2, judge="verifier")
             self.assertIsNone(again["stopped"])
             self.assertEqual(len(again["notes"]), 1)  # no docker and allow_host off: commands refused in the sandbox
+            on_host = api.best_of_n(CLAN, "mock:mirror", state_dir=state, n=2, judge="verifier",
+                                    sandbox={"allow_host": True})
+            self.assertEqual(on_host["notes"], [verifier.HOST_WARNING])  # the opt-in is said in the result too
 
     def test_a_live_student_needs_remote(self):
         with tempfile.TemporaryDirectory() as folder:

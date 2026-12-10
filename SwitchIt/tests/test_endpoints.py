@@ -141,7 +141,6 @@ class ServerCase(unittest.TestCase):
         env = mock.patch.dict(os.environ, {KEY_ENV: KEY})
         env.start()
         self.addCleanup(env.stop)
-        self.addCleanup(endpoints.use_state_dir, None)
 
     def register(self, name="mine", path="good", key_env=KEY_ENV, **extra):
         record = endpoints.make_record(name, base_url=f"{self.url}/{path}/v1", model="disciple", key_env=key_env,
@@ -354,23 +353,43 @@ class AdapterSpecTests(ServerCase):
         with self.assertRaises(ContractError):
             trial.parse_candidate("endpoint:")
 
-    def test_the_state_dir_in_use_is_where_endpoint_names_are_looked_up(self):
-        self.register()
-        endpoints.use_state_dir(self.state)
-        candidate = trial.build_candidate("endpoint:mine", remote=True)  # as a judge or teacher is built
-        self.assertEqual(candidate["adapter"].endpoint, "mine")
-        endpoints.use_state_dir(None)
-        seen = []
+    def test_endpoint_names_resolve_in_each_calls_own_folder_across_threads(self):
+        """Two callers on two threads, two workspaces that both have an endpoint called "mine" at different
+        addresses: each must only ever get its own (no shared global to swap)."""
+        self.assertFalse(hasattr(endpoints, "_default_state_dir"))
+        self.assertFalse(hasattr(endpoints, "use_state_dir"))
+        from switchit import recheck, shinpan
+        other = self.folder / "other"
+        other.mkdir()
+        mine = self.register()
+        theirs = endpoints.make_record("mine", base_url=f"{self.url}/other/v1", model="disciple", key_env=KEY_ENV)
+        endpoints.add(theirs, other, replace=True)
+        expected = {str(self.state): endpoints.fingerprint(mine), str(other): endpoints.fingerprint(theirs)}
+        self.assertNotEqual(*expected.values())
+        start, wrong, errors = threading.Barrier(2), [], []
 
-        def build_inside(**kwargs):
-            seen.append(trial.build_candidate("endpoint:mine", remote=True)["adapter"].endpoint)
-            return {"status": "ok"}
+        def work(state):
+            try:
+                start.wait(5)
+                for _ in range(40):
+                    built = [shinpan.build_judge("endpoint:mine", remote=True, state_dir=state).adapter,
+                             recheck._judge_candidate("endpoint:mine", True, None, state)["adapter"],
+                             trial.build_candidate("endpoint:mine", remote=True, state_dir=state)["adapter"]]
+                    wrong.extend((state, adapter.endpoint_fingerprint) for adapter in built
+                                 if adapter.endpoint_fingerprint != expected[state])
+            except Exception as error:  # surfaced below
+                errors.append(error)
 
-        # The API resolves endpoint:NAME in the call's own state_dir, and only while the call runs.
-        with mock.patch.object(endpoints, "check", side_effect=lambda *args, **kwargs: build_inside()):
-            api.check_endpoint("mine", state_dir=str(self.state))
-        self.assertEqual(seen, ["mine"])
-        self.assertIsNone(endpoints._default_state_dir)
+        threads = [threading.Thread(target=work, args=(state,)) for state in expected]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(wrong, [])
+        # and through the API: each call reads its own state_dir's record
+        self.assertEqual(api.list_endpoints(state_dir=other)["endpoints"][0]["base_url"], theirs["base_url"])
+        self.assertEqual(api.list_endpoints(state_dir=self.state)["endpoints"][0]["base_url"], mine["base_url"])
 
     def test_a_duel_runs_against_the_served_model(self):
         self.register()

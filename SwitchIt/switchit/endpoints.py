@@ -72,7 +72,6 @@ PROVIDER_KEY_ENVS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "G
                      "COHERE_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID",
                      "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK")
 
-_default_state_dir = None
 
 
 # ---------------------------------------------------------------------------
@@ -80,16 +79,9 @@ _default_state_dir = None
 # ---------------------------------------------------------------------------
 
 
-def use_state_dir(state_dir) -> None:
-    """The state folder `endpoint:NAME` is resolved in when a caller names none (switchit.api sets it to the
-    call's `state_dir` while the call runs)."""
-    global _default_state_dir
-    _default_state_dir = None if state_dir is None else Path(state_dir)
-
-
 def registry_path(state_dir=None) -> Path:
-    if state_dir is None:
-        state_dir = _default_state_dir
+    """`state_dir`'s endpoints.json; with no state_dir, the workspace's. Every caller names its folder, so
+    concurrent calls in different folders never see each other's endpoints."""
     if state_dir is None:
         from switchit.data_paths import workspace_dir
         state_dir = workspace_dir()

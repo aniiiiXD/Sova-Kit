@@ -32,12 +32,14 @@ Rules every function keeps:
 - Nothing reaches the network or spends money unless the caller opts in: `remote=True` (or `live=True`
   for SwitchUp and the relay's routing), and spend caps such as `max_usd` where a call costs money.
   Keys come from the environment only; no function takes a credential.
+- Long calls (replays, comparisons, whole tasks, teacher data, best-of-N, evaluations, re-checks, the
+  Verifier, SwitchUp verification) take `should_stop`, a callable checked between cases; when it returns
+  True the call raises `Stopped`. Each docstring says what is kept, and most resume when called again.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
-import functools
 import json
 import logging
 import os
@@ -52,7 +54,7 @@ from switchit.providers import ProviderError, RemoteDisabledError
 
 __all__ = [
     # errors
-    "NotReadyError", "ContractError", "ProviderError", "RemoteDisabledError",
+    "NotReadyError", "ContractError", "ProviderError", "RemoteDisabledError", "Stopped",
     # 1. capture and sort
     "import_sessions", "build_trajectories", "list_job_types", "profile",
     "map_workflows", "select_cases", "replay_cases", "write_report", "run_pipeline",
@@ -94,26 +96,36 @@ def _state(state_dir) -> Path:
     return workspace_dir() if state_dir is None else Path(state_dir)
 
 
-@contextmanager
-def _endpoints_in(state: Path):
-    """Resolve `endpoint:NAME` in this state folder for the length of one call."""
-    from switchit import endpoints
-    previous = endpoints._default_state_dir
-    endpoints._default_state_dir = Path(state)
-    try:
-        yield
-    finally:
-        endpoints._default_state_dir = previous
+class Stopped(BaseException):
+    """A long call stopped because its `should_stop()` returned True, between two cases.
+
+    What finished before it is kept as that function says (most resume where they stopped when called again).
+    It derives from BaseException, like KeyboardInterrupt, so no `except Exception` inside a step can swallow it."""
 
 
-def _resolves_endpoints(function):
-    """While `function` runs, `endpoint:NAME` is looked up in its `state_dir` (as every adapter built deeper
-    down would expect), and nowhere else."""
-    @functools.wraps(function)
-    def wrapper(*args, **kwargs):
-        with _endpoints_in(_state(kwargs.get("state_dir"))):
-            return function(*args, **kwargs)
-    return wrapper
+def _stopper(should_stop):
+    """A check to run between cases: raises Stopped once `should_stop()` returns True. None when not asked."""
+    if should_stop is None:
+        return None
+    require(callable(should_stop), "should_stop must be a callable that returns True to stop")
+
+    def check():
+        if should_stop():
+            raise Stopped("stopped: should_stop() returned True before the next case")
+    return check
+
+
+def _with_stop(progress, should_stop):
+    """`progress` (called as each case is saved) that also checks `should_stop` there."""
+    check = _stopper(should_stop)
+    if check is None:
+        return progress
+
+    def report(*args):
+        if progress is not None:
+            progress(*args)
+        check()
+    return report
 
 
 def _prices(prices):
@@ -185,6 +197,16 @@ def _sandbox(sandbox):
         require(not unknown, f"unknown sandbox options: {', '.join(unknown)}")
         return verifier._checked(sandbox)
     return verifier.sandbox_options(**sandbox)
+
+
+def _sandbox_notes(options, refused_note) -> list:
+    """The note a caller must see about where sandbox shell commands run: on this machine (allow_host), or
+    nowhere (`refused_note`, when given)."""
+    from switchit import verifier
+    runner = verifier.runner_for(options)
+    if runner == "host":
+        return [verifier.HOST_WARNING]
+    return [refused_note] if runner is None and refused_note else []
 
 
 # ---------------------------------------------------------------------------
@@ -410,10 +432,9 @@ def _replay_adapters(state: Path, target, target_model, base_url, mock_mode, moc
     return baseline_adapter, target_adapter, baseline_spec, target_spec
 
 
-@_resolves_endpoints
 def replay_cases(*, state_dir=None, target: str = "mock", target_model=None, base_url=None, mock_mode: str = "mirror",
                  mock_text=None, timeout: int = pv.DEFAULT_TIMEOUT_SECONDS, remote: bool = False, chain: bool = False,
-                 run_dir=None, fresh: bool = False) -> dict:
+                 run_dir=None, fresh: bool = False, should_stop=None) -> dict:
     """Replay the cases in cases.json through the recorded history (baseline) and a target adapter.
 
     `target` is "mock" (offline, default), "openai", "anthropic", "bedrock", a preset (grok, groq, deepseek,
@@ -422,7 +443,9 @@ def replay_cases(*, state_dir=None, target: str = "mock", target_model=None, bas
     target's tool proposals with recorded tool fixtures, so checks see the workflow's final answer
     offline; no real business tool is run. Resumes from the run folder's checkpoint unless `fresh`.
 
-    Returns {"results": path, "run_dir", "verdicts": {verdict: count}}."""
+    Returns {"results": path, "run_dir", "verdicts": {verdict: count}}.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; finished cases stay checkpointed, and the same call resumes."""
     from switchit import cases, replay
     state = _state(state_dir)
     cases_path = state / "cases.json"
@@ -432,7 +455,7 @@ def replay_cases(*, state_dir=None, target: str = "mock", target_model=None, bas
     require(cases_doc.get("cases"), "cases.json contains no cases; nothing to replay.")
     adapters = _replay_adapters(state, target, target_model, base_url, mock_mode, mock_text, timeout, remote, chain)
     out = Path(run_dir) if run_dir else state / "run"
-    results_doc = replay.run_replay(cases_doc, *adapters, out, resume=not fresh)
+    results_doc = replay.run_replay(cases_doc, *adapters, out, resume=not fresh, stop_check=_stopper(should_stop))
     verdicts = {}
     for result in results_doc["case_results"]:
         verdicts[result["verdict"]] = verdicts.get(result["verdict"], 0) + 1
@@ -476,11 +499,13 @@ def run_pipeline(*, state_dir=None, demo: bool = False, agents=None, jsonl=(), o
                  app_config=None, threshold: float = 0.34, max_cases: int = 24, target: str = "mock", target_model=None,
                  base_url=None, mock_mode: str = "mirror", mock_text=None,
                  timeout: int = pv.DEFAULT_TIMEOUT_SECONDS, remote: bool = False, chain: bool = False, run_dir=None,
-                 fresh: bool = False) -> dict:
+                 fresh: bool = False, should_stop=None) -> dict:
     """The whole replay check in one call: import, map, cases, replay, report. Offline unless `remote=True`.
 
     `run_pipeline(demo=True, state_dir="/tmp/switchit-demo")` is the offline smoke test on synthetic data.
-    Returns {"import", "workflows", "cases", "replay", "report"}."""
+    Returns {"import", "workflows", "cases", "replay", "report"}.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; passed to `replay_cases`."""
     require(demo or jsonl or otlp or langfuse or parquet or agents,
             "Give inputs (agents, jsonl, otlp, langfuse, parquet) or demo=True.")
     imported = import_sessions(state_dir=state_dir, agents=agents, jsonl=jsonl, otlp=otlp, langfuse=langfuse,
@@ -489,7 +514,7 @@ def run_pipeline(*, state_dir=None, demo: bool = False, agents=None, jsonl=(), o
     chosen = select_cases(state_dir=state_dir, max_cases=max_cases)
     replayed = replay_cases(state_dir=state_dir, target=target, target_model=target_model, base_url=base_url,
                             mock_mode=mock_mode, mock_text=mock_text, timeout=timeout, remote=remote, chain=chain,
-                            run_dir=run_dir, fresh=fresh)
+                            run_dir=run_dir, fresh=fresh, should_stop=should_stop)
     report = write_report(state_dir=state_dir, run_dir=run_dir)
     return {"import": imported, "workflows": mapped, "cases": chosen, "replay": replayed, "report": report}
 
@@ -590,10 +615,9 @@ def show_bar(*, state_dir=None) -> dict:
 # ---------------------------------------------------------------------------
 
 
-@_resolves_endpoints
 def compare_models(candidates, *, state_dir=None, reference=None, categories=None, prices=None,
                    remote: bool = False, fresh: bool = False, max_cases: int = None, timeout: int = None,
-                   base_url=None, progress=None) -> dict:
+                   base_url=None, progress=None, should_stop=None) -> dict:
     """Run candidate models on each kind's tests (one decision point each) and judge them against the bar.
 
     `candidates` are specs, `KIND` or `KIND:MODEL` (e.g. "mock:mirror", "openai:MODEL", "groq",
@@ -603,7 +627,9 @@ def compare_models(candidates, *, state_dir=None, reference=None, categories=Non
     Resumes earlier cases unless `fresh`. `progress(candidate_id, done, total)` is called as cases finish.
 
     Returns {"categories": {name: results}, "judged": bool, "notes": [...]}; each results dict has the
-    rows per candidate, the verdicts and the `pick` (the cheapest that passed)."""
+    rows per candidate, the verdicts and the `pick` (the cheapest that passed).
+
+    `should_stop()` is checked between cases: True raises `Stopped`; finished cases stay stored, and the same call resumes."""
     from switchit import bar as bar_rules, bench, trial
     state = _state(state_dir)
     if not (state / "bench" / "index.json").is_file():
@@ -629,7 +655,8 @@ def compare_models(candidates, *, state_dir=None, reference=None, categories=Non
         rule = bar_rules.resolve(bar, name) if bar is not None else None
         out_dir = trial.trial_dir(state, name)
         found = trial.run_trial(bench.load_tests(tests_file), built, out_dir, rule=rule, prices=price_table,
-                                resume=not fresh, max_cases=max_cases, progress=progress, tests_file=tests_file)
+                                resume=not fresh, max_cases=max_cases, progress=_with_stop(progress, should_stop),
+                                tests_file=tests_file)
         found["results_file"] = str(out_dir / trial.RESULTS_FILE)
         if found.get("pick") and rule and not rule["reviewed"]:
             notes.append(f"{name}: the bar is a draft; approve it (api.approve_bar) before promoting a candidate.")
@@ -647,11 +674,10 @@ def _stored_candidate(spec: str, reference: bool = False) -> dict:
     return {"id": name, "provider": parsed["provider"], "model": parsed["model"], "reference": reference}
 
 
-@_resolves_endpoints
 def run_whole_tasks(candidates, *, state_dir=None, reference=None, categories=None, judge: str = "rules",
                     prices=None, remote: bool = False, max_tasks: int = None, rejudge: bool = False,
                     fresh: bool = False, holdout_path=None, seed: str = "switchit", timeout: int = None,
-                    base_url=None, verifier: str = "replay", sandbox=None, progress=None) -> dict:
+                    base_url=None, verifier: str = "replay", sandbox=None, progress=None, should_stop=None) -> dict:
     """Candidates (and the reference) run whole held-out tasks; a judge decides whether each finished.
 
     `judge` is "rules" (offline, default) or a model spec such as "fireworks:MODEL" (needs `remote=True`).
@@ -661,7 +687,9 @@ def run_whole_tasks(candidates, *, state_dir=None, reference=None, categories=No
     rollouts again and contacts no candidate. The numbers are carried into the comparison rows for
     `promote_route`.
 
-    Returns {"categories": {name: {"results", "results_file", "verifier", "pushed_to"}}, "notes": [...]}."""
+    Returns {"categories": {name: {"results", "results_file", "verifier", "pushed_to"}}, "notes": [...]}.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; finished rollouts stay stored, and the same call resumes."""
     from switchit import bar as bar_rules, kumite, roost, shinpan, trial, verifier as verifier_module
     state = _state(state_dir)
     holdout = _holdout_path(state, holdout_path)
@@ -670,7 +698,7 @@ def run_whole_tasks(candidates, *, state_dir=None, reference=None, categories=No
     dojo = kumite.dojo_from_file(holdout, names, _names(categories),
                                  kumite.DEFAULT_MAX_KATA if max_tasks is None else max_tasks, seed)
     require(verifier in verifier_module.MODES, f"verifier must be one of {', '.join(verifier_module.MODES)}")
-    judge_obj = shinpan.build_judge(judge, remote=remote, timeout=timeout)
+    judge_obj = shinpan.build_judge(judge, remote=remote, timeout=timeout, state_dir=state)
     calibrated = shinpan.is_calibrated(state, judge_obj.id)
     verifier_calibrated = shinpan.is_calibrated(state, verifier_module.CALIBRATION_ID)
     belt = bar_rules.load(state / "bar.json")
@@ -686,14 +714,15 @@ def run_whole_tasks(candidates, *, state_dir=None, reference=None, categories=No
     built = ([ref] if ref else []) + built
     options = _sandbox(sandbox) if verifier == "sandbox" else None
     notes = []
-    if options and verifier_module.runner_for(options) is None:
-        notes.append("No docker image (image) and allow_host is off: shell commands are refused in the sandbox.")
+    if options:
+        notes += _sandbox_notes(options, "No docker image (image) and allow_host is off: shell commands are "
+                                         "refused in the sandbox.")
     found = {}
     for name, clan in dojo.items():
         rule = bar_rules.resolve(belt, name) if belt is not None else None
         out_dir = kumite.kumite_dir(state, name)
         results = kumite.run_kumite(clan, built, out_dir, judge_obj, rule=rule, prices=price_table, resume=not fresh,
-                                    calibrated=calibrated, rejudge=rejudge, progress=progress,
+                                    calibrated=calibrated, rejudge=rejudge, progress=_with_stop(progress, should_stop),
                                     verifier_options=options, verifier_calibrated=verifier_calibrated)
         entry = {"results": results, "results_file": str(out_dir / kumite.RESULTS_FILE), "verifier": None}
         if options:
@@ -711,17 +740,17 @@ def run_whole_tasks(candidates, *, state_dir=None, reference=None, categories=No
 
 
 def judge_rollouts(candidates, *, state_dir=None, reference=None, categories=None, judge: str = "rules",
-                   remote: bool = False, timeout: int = None, holdout_path=None, seed: str = "switchit",
+                   prices=None, remote: bool = False, timeout: int = None, holdout_path=None, seed: str = "switchit",
                    max_tasks: int = None) -> dict:
     """Judge the stored whole-task rollouts again (e.g. with a new `judge`); no candidate is contacted.
 
-    Only a model judge (`judge="KIND:MODEL"`) needs `remote=True`. Same result as `run_whole_tasks`."""
+    Only a model judge (`judge="KIND:MODEL"`) needs `remote=True`. `prices` (dict or JSON file) prices the
+    stored runs in the table, as in `run_whole_tasks`. Same result as `run_whole_tasks`."""
     return run_whole_tasks(candidates, state_dir=state_dir, reference=reference, categories=categories, judge=judge,
-                           remote=remote, rejudge=True, holdout_path=holdout_path, seed=seed, timeout=timeout,
+                           prices=prices, remote=remote, rejudge=True, holdout_path=holdout_path, seed=seed, timeout=timeout,
                            max_tasks=max_tasks)
 
 
-@_resolves_endpoints
 def calibrate_judge(labels, *, state_dir=None, source: str = "judge", judge: str = "rules", categories=None,
                     remote: bool = False, timeout: int = None) -> dict:
     """Compare a judge's verdicts (or, with `source="verifier"`, the Verifier's) on stored rollouts with your
@@ -746,7 +775,7 @@ def calibrate_judge(labels, *, state_dir=None, source: str = "judge", judge: str
             found = verifier_module.load_verified(folder / verifier_module.VERIFIED_FILE)
             verdicts.update(shinpan.verifier_verdicts({k: v for k, v in found.items() if k in label_map}, judge_id))
     else:
-        judge_obj = shinpan.build_judge(judge, remote=remote, timeout=timeout)
+        judge_obj = shinpan.build_judge(judge, remote=remote, timeout=timeout, state_dir=state)
         judge_id = judge_obj.id
         for folder in folders:
             rollouts = {line["rollout_id"]: line for line in kumite.read_rollouts(folder / kumite.ROLLOUTS_FILE)
@@ -917,13 +946,15 @@ def _wanted(rollout: dict, ids, candidates) -> bool:
 
 
 def verify_rollouts(category: str, *, state_dir=None, rollout_ids=None, candidates=None, holdout_path=None,
-                    sandbox=None) -> dict:
+                    sandbox=None, should_stop=None) -> dict:
     """Replay stored whole-task rollouts in a sandbox (a temp copy of the task's repo) and append the results
     to verified.jsonl. Shell commands run only in docker (`sandbox={"image": ...}`) or, with
     `sandbox={"allow_host": True}`, on this machine; otherwise checks cannot run and get an error.
 
     Run `run_whole_tasks` again (stored rollouts are reused) to use the results.
-    Returns {"results", "tally", "verified_file", "notes"}."""
+    Returns {"results", "tally", "verified_file", "notes"}.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; verdicts already written stay."""
     from switchit import kumite, trial, verifier
     state = _state(state_dir)
     options = _sandbox(sandbox)
@@ -949,11 +980,15 @@ def verify_rollouts(category: str, *, state_dir=None, rollout_ids=None, candidat
     chosen = [rollout for rollout in chosen if _wanted(rollout, ids, wanted)]
     require(chosen, "No stored rollout matches.")
     notes = []
+    notes += _sandbox_notes(options, None)
     if verifier.runner_for(options) is None:
         notes.append("No docker image and allow_host is off: recorded checks cannot run; such rollouts get an "
                      "error.")
     results = []
+    check = _stopper(should_stop)
     for rollout in chosen:
+        if check is not None:
+            check()
         result = verifier.verify_rollout(rollout, entries.get(rollout["kata_id"]), options)
         verifier.append_verified(folder / verifier.VERIFIED_FILE, result)
         results.append(result)
@@ -1035,16 +1070,17 @@ def which_route(text: str, *, state_dir=None, model=None) -> dict:
             "chosen_model": chosen["model"], "reason": chosen["reason"]}
 
 
-@_resolves_endpoints
 def recheck(category: str, reference: str, *, state_dir=None, sample: int = None, days: int = None, traces=None,
             judge=None, remote: bool = False, max_usd=None, prices=None, seed: str = "switchit",
-            apply: bool = False, timeout: int = None) -> dict:
+            apply: bool = False, timeout: int = None, should_stop=None) -> dict:
     """Re-check a promoted model on the calls it answered live: the `reference` (the model used before,
     "KIND:MODEL") is asked the same requests again and the agreement is compared with the bar.
 
     Live models need `remote=True`; `max_usd` stops before the spend would pass it. `judge` adds an
     advisory whole-task judge. With `apply=True` a route below the bar is demoted (never on too few calls).
-    Returns the report: verdict ("ok", "below_belt", "too_few_calls", ...), numbers, spend, and `applied`."""
+    Returns the report: verdict ("ok", "below_belt", "too_few_calls", ...), numbers, spend, and `applied`.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; no report is written and no route changes."""
     from switchit import recheck as recheck_module
     state = _state(state_dir)
     options = {}
@@ -1054,7 +1090,7 @@ def recheck(category: str, reference: str, *, state_dir=None, sample: int = None
         options["days"] = days
     report = recheck_module.run(state, category, reference, traces=traces, judge=judge, remote=remote,
                                 max_usd=max_usd, prices=_prices(prices), seed=seed, apply=apply, timeout=timeout,
-                                **options)
+                                stop_check=_stopper(should_stop), **options)
     return {**report, "below_bar": report["verdict"] == "below_belt"}
 
 
@@ -1201,7 +1237,6 @@ def remove_endpoint(name: str, *, state_dir=None, force: bool = False) -> dict:
     return {"removed": endpoints.describe(gone)}
 
 
-@_resolves_endpoints
 def check_endpoint(name: str, *, state_dir=None, remote: bool = False, timeout=None) -> dict:
     """Check an endpoint's record and whether its key is set. Offline by default; `remote=True` sends one
     tiny made-up chat request and reports status and latency only. Returns the report with "ok"."""
@@ -1230,16 +1265,17 @@ def build_dataset(category: str, *, state_dir=None, finished_only: bool = False,
     return {**manifest, "out": str(out)}
 
 
-@_resolves_endpoints
 def distill(category: str, teacher: str, *, state_dir=None, max_usd=None, prices=None, remote: bool = False,
             max_tokens: int = None, max_points_per_task: int = None, validation: float = None,
-            seed: str = "switchit", partial: bool = False, timeout: int = None, out_dir=None, progress=None) -> dict:
+            seed: str = "switchit", partial: bool = False, timeout: int = None, out_dir=None, progress=None, should_stop=None) -> dict:
     """Ask a teacher model at your decision points and build a dataset from its answers.
 
     `teacher` is "KIND:MODEL" (e.g. "mock:canned"); a live teacher needs `remote=True` and a spend cap
     `max_usd` with `prices`. Answers are cached, so a rerun costs nothing for points already asked.
     `partial=True` builds from the answered points even if some are unanswered.
-    Returns the manifest with "out"."""
+    Returns the manifest with "out".
+
+    `should_stop()` is checked between cases: True raises `Stopped`; answers stay cached and spend recorded, and the same call resumes."""
     from switchit import distill as distill_module, forge, trial
     state = _state(state_dir)
     model = trial.build_candidate(teacher, remote=remote, timeout=timeout, state_dir=state)
@@ -1249,43 +1285,44 @@ def distill(category: str, teacher: str, *, state_dir=None, max_usd=None, prices
     manifest = distill_module.build(state, category, model, max_usd=max_usd, prices=_prices(prices),
                                     max_tokens=forge.DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens,
                                     validation_fraction=forge.DEFAULT_VALIDATION if validation is None else validation,
-                                    seed=seed, partial=partial, out_dir=out_dir, progress=progress, **options)
+                                    seed=seed, partial=partial, out_dir=out_dir,
+                                    progress=_with_stop(progress, should_stop), **options)
     out = Path(out_dir) if out_dir else distill_module.distill_dir(state, manifest["clan"]) / "dataset"
     return {**manifest, "out": str(out)}
 
 
-@_resolves_endpoints
 def best_of_n(category: str, student: str, *, state_dir=None, n: int = None, judge: str = "rules",
               temperature: float = None, max_tasks: int = None, pairs_per_task: int = None, max_usd=None,
               prices=None, remote: bool = False, max_tokens: int = None, validation: float = None,
               seed: str = "switchit", fresh: bool = False, timeout: int = None, out_dir=None, sandbox=None,
-              progress=None) -> dict:
+              progress=None, should_stop=None) -> dict:
     """The student tries each train task `n` times; its best clean attempts become examples and its failures
     preference pairs.
 
     `judge` is "rules" (offline), "verifier" (run in a sandbox where the repo can be rebuilt; see `sandbox`)
     or a model spec (needs `remote=True`). A live student needs `remote=True` and `max_usd`. When the cap
     stops the run, no dataset is written and the report has `stopped`; kept attempts cost nothing on a rerun.
-    Returns the report: attempts, spend, stopped, and the manifest and "out" when a dataset was written."""
+    Returns the report: attempts, spend, stopped, and the manifest and "out" when a dataset was written.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; attempts stay stored and spend recorded, and the same call resumes."""
     from switchit import bestofn, forge, shinpan, trial
     state = _state(state_dir)
     model = trial.build_candidate(student, remote=remote, timeout=timeout, state_dir=state)
     if judge in ("rules", bestofn.VERIFIER_JUDGE):
         judge_obj = judge
     else:
-        judge_obj = shinpan.build_judge(judge, remote=remote, timeout=timeout)
+        judge_obj = shinpan.build_judge(judge, remote=remote, timeout=timeout, state_dir=state)
     options = _sandbox(sandbox) if judge == bestofn.VERIFIER_JUDGE else None
     notes = []
     if options:
-        from switchit import verifier
-        if verifier.runner_for(options) is None:
-            notes.append("No docker image and allow_host is off: shell commands are refused in the sandbox, and an "
-                         "attempt with a refused command is not used for training.")
+        notes += _sandbox_notes(options, "No docker image and allow_host is off: shell commands are refused in the "
+                                         "sandbox, and an attempt with a refused command is not used for training.")
     settings = {"n": n, "temperature": temperature, "max_kata": max_tasks, "pairs_per_kata": pairs_per_task}
     report = bestofn.build(state, category, model, judge=judge_obj, max_usd=max_usd, prices=_prices(prices),
                            max_tokens=forge.DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens,
                            validation_fraction=forge.DEFAULT_VALIDATION if validation is None else validation,
-                           seed=seed, fresh=fresh, out_dir=out_dir, verifier_options=options, progress=progress,
+                           seed=seed, fresh=fresh, out_dir=out_dir, verifier_options=options,
+                           progress=_with_stop(progress, should_stop),
                            **{key: value for key, value in settings.items() if value is not None})
     return {**report, "notes": notes}
 
@@ -1295,7 +1332,9 @@ def training_plan(category: str, method: str, *, state_dir=None, dataset=None, r
     """A portable training spec (spec-METHOD.json, runnable on any GPU; see docs/training-spec.md) and what the
     run would take. Never launches anything.
 
-    `method` is sft, distill, bestofn, dpo or deepdream. `runner="sagemaker"` adds the Amazon SageMaker
+    `method` is sft, distill, dpo or deepdream (`forge.METHODS`); to train on best-of-N winners, give sft with
+    `dataset="<state>/forge/<kind>/bestofn/dataset"` (`new_round` also takes method="bestofn" for that).
+    `runner="sagemaker"` adds the Amazon SageMaker
     command and cost. Returns {"plan", "spec_path", "plan_path"}."""
     from switchit import forge
     state = _state(state_dir)
@@ -1318,18 +1357,19 @@ def new_round(category: str, method: str, *, state_dir=None, dataset=None, after
     return {**result, "folder": str(result["folder"])}
 
 
-@_resolves_endpoints
 def evaluate_round(round_id: str, endpoint: str, *, state_dir=None, base_endpoint=None, base_results=None,
-                   remote: bool = False, max_usd=None, prices=None, max_cases: int = None, timeout=None) -> dict:
+                   remote: bool = False, max_usd=None, prices=None, max_cases: int = None, timeout=None, should_stop=None) -> dict:
     """Replay the round's tests against the trained model served at a registered endpoint, scored like the
     gate. `base_endpoint` (the base model served the same way) or `base_results` (a file) gives the paired
     base side. Needs `remote=True`; `max_usd` with `prices` (by endpoint name or model) stops before
     overspending. Then call `round_results(round_id, evaluated=True)`.
-    Returns {"round", "evaluation", "folder"}."""
+    Returns {"round", "evaluation", "folder"}.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; nothing of the evaluation is recorded."""
     from switchit import rounds
     outcome = rounds.evaluate(_state(state_dir), round_id, endpoint, base_endpoint=base_endpoint,
                               base_results=base_results, remote=remote, max_usd=max_usd, prices=_prices(prices),
-                              timeout=timeout, max_cases=max_cases)
+                              timeout=timeout, max_cases=max_cases, stop_check=_stopper(should_stop))
     return {**outcome, "folder": str(outcome["folder"])}
 
 
@@ -1346,6 +1386,10 @@ def round_results(round_id: str, *, state_dir=None, base=None, candidate=None, r
     from switchit import grading, rounds
     state = _state(state_dir)
     _, document = rounds.load_round(state, round_id)  # an unknown round is refused before any file is read
+    gate = grading.gate_settings(mode=mode, min_cases=min_cases, alpha=alpha, margin=margin,
+                                 pass_threshold=pass_threshold,
+                                 max_regression_set_regressions=max_regression_set_regressions,
+                                 max_cost_ratio=max_cost_ratio, max_latency_ratio=max_latency_ratio)
     evaluated_entry = None
     if evaluated:
         require(replay is None and base is None and candidate is None,
@@ -1367,18 +1411,16 @@ def round_results(round_id: str, *, state_dir=None, base=None, candidate=None, r
     require(both != (replay is not None),
             "give either base and candidate, or replay (or evaluated=True), not both" if both else
             "give base and candidate, or replay, or evaluated=True")
-    gate = grading.GATE_DEFAULTS
     try:
         if replay:
             # the worker's lines carry no digest: with train_digests, take each drill's from the round's drills
             digests = rounds.drill_digests(state, round_id) if train_digests else None
-            base_cases, candidate_cases = rounds.read_replay(replay, gate["pass_threshold"] if pass_threshold is None
-                                                             else pass_threshold, digests)
+            base_cases, candidate_cases = rounds.read_replay(replay, gate["pass_threshold"], digests)
         else:
             base_cases, candidate_cases = grading.read_results(base), grading.read_results(candidate)
         training = grading.read_digests(train_digests) if train_digests else None
     except OSError as error:
-        raise ContractError(f"round results: {error}") from None
+        raise ContractError(f"round_results: {error}") from None
     inputs = {"replay": bool(replay), "cases": len(base_cases), "train_digests": bool(train_digests)}
     if evaluated_entry:
         inputs["evaluated"] = {"endpoint": evaluated_entry["endpoint"]["endpoint"],
@@ -1429,12 +1471,15 @@ def retrain_gate(base, candidate, *, train_digests=None, mode: str = None, min_c
     `mode` "improve" (the candidate must be better) or "noninferior" (not worse by more than `margin`).
     Returns the comparison with "gate": {"passed", "reasons"}; `out` also writes it as JSON."""
     from switchit import grading
+    gate = grading.gate_settings(mode=mode, min_cases=min_cases, alpha=alpha, margin=margin,
+                                 pass_threshold=pass_threshold,
+                                 max_regression_set_regressions=max_regression_set_regressions,
+                                 max_cost_ratio=max_cost_ratio, max_latency_ratio=max_latency_ratio)
     try:
         base_cases, candidate_cases = grading.read_results(base), grading.read_results(candidate)
         digests = grading.read_digests(train_digests) if train_digests else None
     except OSError as error:
         raise ContractError(f"retrain gate: {error}") from None
-    gate = grading.GATE_DEFAULTS
     settings = {"mode": mode, "min_cases": min_cases, "alpha": alpha, "margin": margin,
                 "pass_threshold": pass_threshold, "max_regression_set_regressions": max_regression_set_regressions}
     result = grading.compare_results(base_cases, candidate_cases, digests, max_cost_ratio=max_cost_ratio,
@@ -1526,11 +1571,18 @@ def create_project(project: str, connection, *, checks=None, workflow=None, revi
 
 def ingest_evidence(project: str, events, *, state_dir=None) -> dict:
     """Import canonical evidence events (a list, or a file: events JSON, a SwitchIt store.db, or calls JSON).
-    Redacted on the way in. Returns {"added", "duplicates"}."""
+    Redacted on the way in. A file that cannot be read or has the wrong shape raises ContractError.
+    Returns {"added", "duplicates"}."""
     from switchit.switchup import traces
-    found = events if isinstance(events, list) else traces.read_events(events)
-    with _missing_as_value_error():
-        return traces.ingest_events(_switchup(state_dir), project, found)
+    require(isinstance(events, (list, str, Path)), "events must be a list of event objects or a file path")
+    try:
+        found = events if isinstance(events, list) else traces.read_events(events)
+        with _missing_as_value_error():
+            return traces.ingest_events(_switchup(state_dir), project, found)
+    except ContractError:
+        raise
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+        raise ContractError(f"ingest_evidence: {type(error).__name__}: {error}") from None
 
 
 def add_feedback(project: str, trace_id: str, correction: str, *, event_id=None, state_dir=None) -> dict:
@@ -1587,29 +1639,35 @@ def propose_update(project: str, round_id: str, *, proposal=None, optimizer=None
 
 
 def verify_update(project: str, round_id: str, *, live: bool = False, timeout: float = 45, max_model_calls: int = 80,
-                  max_tokens=None, state_dir=None) -> dict:
+                  max_tokens=None, state_dir=None, should_stop=None) -> dict:
     """Replay both versions against the same pinned cases and decide. Model calls need `live=True`;
-    `max_model_calls` and `max_tokens` bound them. Returns the round summary with "verified": bool."""
+    `max_model_calls` and `max_tokens` bound them. Returns the round summary with "verified": bool.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; the round is left verification_failed."""
     from switchit.switchup import loop
     from switchit.switchup.store import round_summary
     with _missing_as_value_error():
         record = loop.verify(_switchup(state_dir), project, round_id, allow_live=live, timeout=timeout,
-                             max_model_calls=max_model_calls, max_tokens=max_tokens)
+                             max_model_calls=max_model_calls, max_tokens=max_tokens,
+                             stop_check=_stopper(should_stop))
     return {**round_summary(record), "verified": record["status"] == "verified"}
 
 
 def run_update_cycle(project: str, optimizer, *, live: bool = False, timeout: float = 45, max_model_calls: int = 80,
-                     max_tokens=None, evidence_limit: int = 20, activate: bool = False, state_dir=None) -> dict:
+                     max_tokens=None, evidence_limit: int = 20, activate: bool = False, state_dir=None, should_stop=None) -> dict:
     """Prepare one model-generated improvement and verify it; with `activate=True` a passing candidate is
     activated. Needs `live=True` (the optimizer and replay legs call models).
-    Returns the round summary with "passed": bool."""
+    Returns the round summary with "passed": bool.
+
+    `should_stop()` is checked between cases: True raises `Stopped`; the round is left verification_failed."""
     from switchit.switchup import loop
     from switchit.switchup.store import round_summary
     require(live, "authorize the optimizer and replay legs with live=True")
     with _missing_as_value_error():
         record = loop.run_round(_switchup(state_dir), project, optimizer=_json_value(optimizer, "optimizer"),
                                 allow_live=True, timeout=timeout, max_model_calls=max_model_calls,
-                                max_tokens=max_tokens, evidence_limit=evidence_limit, activate_verified=activate)
+                                max_tokens=max_tokens, evidence_limit=evidence_limit, activate_verified=activate,
+                                stop_check=_stopper(should_stop))
     return {**round_summary(record), "passed": record["status"] in ("verified", "activated")}
 
 

@@ -348,9 +348,12 @@ def _judge_of(candidate: dict) -> shinpan.LLMJudge:
                             remote=candidate["provider"] != "mock")
 
 
-def judge_tasks(judge: shinpan.LLMJudge, candidate: dict, tasks: list, spend: Spend, seed: str) -> dict:
+def judge_tasks(judge: shinpan.LLMJudge, candidate: dict, tasks: list, spend: Spend, seed: str,
+                stop_check=None) -> dict:
     verdicts = []
     for task in tasks:
+        if stop_check is not None:
+            stop_check()
         request = {"messages": [{"role": "system", "content": shinpan.RUBRIC},
                                 {"role": "user", "content": shinpan.judge_prompt(task)}], "tools": []}
         if not spend.room(candidate, request):
@@ -386,21 +389,21 @@ def not_counted(whole: dict):
 # ---------------------------------------------------------------------------
 
 
-def _candidate(spec_or_candidate, remote: bool, timeout, role: str) -> dict:
+def _candidate(spec_or_candidate, remote: bool, timeout, role: str, state_dir) -> dict:
     if isinstance(spec_or_candidate, dict):
         require(spec_or_candidate.get("adapter") is not None, f"the {role} has no adapter")
         return spec_or_candidate
-    return trial.build_candidate(spec_or_candidate, remote=remote, timeout=timeout)
+    return trial.build_candidate(spec_or_candidate, remote=remote, timeout=timeout, state_dir=state_dir)
 
 
-def _judge_candidate(judge, remote: bool, timeout):
+def _judge_candidate(judge, remote: bool, timeout, state_dir):
     if judge is None:
         return None
     if isinstance(judge, str):
         require(judge.strip() != shinpan.RULES_JUDGE,
                 "the rules judge needs a recorded script, which live calls do not have; "
                 "give a model judge, e.g. judge=\"fireworks:MODEL\"")
-    return _candidate(judge, remote, timeout, "judge")
+    return _candidate(judge, remote, timeout, "judge", state_dir)
 
 
 def _stamp(now: str) -> str:
@@ -422,7 +425,8 @@ def _verdict(scored: int, gap_high, max_gap, whole: dict | None) -> tuple:
 
 def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: int = DEFAULT_DAYS,
         traces=None, judge=None, remote: bool = False, max_usd=None, prices: dict = None,
-        seed: str = "switchit", apply: bool = False, timeout: int = None, now: str = None) -> dict:
+        seed: str = "switchit", apply: bool = False, timeout: int = None, now: str = None,
+        stop_check=None) -> dict:
     """Re-check a clan's live route; write and return the report. See the module docstring.
 
     `sensei` and `judge` are specs (`KIND:MODEL`) or ready candidates with an adapter. Every refusal
@@ -439,9 +443,9 @@ def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: i
     require(isinstance(sample_size, int) and not isinstance(sample_size, bool) and sample_size >= 1,
             "sample must be 1 or more")  # checked here too: with no routed calls, sample() is never reached
     spend = Spend(max_usd, prices)
-    sensei = _candidate(sensei, remote, timeout, "sensei")
+    sensei = _candidate(sensei, remote, timeout, "sensei", state_dir)
     spend.refuse_unpriced(sensei, "sensei")
-    judge_candidate = _judge_candidate(judge, remote, timeout)
+    judge_candidate = _judge_candidate(judge, remote, timeout, state_dir)
     if judge_candidate is not None:
         spend.refuse_unpriced(judge_candidate, "judge")
     if traces is None:
@@ -455,6 +459,8 @@ def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: i
     picked = sample(joined["calls"], sample_size, seed) if joined["calls"] else []
     calls = []
     for record in picked:
+        if stop_check is not None:  # raises to stop; no report is written
+            stop_check()
         entry = score_call(sensei, record, spend)
         calls.append(entry if entry is not None else
                      {"call_id": _call_id(record), "trace_id": record.get("trace_id"), "score": None,
@@ -469,7 +475,7 @@ def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: i
     whole = None
     if judge_candidate is not None:
         judged = judge_tasks(_judge_of(judge_candidate), judge_candidate,
-                             whole_tasks(picked, records, clan, model), spend, f"{seed}:{slug}")
+                             whole_tasks(picked, records, clan, model), spend, f"{seed}:{slug}", stop_check)
         calibrated = shinpan.is_calibrated(state_dir, judged["judge"])
         min_success = rule.get("min_success")
         whole = {**judged, "calibrated": calibrated, "min_success": min_success, "min_tasks": MIN_TASKS,
@@ -518,10 +524,6 @@ def demote(routes_path, clan: str, route: dict, report: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _number(value) -> str:
-    return "-" if value is None else f"{value:.4f}"
-
-
 _NOT_COUNTED = {
     "not_calibrated": "advisory: this judge id (no recorded run to compare with) has no calibration entry",
     "no_min_success": "calibrated, but the belt sets no min_success: not counted",
@@ -530,26 +532,3 @@ _NOT_COUNTED = {
 }
 
 
-def format_report(report: dict) -> list:
-    counts, score = report["counts"], report["score"]
-    lines = [f"Re-check: {report['clan']} -> {report['route']['model']}  (sensei {report['sensei']['id']})",
-             f"  routed calls {counts['routed_lines']}, captured {counts['captured']}, uncaptured "
-             f"{counts['uncaptured']}, errors {counts['errors']}; sampled {counts['sampled']}, scored "
-             f"{counts['scored']}",
-             f"  student agrees with the sensei {_number(score['mean'])}; the sensei with itself "
-             f"{_number(report['sensei_agreement']['mean'])}",
-             f"  gap {_number(report['gap']['mean'])} (95% high {_number(report['gap']['high'])}), belt max_gap "
-             f"{report['belt']['max_gap']}" + (" (belt default)" if report["belt"]["max_gap_from"] == "default" else "")]
-    if counts["sensei_errors"] or counts["not_run"]:
-        lines.append(f"  sensei errors {counts['sensei_errors']}, not run (spend cap) {counts['not_run']}")
-    whole = report.get("whole_task")
-    if whole is not None:
-        lines.append(f"  whole tasks judged {whole['judged']} of {whole['tasks']} ({whole['errors']} judge errors, "
-                     f"left out): success {_number(whole['success_rate'])} (low {_number(whole['success_low'])}), "
-                     f"{_NOT_COUNTED.get(whole.get('not_counted'), 'counts toward the verdict')}")
-    spend = report["spend"]
-    lines.append(f"  spend ${spend['usd']:.6f} on {spend['calls']} calls" +
-                 (f" (cap ${spend['cap_usd']})" if spend["cap_usd"] is not None else ""))
-    lines.append(f"  verdict: {report['verdict']}" + (f" ({', '.join(report['reasons'])})" if report["reasons"] else ""))
-    lines.append(f"  report: {report['report']}")
-    return lines

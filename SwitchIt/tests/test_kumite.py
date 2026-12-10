@@ -209,10 +209,7 @@ class RunTests(unittest.TestCase):
         self.assertIsNone(rows["sensei (reference)"]["cost_usd"])
         self.assertEqual(rows["echo"]["stops"], {"final_reply": 6, "turn_cap": 0, "provider_error": 0})
         self.assertEqual(json.loads((self.root / "k" / kumite.RESULTS_FILE).read_text()), results)
-        lines = kumite.format_table(results)
-        self.assertIn("success", lines[0])
-        self.assertIn("$/kata", lines[0])
-        self.assertIn("NOT calibrated", lines[-1])
+        self.assertFalse(any(row["judge_calibrated"] for row in results["students"]))
 
     def test_resume_reruns_only_provider_errors(self):
         good, bad = Counting("mirror"), Counting("fail")
@@ -474,6 +471,14 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(shinpan.is_calibrated(self.state, verifier.CALIBRATION_ID))
         with self.assertRaises(ContractError):
             api.calibrate_judge(labels, state_dir=self.state, source="verifier", judge="mock:mirror")
+
+    def test_host_sandbox_is_said_in_the_notes(self):
+        found = api.run_whole_tasks(["mock:mirror"], verifier="sandbox", sandbox={"allow_host": True},
+                                    state_dir=self.state)
+        self.assertIn(verifier.HOST_WARNING, found["notes"])
+        refused = api.run_whole_tasks(["mock:mirror"], verifier="sandbox", state_dir=self.state)
+        self.assertNotIn(verifier.HOST_WARNING, refused["notes"])
+        self.assertTrue(any("allow_host is off" in note for note in refused["notes"]))
 
     def test_refusals(self):
         with self.assertRaises(providers.ProviderError) as stopped:
