@@ -47,12 +47,13 @@ class Scripted:
 
 
 class Canned:
-    def __init__(self, text):
-        self.text, self.calls = text, 0
+    def __init__(self, text, output_tokens=10):
+        self.text, self.calls, self.output_tokens = text, 0, output_tokens
 
     def replay(self, request, case=None):
         self.calls += 1
-        return {"text": self.text, "tool_calls": [], "usage": {"input_tokens": 50, "output_tokens": 10, "basis": "recorded"}}
+        return {"text": self.text, "tool_calls": [],
+                "usage": {"input_tokens": 50, "output_tokens": self.output_tokens, "basis": "recorded"}}
 
 
 def sensei(adapter=None, provider="mock", model="mock-scripted"):
@@ -323,17 +324,46 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(set(report["calls"][0]), {"call_id", "trace_id", "score", "outcome"})
 
 
+class Erring:
+    """A judge whose provider fails every time."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def replay(self, request, case=None):
+        self.calls += 1
+        return {"error": "HTTP 503", "text": "", "tool_calls": []}
+
+
+class Mixed:
+    """A judge that says success, except that its first `errors` calls fail at the provider."""
+
+    def __init__(self, errors):
+        self.calls, self.errors = 0, errors
+
+    def replay(self, request, case=None):
+        self.calls += 1
+        if self.calls <= self.errors:
+            return {"error": "HTTP 503", "text": "", "tool_calls": []}
+        return {"text": '{"success": true, "score": 0.9, "reason": "done"}', "tool_calls": [],
+                "usage": {"input_tokens": 50, "output_tokens": 10, "basis": "recorded"}}
+
+
 class WholeTaskTests(unittest.TestCase):
     """Two-call tasks: run the tests, then a text reply. The judge here fails every task."""
 
     JUDGE_ID = "llm:mock:mock-judge/r1"
+    FAILS = '{"success": false, "score": 0.1, "reason": "it did not finish"}'
 
     def setUp(self):
         self.world = World(self)
         self.world.route()
         self.world.belt(min_success=0.7)
+        self.judge = Canned(self.FAILS)
+
+    def tasks(self, count, start=0):
         opening = [{"role": "user", "content": f"fix the failing test {PRIVATE}"}]
-        for number in range(15):
+        for number in range(start, start + count):
             trace = f"task-{number}"
             self.world.line(trace)
             self.world.record(GOOD, trace, messages=opening, index=0)
@@ -341,27 +371,91 @@ class WholeTaskTests(unittest.TestCase):
             follow = opening + [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", **TOOL}]},
                                 {"role": "tool", "tool_call_id": "c1", "content": "1 passed"}]
             self.world.record({"text": DONE, "tool_calls": []}, trace, messages=follow, index=1)
-        self.judge = Canned('{"success": false, "score": 0.1, "reason": "it did not finish"}')
 
-    def run_with_judge(self):
-        return self.world.run(judge=sensei(self.judge, "mock", "mock-judge"))
+    def calibrate(self, judge_id=None):
+        shinpan.save_calibration(self.world.state, {"judge": judge_id or self.JUDGE_ID, "calibrated": True})
+
+    def run_with_judge(self, adapter=None, provider="mock", model="mock-judge", **kw):
+        return self.world.run(judge=sensei(adapter or self.judge, provider, model), **kw)
 
     def test_an_uncalibrated_judge_is_reported_but_not_counted(self):
+        self.tasks(15)
         report = self.run_with_judge()
         whole = report["whole_task"]
         self.assertEqual((whole["judge"], whole["tasks"], whole["judged"], whole["success_rate"]),
                          (self.JUDGE_ID, 15, 15, 0.0))
-        self.assertEqual((whole["calibrated"], whole["counted"]), (False, False))
+        self.assertEqual((whole["calibrated"], whole["counted"], whole["not_counted"]), (False, False, "not_calibrated"))
         self.assertEqual((report["verdict"], report["score"]["mean"]), ("ok", 1.0))
         self.assertNotIn("did not finish", Path(report["report"]).read_text())
 
     def test_a_calibrated_judge_counts_toward_the_verdict(self):
-        shinpan.save_calibration(self.world.state, {"judge": self.JUDGE_ID, "calibrated": True})
-        report = self.run_with_judge()
-        self.assertTrue(report["whole_task"]["counted"])
+        self.tasks(25)
+        self.calibrate()
+        report = self.run_with_judge(sample_size=60)
+        whole = report["whole_task"]
+        self.assertEqual((whole["scored"], whole["counted"], whole["not_counted"]), (25, True, None))
         self.assertEqual((report["verdict"], report["reasons"]), ("below_belt", ["success_below_belt"]))
 
+    def test_one_failed_task_with_good_calls_stays_ok(self):
+        self.world.calls(31, GOOD, start=100)
+        self.tasks(1)
+        self.calibrate()
+        before = self.world.routes_bytes()
+        report = self.run_with_judge(sample_size=60, apply=True)
+        whole = report["whole_task"]
+        self.assertEqual((whole["scored"], whole["success_low"]), (1, 0.0))
+        self.assertEqual((whole["counted"], whole["not_counted"]), (False, "too_few_tasks"))
+        self.assertEqual((report["verdict"], report["reasons"], report["applied"]), ("ok", [], None))
+        self.assertEqual(self.world.routes_bytes(), before)
+        self.assertIn("too few tasks", "\n".join(recheck.format_report(report)))
+
+    def test_an_all_error_judge_does_not_demote(self):
+        self.tasks(25)
+        self.calibrate()
+        before = self.world.routes_bytes()
+        report = self.run_with_judge(Erring(), sample_size=60, apply=True)
+        whole = report["whole_task"]
+        self.assertEqual((whole["judged"], whole["errors"], whole["scored"]), (25, 25, 0))
+        self.assertEqual((whole["success_rate"], whole["success_low"]), (None, None))
+        self.assertEqual((whole["counted"], whole["not_counted"]), (False, "too_many_judge_errors"))
+        self.assertEqual((report["verdict"], report["applied"]), ("ok", None))
+        self.assertEqual(self.world.routes_bytes(), before)
+
+    def test_judge_errors_are_left_out_of_the_success_rate(self):
+        self.tasks(25)
+        self.calibrate()
+        report = self.run_with_judge(Mixed(errors=3), sample_size=60)
+        whole = report["whole_task"]
+        self.assertEqual((whole["judged"], whole["errors"], whole["scored"]), (25, 3, 22))
+        self.assertEqual((whole["success_rate"], whole["counted"]), (1.0, True))
+        self.assertEqual(report["verdict"], "ok")
+
+    def test_too_many_judge_errors_are_not_counted(self):
+        self.tasks(30)
+        self.calibrate()
+        report = self.run_with_judge(Mixed(errors=7), sample_size=60)
+        whole = report["whole_task"]
+        self.assertEqual((whole["judged"], whole["errors"], whole["scored"]), (30, 7, 23))
+        self.assertEqual((whole["counted"], whole["not_counted"]), (False, "too_many_judge_errors"))
+
+    def test_a_judge_stopped_early_by_the_spend_cap_does_not_demote(self):
+        self.tasks(25)
+        self.calibrate("llm:openai:gpt-judge/r1")
+        before = self.world.routes_bytes()
+        prices = {"gpt-judge": {"input": 1000.0, "output": 1000.0}}
+        costly = Canned(self.FAILS, output_tokens=4000)  # about $4 a verdict, so the cap stops it after two
+        report = self.run_with_judge(costly, provider="openai", model="gpt-judge", sample_size=60, max_usd=10.0,
+                                     prices=prices, apply=True)
+        whole = report["whole_task"]
+        self.assertTrue(report["spend"]["stopped_at_cap"])
+        self.assertTrue(0 < whole["judged"] < recheck.MIN_TASKS)
+        self.assertEqual(whole["success_rate"], 0.0)
+        self.assertEqual((whole["counted"], whole["not_counted"]), (False, "too_few_tasks"))
+        self.assertEqual((report["verdict"], report["applied"]), ("ok", None))
+        self.assertEqual(self.world.routes_bytes(), before)
+
     def test_tasks_not_answered_entirely_by_the_student_or_not_ending_in_text_are_skipped(self):
+        self.tasks(15)
         self.world.line("half")
         self.world.record(GOOD, "half", index=0)  # ends on a tool call
         other = {"mode": "live", "category": CLAN, "confidence": 0.9, "original_model": "gpt-big",

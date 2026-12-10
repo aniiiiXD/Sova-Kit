@@ -6,7 +6,8 @@ This module samples those routed calls, asks the sensei the same request again (
 recording), and scores the student's stored answer against the sensei's fresh one with the drills'
 scoring (`bench.score_action`). The mean and the low end of its 95% range are compared with the belt's
 `min_score`. With a model judge (`--judge`), whole tasks the student answered from start to text reply
-are also judged by Shinpan; that counts toward the verdict only when the judge is calibrated.
+are also judged by Shinpan; that counts toward the verdict only when the judge is calibrated, at least
+MIN_TASKS tasks got a verdict, and the judge's own errors stayed rare. A judge error is never a failed task.
 
 Nothing changes unless asked: `--apply` demotes the route only when the low end is below the belt,
 never on too few calls, and the history line keeps the evidence. The report holds counts, scores and
@@ -30,6 +31,8 @@ RECHECK_VERSION = 1
 DEFAULT_SAMPLE = 30
 DEFAULT_DAYS = 7
 MIN_CALLS = 20
+MIN_TASKS = 20  # whole tasks with a verdict (judge errors not included) before the success rate can count
+MAX_JUDGE_ERROR_RATE = 0.2  # above this share of judge errors the whole-task part is not counted
 WORST_OUTPUT_TOKENS = 4096  # the most a single answer is assumed to cost, for the spend cap
 VERDICTS = ("too_few_calls", "below_belt", "ok")
 FALLBACK_PREFIX = "hosted endpoint failed"
@@ -319,11 +322,26 @@ def judge_tasks(judge: shinpan.LLMJudge, candidate: dict, tasks: list, spend: Sp
         spend.add(candidate, request, judge.adapter.result or {})
         verdicts.append({"trace_id": task["trace_id"], "success": verdict["success"], "score": verdict["score"],
                          "error": bool(verdict.get("error"))})
-    won = [1.0 if verdict["success"] and not verdict["error"] else 0.0 for verdict in verdicts]
+    # A judge error (provider error, malformed verdict, tool call) says nothing about the student: left out.
+    won = [1.0 if verdict["success"] else 0.0 for verdict in verdicts if not verdict["error"]]
     spread = _range(won, f"{seed}:success")
     return {"judge": judge.id, "tasks": len(tasks), "judged": len(verdicts),
-            "errors": sum(verdict["error"] for verdict in verdicts),
+            "errors": sum(verdict["error"] for verdict in verdicts), "scored": len(won),
             "success_rate": spread["mean"], "success_low": spread["low"], "verdicts": verdicts}
+
+
+def not_counted(whole: dict):
+    """Why the whole-task part does not count toward the verdict, or None when it counts."""
+    if not whole.get("calibrated"):
+        return "not_calibrated"
+    if whole.get("min_success") is None:
+        return "no_min_success"
+    judged, errors = whole.get("judged") or 0, whole.get("errors") or 0
+    if judged and errors / judged > MAX_JUDGE_ERROR_RATE:
+        return "too_many_judge_errors"
+    if (whole.get("scored") or 0) < MIN_TASKS or whole.get("success_low") is None:
+        return "too_few_tasks"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +377,7 @@ def _verdict(scored: int, low, min_score, whole: dict | None) -> tuple:
     reasons = []
     if low is None or low < min_score:
         reasons.append("score_below_belt")
-    if whole and whole.get("counted") and whole.get("success_low") is not None \
+    if whole and whole.get("counted") and not_counted(whole) is None \
             and whole["success_low"] < whole["min_success"]:
         reasons.append("success_below_belt")
     return ("below_belt" if reasons else "ok"), reasons
@@ -411,8 +429,10 @@ def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: i
                              whole_tasks(picked, records, clan, model), spend, f"{seed}:{slug}")
         calibrated = shinpan.is_calibrated(state_dir, judged["judge"])
         min_success = rule.get("min_success")
-        whole = {**judged, "calibrated": calibrated, "min_success": min_success,
-                 "counted": bool(calibrated and min_success is not None)}
+        whole = {**judged, "calibrated": calibrated, "min_success": min_success, "min_tasks": MIN_TASKS,
+                 "max_error_rate": MAX_JUDGE_ERROR_RATE}
+        whole["not_counted"] = not_counted(whole)
+        whole["counted"] = whole["not_counted"] is None
     verdict, reasons = _verdict(len(scores), spread["low"], rule["min_score"], whole)
     counts = {**joined["counts"], "sampled": len(picked), "scored": len(scores),
               "sensei_errors": sum(entry["outcome"] == "sensei_error" for entry in calls),
@@ -459,6 +479,14 @@ def _number(value) -> str:
     return "-" if value is None else f"{value:.4f}"
 
 
+_NOT_COUNTED = {
+    "not_calibrated": "NOT calibrated: not counted",
+    "no_min_success": "calibrated, but the belt sets no min_success: not counted",
+    "too_many_judge_errors": f"more than {MAX_JUDGE_ERROR_RATE:.0%} judge errors: not counted",
+    "too_few_tasks": f"too few tasks with a verdict (under {MIN_TASKS}; raise --sample): not counted",
+}
+
+
 def format_report(report: dict) -> list:
     counts, score = report["counts"], report["score"]
     lines = [f"Re-check: {report['clan']} -> {report['route']['model']}  (sensei {report['sensei']['id']})",
@@ -471,10 +499,9 @@ def format_report(report: dict) -> list:
         lines.append(f"  sensei errors {counts['sensei_errors']}, not run (spend cap) {counts['not_run']}")
     whole = report.get("whole_task")
     if whole is not None:
-        state = "counts toward the verdict" if whole["counted"] else (
-            "calibrated, but the belt sets no min_success" if whole["calibrated"] else "NOT calibrated: not counted")
-        lines.append(f"  whole tasks judged {whole['judged']} of {whole['tasks']}: success "
-                     f"{_number(whole['success_rate'])} (low {_number(whole['success_low'])}), {state}")
+        lines.append(f"  whole tasks judged {whole['judged']} of {whole['tasks']} ({whole['errors']} judge errors, "
+                     f"left out): success {_number(whole['success_rate'])} (low {_number(whole['success_low'])}), "
+                     f"{_NOT_COUNTED.get(whole.get('not_counted'), 'counts toward the verdict')}")
     spend = report["spend"]
     lines.append(f"  spend ${spend['usd']:.6f} on {spend['calls']} calls" +
                  (f" (cap ${spend['cap_usd']})" if spend["cap_usd"] is not None else ""))
@@ -524,7 +551,8 @@ def register(subparsers, add_state_args) -> None:
                      help="Perch's trace folder (default: Perch's own, Sova-Kit-data/traces/proxy)")
     sub.add_argument("--judge", default=None, metavar="SPEC",
                      help="Also judge whole tasks with a Shinpan model judge, e.g. fireworks:MODEL; counts toward "
-                          "the verdict only when calibrated and the belt sets min_success")
+                          f"the verdict only when calibrated, the belt sets min_success, at least {MIN_TASKS} tasks "
+                          "got a verdict and judge errors stayed rare")
     sub.add_argument("--remote", action="store_true",
                      help="EXPLICIT opt-in to send stored requests to live models; keys come from the environment")
     sub.add_argument("--max-usd", type=float, default=None, help="Stop before live calls would spend more than this")
