@@ -2,7 +2,7 @@
 
 Written 10 December 2026 for Forge (the training functions in `switchit.api`). This note covers how to train a small model of your own (a **disciple**) on one clan's kata so it can take over that clan's calls from your **sensei** (the model you use now). It explains which training method fits which situation, which base model to start from, how to clean the data, how to keep the sealed kata sealed, how to judge the result, and what it costs. It ends with a recommended first experiment and a staged plan.
 
-**Where it runs.** Forge writes a portable training spec (`spec.json`, see [training-spec.md](training-spec.md)) that any GPU or provider can run, and evaluates the served result at any OpenAI-chat-compatible endpoint (`api.register_endpoint`, `api.evaluate_round`). Amazon SageMaker is one runner (`--runner sagemaker`); its prices are the ones used below.
+**Where it runs.** Forge writes a portable training spec (`spec.json`, see [training-spec.md](training-spec.md)) that any GPU or provider can run, and evaluates the served result at any OpenAI-chat-compatible endpoint (`api.register_endpoint`, `api.evaluate_round`). Amazon SageMaker is one runner (`runner="sagemaker"`); its prices are the ones used below.
 
 Numbers marked **(uncertain)** are planning guesses or come from papers on other tasks. Your own first run is the measurement that counts.
 
@@ -24,7 +24,7 @@ Forge turns one clan's train kata into chat examples. Each example is the whole 
 | Method | What it learns from | Wins when | Needs | In Sova Kit |
 | --- | --- | --- | --- | --- |
 | **SFT / LoRA behaviour cloning** | The sensei's recorded actions in finished kata | The sensei is already good at the clan, and you want its behaviour at lower cost | Kata only | `api.training_plan(category, "sft")` (runnable) |
-| **Distillation from a stronger sensei** | The teacher's token distributions on student or teacher text | You have an open-weights teacher whose probabilities you can read | An open-weights sensei on the same GPU | `api.training_plan(category, "distill")` stages SFT on the teacher's answers from `forge distill` (runnable, gated like sft); token-level GKD is not built |
+| **Distillation from a stronger sensei** | The teacher's token distributions on student or teacher text | You have an open-weights teacher whose probabilities you can read | An open-weights sensei on the same GPU | `api.training_plan(category, "distill")` stages SFT on the teacher's answers from `api.distill` (runnable, gated like sft); token-level GKD is not built |
 | **On-policy / self-distillation (Deep Dream)** | Student rollouts scored by a teacher that is given hindsight | You have corrections and outcomes, not just demonstrations | A SwitchUp project with a recorded correction | `prepare.py --dream` (existing) |
 | **DPO / KTO from corrections** | Pairs (preferred vs rejected) or single good/bad labels | You have corrections or thumbs-up/down data on actions | Labelled actions | DPO on best-of-N pairs: `api.training_plan(category, "dpo")` (runnable); KTO not built |
 | **RL with verifiable rewards (GRPO / RLVR)** | Reward from a checker: tests pass, state matches | The outcome can be checked automatically and replayed in a sandbox | An executable environment | Not built |
@@ -113,7 +113,7 @@ These are the reference runner's numbers. On your own GPU or another provider, t
 | ml.p4d.24xlarge | 8 × A100 40 GB | 25.25 |
 | ml.p5.48xlarge | 8 × H100 | 63.30 |
 
-**Planning assumptions** (all uncertain; `forge plan` prints them):
+**Planning assumptions** (all uncertain; `api.training_plan` returns them):
 
 - 2,500 training tokens per second for a rank-8 LoRA on a 1.5B model in bf16 on one A10G.
 - 30 tokens per second for unbatched greedy decoding.
@@ -138,7 +138,7 @@ Every launch needs your approval of the exact command, instance, duration cap an
 
 ## 8. Recommended first experiment
 
-**SFT a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct for your largest clan with at least 100 finished train kata, on one ml.g5.xlarge with a cap of 60 minutes or less (about $1.41 at most). The worker's own check passes if the paired score gain's low end is above zero; the round is kept or discarded by `sova forge round results` (McNemar, pass-rate gain, regression set; see [training-spec.md](training-spec.md)). Then duel it against the sensei.**
+**SFT a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct for your largest clan with at least 100 finished train kata, on one ml.g5.xlarge with a cap of 60 minutes or less (about $1.41 at most). The worker's own check passes if the paired score gain's low end is above zero; the round is kept or discarded by `api.round_results` (McNemar, pass-rate gain, regression set; see [training-spec.md](training-spec.md)). Then compare it with the reference model (`api.compare_models`, `api.run_whole_tasks`).**
 
 ```sh
 python3 -c 'from switchit import api; api.build_dataset("CLAN", finished_only=True, max_tokens=4096)'
@@ -161,4 +161,4 @@ Even if the adapter does not pass, the run tells you four things: how the base m
 5. **Stage 4, on-policy.** Connect Deep Dream or GKD to clan kata, so the disciple learns from its own mistakes against a teacher.
 6. **Stage 5, verifiable rewards.** Once a sandbox can replay whole tasks and check them (tests pass, state matches), run GRPO/RLVR on the clan's tasks.
 
-Promote with `katana promote` only after the duel passes an approved belt. Watch in shadow first.
+Promote with `api.promote_route` only after that comparison passes an approved bar (`api.approve_bar`). Watch in shadow first.
