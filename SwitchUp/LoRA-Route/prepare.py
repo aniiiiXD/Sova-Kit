@@ -1,4 +1,4 @@
-"""Prepare a local SageMaker bundle for the supervised pilot or a Deep Dream."""
+"""Prepare a local SageMaker bundle for the supervised pilot, a Deep Dream or a Forge disciple."""
 from argparse import ArgumentParser
 from itertools import product
 from pathlib import Path
@@ -29,6 +29,7 @@ REVISION = '989aa7980e4cf806f80c7fef2b1adb7bc71aa306'
 IMAGE = ('763104351884.dkr.ecr.us-east-1.amazonaws.com/vllm@sha256:'
          '23c809c9f619014b1be84e1c35f0c8e7f4e47756cab96261b3b2087fe955a107')
 REGION = 'us-east-1'
+INSTANCE = 'ml.g5.xlarge'
 RATE = 1.408
 RUNTIME_SECONDS = 2700
 PENDING_SECONDS = 7200
@@ -140,6 +141,8 @@ def main():
     parser.add_argument('--state-dir', type=Path, default=workspace_dir() / 'platform' / 'switchup',
                         help='SwitchUp workspace directory for Deep Dream')
     parser.add_argument('--parent-artifact', type=Path, help='Extracted artifacts from a Deep Dream that passed replay')
+    parser.add_argument('--forge', type=Path, metavar='DATASET_DIR',
+                        help="Train a clan's disciple on a 'sova forge dataset' folder, gated on its shuriken drills")
     args = parser.parse_args()
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,61}[a-z0-9]', args.job_name):
         parser.error('job name must be lowercase alphanumeric with internal hyphens')
@@ -149,11 +152,32 @@ def main():
         parser.error('prefix must be a nonempty S3 path')
     if bool(args.dream) != bool(args.round) or (args.parent_artifact and not args.dream):
         parser.error('--dream and --round must be supplied together; --parent-artifact requires both')
+    if args.forge and args.dream:
+        parser.error('--forge and --dream are separate training methods')
 
     config = {'model': MODEL, 'revision': REVISION, 'seed': 814, 'epochs': 4, 'batch_size': 4,
               'rank': 8, 'alpha': 16, 'learning_rate': 0.0004, 'system_prompt': SYSTEM}
-    parent = None
-    if args.dream:
+    parent, copies, runtime = None, {}, RUNTIME_SECONDS
+    if args.forge:
+        from switchit import forge
+        try:
+            dataset = forge.load_dataset(args.forge)
+            drills = forge.check_drills(dataset)
+            seconds = forge.estimate_seconds(dataset['tokens']['train'], dataset['tokens']['validation'],
+                                             len(drills['cases']))
+            runtime = forge.runtime_cap(seconds['total'])
+        except (KeyError, OSError, ValueError) as error:
+            parser.error(str(error))
+        config.pop('system_prompt')
+        config.update(training_method='forge-sft', epochs=forge.SFT_EPOCHS, batch_size=8, learning_rate=0.0002,
+                      max_context_tokens=dataset['settings']['max_tokens'], replay_tokens=forge.REPLAY_TOKENS,
+                      replay_context_tokens=forge.REPLAY_CONTEXT_TOKENS, min_gate_cases=10,
+                      clan=dataset['clan'], dataset_digest=dataset['dataset_digest'], drills_digest=drills['digest'])
+        copies = {'forge-train.jsonl': args.forge / 'train.jsonl',
+                  'forge-validation.jsonl': args.forge / 'validation.jsonl',
+                  'forge-dataset.json': args.forge / 'manifest.json'}
+        staged = {'drills.json': drills}
+    elif args.dream:
         if not (args.state_dir / 'switchup.sqlite3').is_file():
             parser.error('the specified SwitchUp workspace does not exist')
         try:
@@ -167,10 +191,10 @@ def main():
                 parent, config['parent_adapter_sha256'] = _parent_adapter(args.parent_artifact, dream, config)
         except (KeyError, OSError, ValueError) as error:
             parser.error(str(error))
-        training_name, training_rows = 'lessons.json', lessons
+        staged = {'lessons.json': lessons, 'workflow.json': workflow, 'suite.json': suite}
     else:
         training_rows, workflow, suite = documents()
-        training_name = 'training.json'
+        staged = {'training.json': training_rows, 'workflow.json': workflow, 'suite.json': suite}
         config['training_method'] = 'supervised-lora'
 
     local = kit_data_dir(SWITCHUP_ROOT.parent) / 'runs' / 'sagemaker' / args.job_name
@@ -182,12 +206,15 @@ def main():
         shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'distillation.py', payload / 'distillation.py')
         if parent:
             shutil.copyfile(parent, payload / 'parent-adapter.safetensors')
+    if args.forge:
+        shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'forge_sft.py', payload / 'forge_sft.py')
+    for name, source in copies.items():
+        shutil.copyfile(source, payload / name)
     with zipfile.ZipFile(payload / 'switchit.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted((SWITCHIT_ROOT / 'switchit').rglob('*.py')):
             archive.write(path, path.relative_to(SWITCHIT_ROOT).as_posix())
-    _write(payload / training_name, training_rows)
-    _write(payload / 'workflow.json', workflow)
-    _write(payload / 'suite.json', suite)
+    for name, document in staged.items():
+        _write(payload / name, document)
     config['files'] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(payload.iterdir())}
     _write(payload / 'manifest.json', config)
     job = {
@@ -197,12 +224,13 @@ def main():
         'InputDataConfig': [{'ChannelName': 'payload', 'DataSource': {'S3DataSource': {
             'S3DataType': 'S3Prefix', 'S3Uri': f'{root}/input/', 'S3DataDistributionType': 'FullyReplicated'}}}],
         'OutputDataConfig': {'S3OutputPath': f'{root}/output/'},
-        'ResourceConfig': {'InstanceType': 'ml.g5.xlarge', 'InstanceCount': 1, 'VolumeSizeInGB': 40},
-        'StoppingCondition': {'MaxRuntimeInSeconds': RUNTIME_SECONDS, 'MaxPendingTimeInSeconds': PENDING_SECONDS},
+        'ResourceConfig': {'InstanceType': INSTANCE, 'InstanceCount': 1, 'VolumeSizeInGB': 40},
+        'StoppingCondition': {'MaxRuntimeInSeconds': runtime, 'MaxPendingTimeInSeconds': PENDING_SECONDS},
         'EnableNetworkIsolation': False,
         'Environment': {'HF_HUB_DISABLE_TELEMETRY': '1', 'TOKENIZERS_PARALLELISM': 'false', 'HF_HOME': '/tmp/switchup-hf'},
         'Tags': [{'Key': 'Project', 'Value': 'SwitchUP'},
-                 {'Key': 'Scope', 'Value': 'deep-dream' if args.dream else 'synthetic-weights-pilot'}],
+                 {'Key': 'Scope', 'Value': 'forge-sft' if args.forge else
+                  'deep-dream' if args.dream else 'synthetic-weights-pilot'}],
     }
     request = local / 'training-job.json'
     _write(request, job)
@@ -211,11 +239,16 @@ def main():
     launch = local / 'launch.sh'
     launch.write_text(f'#!/bin/bash\nset -euo pipefail\n{stage}\n{submit}\n', encoding='utf-8')
     launch.chmod(0o700)
+    if args.forge:
+        counts = {'clan': dataset['clan'], 'training_examples': dataset['counts']['examples']['train'],
+                  'validation_examples': dataset['counts']['examples']['validation'],
+                  'drill_cases': len(drills['cases'])}
+    else:
+        counts = {'lesson_sources' if args.dream else 'training_rows': len(lessons if args.dream else training_rows),
+                  'heldout_cases': sum(case['split'] == 'holdout' for case in suite['cases'])}
     print(json.dumps({'model': MODEL, 'revision': REVISION, 'job': args.job_name,
-          'training_method': config['training_method'],
-          'lesson_sources' if args.dream else 'training_rows': len(training_rows),
-          'heldout_cases': sum(case['split'] == 'holdout' for case in suite['cases']),
-          'runtime_minutes': RUNTIME_SECONDS // 60, 'compute_at_runtime_limit_usd': round(RATE * RUNTIME_SECONDS / 3600, 3),
+          'training_method': config['training_method'], **counts,
+          'runtime_minutes': runtime // 60, 'compute_at_runtime_limit_usd': round(RATE * runtime / 3600, 3),
           'launch': shlex.join(['bash', str(launch)]), 'submit': submit,
           'results': f'{root}/output/{args.job_name}/output/model.tar.gz'}, indent=2))
 

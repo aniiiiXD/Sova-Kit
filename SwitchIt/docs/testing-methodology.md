@@ -54,6 +54,8 @@ Planted corpus (`planted_corpus`, deterministic by seed): five kinds of coding w
 
 Reading the numbers. Purity alone rewards many small clans, so read it beside NMI and ARI. When there is no answer key (real data), the clans of all the data stand in as labels for the classifier check, which then measures agreement, not truth.
 
+**Known fragility: k near a tie.** When two kinds of work are close, Roost's choice of k can flip on tiny float differences (Python 3.12 made `sum()` of floats more exact, so 3.10 and 3.12+ can disagree on the same data). The usual result is two kinds merged into one clan. The classifier, built from the train side only, then scores lower for that seed and refuses new work less often. The tests therefore ask most seeds to meet the bar and every seed to clear a lower floor, and `grading clans` reports per-seed numbers so a merge shows up.
+
 ## 4. Retraining
 
 Retraining (a LoRA adapter; see `SwitchUp/LoRA-Route/README.md`, worker in `SwitchUp/Retraining/worker.py`) is graded by comparing the adapter with the base model on the same cases. The method, and what `sova grading retrain` checks from two results files:
