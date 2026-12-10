@@ -300,7 +300,11 @@ class ManifestTests(unittest.TestCase):
             manifest = bestofn.build(state, CLAN, student(Policy()), n=1)["manifest"]
             text = (dataset(state) / "train.jsonl").read_text() + (dataset(state) / "validation.jsonl").read_text()
             self.assertNotIn(secret, text)
-            self.assertGreater(manifest["counts"]["redacted_strings"], 0)
+            # the stored attempts are redacted already (kumite redacts the transcript it hands back)
+            attempts = (bestofn.bestofn_dir(state, CLAN) / bestofn.ATTEMPTS_FILE).read_text()
+            self.assertNotIn(secret, attempts)
+            self.assertIn("[REDACTED_KEY]", attempts)
+            self.assertEqual(manifest["counts"]["redacted_strings"], 0)
 
 
 class ResumeAndCapTests(unittest.TestCase):

@@ -710,6 +710,60 @@ class ResultsTests(RepoCase):
 # ---------------------------------------------------------------------------
 
 
+class RedactionTests(RepoCase):
+    """A made-up key in a tracked file never reaches the student, its requests or the stored rollout."""
+
+    KEY = "sk-madeupkey0123456789abcdefTEST"
+    AWS = "AKIAMADEUPKEY0TEST12"
+
+    def secret_repo(self):
+        repo = Path(self.tmp) / "secret"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        (repo / "calc.py").write_text(BUGGY, encoding="utf-8")
+        (repo / "test_calc.py").write_text(TESTS, encoding="utf-8")
+        (repo / "settings.py").write_text(f'KEY = "{self.KEY}"\nAWS = "{self.AWS}"\nOWNER = "dev@example.invalid"\n',
+                                          encoding="utf-8")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "calc", date="2026-01-01T00:00:00Z")
+        return str(repo), git(repo, "rev-parse", "HEAD")
+
+    def assertClean(self, text):
+        for secret in (self.KEY, self.AWS, "dev@example.invalid"):
+            self.assertNotIn(secret, text)
+
+    def test_reads_and_command_output_are_redacted(self):
+        repo, commit = self.secret_repo()
+        kata = repo_kata("codex:s", repo, commit=commit)
+        with contextlib.redirect_stderr(io.StringIO()), verifier.open_sandbox(kata, HOST) as box:
+            self.assertIn(self.KEY, Path(box.root, "settings.py").read_text(encoding="utf-8"))  # the copy is real
+            read = box("Read", {"file_path": f"{repo}/settings.py"})
+            shown = box("Bash", {"command": "cat settings.py"})
+            printed = box("Bash", {"command": "python3 -c \"print(open('settings.py').read())\""})
+        for answer in (read, shown, printed):
+            self.assertTrue(answer["ok"])
+            self.assertClean(answer["content"])
+            self.assertIn("[REDACTED_KEY]", answer["content"])
+            self.assertIn("[EMAIL]", answer["content"])
+        self.assertIn("     1\tKEY = ", read["content"])  # whitespace and line numbers are kept
+
+    def test_a_live_students_requests_and_rollout_hold_no_key(self):
+        repo, commit = self.secret_repo()
+        entry = kumite.build_dojo([repo_kata("codex:s", repo, commit=commit)], max_kata=None)[CLAN]["kata"][0]
+        adapter = Scripted({"tool_calls": [{"name": "Read", "arguments": {"file_path": f"{repo}/settings.py"}}]},
+                           {"tool_calls": [{"name": "Bash", "arguments": {"command": "cat settings.py"}}]},
+                           {"text": "Done; mail dev@example.invalid if it breaks."})
+        transcript = []
+        with contextlib.redirect_stderr(io.StringIO()), verifier.open_sandbox(entry, HOST) as box:
+            rollout = kumite.run_kata(student("mock:s", adapter), entry, [], executor=box, transcript=transcript)
+        self.assertEqual(rollout["stop"], "final_reply")
+        self.assertEqual(len(adapter.requests), 3)
+        self.assertClean(json.dumps(adapter.requests))
+        self.assertClean(json.dumps(transcript))
+        self.assertClean(json.dumps(rollout))
+        self.assertIn("[EMAIL]", rollout["final_reply"])
+
+
 class KumiteTests(RepoCase):
     def dojo(self):
         return kumite.build_dojo([repo_kata("codex:k", self.repo, commit=self.first)], max_kata=None)[CLAN]
@@ -765,6 +819,26 @@ class KumiteTests(RepoCase):
         self.assertEqual((len(fixer.requests), len(wrong.requests)), (0, 0))
         self.assertEqual(rows["mock:wrong"]["success_rate"], 0.0)
         self.assertRepoUntouched()
+
+    def test_a_belt_needs_the_verifier_calibrated_where_it_decided(self):
+        out_dir = Path(self.tmp) / "belt"
+        rule = {"min_success": 0.0}
+        fixer = Scripted(edit_call(self.repo, "a + b"), {"text": "Fixed."})
+        with contextlib.redirect_stderr(io.StringIO()):
+            results = kumite.run_kumite(self.dojo(), [student("mock:fixer", fixer)], out_dir, rule=rule,
+                                        calibrated=True, verifier_options=HOST, now="2026-12-10T10:00:00Z")
+        [row] = results["students"]
+        self.assertEqual((row["decided_by"], row["judge_calibrated"], row["verifier_calibrated"]),
+                         ({"judge": 0, "verifier": 1}, True, False))
+        self.assertEqual((row["passed"], row["reasons"]), (False, ["verifier_not_calibrated"]))
+        self.assertIn("verifier: decided 1 verdict(s) (NOT calibrated", "\n".join(kumite.format_table(results)))
+        with contextlib.redirect_stderr(io.StringIO()):  # resumed: nothing runs again, only the verdict changes
+            results = kumite.run_kumite(self.dojo(), [student("mock:fixer", fixer)], out_dir, rule=rule,
+                                        calibrated=False, verifier_calibrated=True, verifier_options=HOST)
+        [row] = results["students"]
+        self.assertEqual((row["passed"], row["reasons"]), (True, []))  # the judge decided nothing here
+        stored = kumite.read_rollouts(out_dir / kumite.ROLLOUTS_FILE)
+        self.assertIn("(executed: ran for real", shinpan.judge_prompt(stored[0]))
 
     def test_a_student_that_does_nothing_is_not_passed(self):
         repo, commit = make_green_repo(self.tmp)

@@ -22,7 +22,7 @@ Forge turns one clan's train kata into chat examples. Each example is the whole 
 | Method | What it learns from | Wins when | Needs | In Sova Kit |
 | --- | --- | --- | --- | --- |
 | **SFT / LoRA behaviour cloning** | The sensei's recorded actions in finished kata | The sensei is already good at the clan, and you want its behaviour at lower cost | Kata only | `forge plan --method sft` (runnable) |
-| **Distillation from a stronger sensei** | The teacher's token distributions on student or teacher text | You have an open-weights teacher whose probabilities you can read | An open-weights sensei on the same GPU | `--method distill` (plan only) |
+| **Distillation from a stronger sensei** | The teacher's token distributions on student or teacher text | You have an open-weights teacher whose probabilities you can read | An open-weights sensei on the same GPU | `forge plan --method distill` stages SFT on the teacher's answers from `forge distill` (runnable, gated like sft); token-level GKD is not built |
 | **On-policy / self-distillation (Deep Dream)** | Student rollouts scored by a teacher that is given hindsight | You have corrections and outcomes, not just demonstrations | A SwitchUp project with a recorded correction | `prepare.py --dream` (existing) |
 | **DPO / KTO from corrections** | Pairs (preferred vs rejected) or single good/bad labels | You have corrections or thumbs-up/down data on actions | Labelled actions | DPO on best-of-N pairs: `forge plan --method dpo` (runnable); KTO not built |
 | **RL with verifiable rewards (GRPO / RLVR)** | Reward from a checker: tests pass, state matches | The outcome can be checked automatically and replayed in a sandbox | An executable environment | Not built |

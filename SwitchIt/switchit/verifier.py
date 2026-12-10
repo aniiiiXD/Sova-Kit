@@ -16,7 +16,10 @@ Kumite answers a student's tool calls from the recording. The Verifier asks what
   only the student's copy mounted) with an image you give, or on this machine only with
   `--allow-host`, which warns loudly every run. Commands that look destructive
   (`shinpan.is_destructive`, sudo, git push, curl | sh, writes outside the copy) and `cd` out of the
-  copy are not run in either case. Other tools get an `unsupported` answer and are counted.
+  copy are not run in either case. Other tools get an `unsupported` answer and are counted. Every
+  answer (file text, command output) is redacted the way import redacts recorded results
+  (`redaction.redact_literal`) before the student sees it. The copy holds every tracked file of the
+  repo at the commit, so the student can read all of them; untracked files are never copied.
 - **Checks** (`finish`): the rebuild, no destructive call, and the test and build commands the
   recorded kata ran (pytest, python -m pytest/unittest, npm/pnpm/yarn test, cargo, go, make with no
   target or test/check/build/all, tox; at most 5), each run as just that part of the recorded
@@ -32,7 +35,9 @@ Kumite answers a student's tool calls from the recording. The Verifier asks what
   nothing the student writes into the copy's `.git` runs on this machine.
 
 Results go one line each to `kumite/<clan>/verified.jsonl`, newest line per rollout winning, and
-Kumite uses a non-null `passed` in place of the judge's verdict (`shinpan.apply_verified`).
+Kumite uses a non-null `passed` in place of the judge's verdict (`shinpan.apply_verified`). Those
+verdicts are measured against your labels like a judge's (`sova shinpan calibrate --source verifier`,
+recorded under CALIBRATION_ID), and a belt counts them only once that entry is calibrated.
 """
 
 from __future__ import annotations
@@ -52,10 +57,11 @@ import sys
 import tempfile
 import uuid
 
-from switchit import bench, roost, shinpan
+from switchit import bench, redaction, roost, shinpan
 from switchit.contracts import ContractError, require
 
 VERIFIER_VERSION = 2  # 2: a check counts only if it failed at the starting commit
+CALIBRATION_ID = f"verifier/v{VERIFIER_VERSION}"  # its entry in shinpan/calibration.json
 VERIFIED_FILE = "verified.jsonl"
 MODES = ("replay", "sandbox")
 DEFAULT_OPTIONS = {"image": None, "allow_host": False, "cpus": "2", "memory": "2g", "pids_limit": 256,
@@ -783,10 +789,14 @@ class Sandbox:
     # -- answers -------------------------------------------------------------
 
     def _answer(self, kind, ok, content, reason=None) -> dict:
+        """What the student gets back. File text and command output go through the importers' redaction
+        (`redaction.redact_literal`, whitespace kept) before the cap, as recorded results were at import:
+        a live student never sees a key or an address that sits in a tracked file or a command's output."""
         self.kinds[kind] += 1
         if reason:
             self.blocked[reason] += 1
-        return {"content": _cap(content), "ok": bool(ok), "kind": kind, "blocked": bool(reason)}
+        text = redaction.redact_literal(content if isinstance(content, str) else str(content or ""), limit=None)
+        return {"content": _cap(text), "ok": bool(ok), "kind": kind, "blocked": bool(reason)}
 
     def __call__(self, name, arguments) -> dict:
         arguments = bench._arguments(arguments)

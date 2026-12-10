@@ -2,16 +2,26 @@
 
 A route earns its place on drills from your sealed kata. Once Perch `--strike` sends a clan's calls to
 the student, its real answers are in Perch's trace files and each routing choice is in the route log.
-This module samples those routed calls, asks the sensei the same request again (no hint from the
-recording), and scores the student's stored answer against the sensei's fresh one with the drills'
-scoring (`bench.score_action`). The mean and the low end of its 95% range are compared with the belt's
-`min_score`. With a model judge (`--judge`), whole tasks the student answered from start to text reply
-are also judged by Shinpan; that counts toward the verdict only when the judge is calibrated, at least
-MIN_TASKS tasks got a verdict, and the judge's own errors stayed rare. A judge error is never a failed task.
+This module samples those routed calls and asks the sensei each request twice (no hint from the
+recording). The student's stored answer is scored against the first sensei answer with the drills'
+scoring (`bench.score_action`), and so is the second sensei answer: that is the baseline, how well the
+sensei agrees with itself on the same request. A fresh answer is never a recorded action, so the
+belt's `min_score` (set for drill scores against recorded actions) is not the yardstick here. The
+verdict is relative, as a duel's gap is: per call, the gap is the sensei's self-agreement minus the
+student's agreement, and the high end of the mean gap's 95% range must not pass the belt's `max_gap`
+(the belt default when the belt sets none). A student that agrees with the sensei as well as the
+sensei agrees with itself has a gap of about zero and is kept, whatever the absolute scores are.
 
-Nothing changes unless asked: `--apply` demotes the route only when the low end is below the belt,
-never on too few calls, and the history line keeps the evidence. The report holds counts, scores and
-ids, never message text.
+With a model judge (`--judge`), whole tasks the student answered from start to text reply are also
+judged by Shinpan. Those tasks have no recorded run to compare with, and `shinpan calibrate` measured
+the judge on prompts that had one, so the verdicts are kept under a separate judge id
+(`.../no-reference`) and count toward the verdict only once that id has its own calibration entry
+(and the belt sets `min_success`, at least MIN_TASKS tasks got a verdict and the judge's own errors
+stayed rare). Until then they are advisory. A judge error is never a failed task.
+
+Nothing changes unless asked: `--apply` demotes the route only on `below_belt`, never on too few
+calls, and the history line keeps the evidence. The report holds counts, scores and ids, never
+message text.
 """
 from __future__ import annotations
 
@@ -35,6 +45,7 @@ MIN_TASKS = 20  # whole tasks with a verdict (judge errors not included) before 
 MAX_JUDGE_ERROR_RATE = 0.2  # above this share of judge errors the whole-task part is not counted
 WORST_OUTPUT_TOKENS = 4096  # the most a single answer is assumed to cost, for the spend cap
 VERDICTS = ("too_few_calls", "below_belt", "ok")
+NO_REFERENCE = "/no-reference"  # suffix of the judge id for tasks with no recorded run
 FALLBACK_PREFIX = "hosted endpoint failed"
 LIVE_MATCH = "live"  # a live tool call really ran and got its real result; Shinpan reads this as on-script
 
@@ -222,30 +233,52 @@ def _request(record: dict) -> dict:
     return {"messages": list(request.get("messages") or []), "tools": list(request.get("tools") or [])}
 
 
-def score_call(sensei: dict, record: dict, spend: Spend) -> dict | None:
-    """Ask the sensei the stored request again and score the student's stored answer against it.
-
-    Returns None when the spend cap leaves no room for the call."""
-    request = _request(record)
+def _ask(sensei: dict, request: dict, case_id: str, spend: Spend):
+    """One sensei answer, or None when the spend cap leaves no room for it."""
     if not spend.room(sensei, request):
         return None
-    result = sensei["adapter"].replay(request, {"case_id": f"recheck:{_call_id(record)}"})
+    result = sensei["adapter"].replay(request, {"case_id": case_id})
     if not isinstance(result, dict):
         result = {"error": "adapter returned no result"}
     spend.add(sensei, request, result)
+    return result
+
+
+def score_call(sensei: dict, record: dict, spend: Spend) -> dict | None:
+    """Ask the sensei the stored request twice; score the student's stored answer against the first
+    answer (`score`), and the second answer against the first (`sensei_score`, the baseline).
+
+    Returns None when the spend cap leaves no room for the first call; a second call the cap stops is
+    `not_run` and is not scored."""
+    request = _request(record)
     entry = {"call_id": _call_id(record), "trace_id": record.get("trace_id")}
-    if result.get("error"):
-        return {**entry, "score": None, "outcome": "sensei_error"}
+    first = _ask(sensei, request, f"recheck:{_call_id(record)}", spend)
+    if first is None:
+        return None
+    second = None if first.get("error") else _ask(sensei, request, f"recheck:{_call_id(record)}:again", spend)
+    if first.get("error") or (second is not None and second.get("error")):
+        return {**entry, "score": None, "sensei_score": None, "outcome": "sensei_error"}
+    if second is None:
+        return {**entry, "score": None, "sensei_score": None, "outcome": "not_run"}
     student = record.get("response") or {}
-    scored = bench.score_action(_expected(result), {"text": student.get("text"),
-                                                   "tool_calls": student.get("tool_calls") or []})
-    return {**entry, "score": scored["score"], "outcome": scored["outcome"]}
+    scored = bench.score_action(_expected(first), {"text": student.get("text"),
+                                                  "tool_calls": student.get("tool_calls") or []})
+    baseline = bench.score_action(_expected(first), {"text": second.get("text"),
+                                                    "tool_calls": second.get("tool_calls") or []})
+    return {**entry, "score": scored["score"], "sensei_score": baseline["score"], "outcome": scored["outcome"]}
 
 
 def _range(values: list, seed: str) -> dict:
     means = trial._bootstrap(values, seed)
     mean = round(sum(values) / len(values), 4) if values else None
     return {"mean": mean, "low": trial._low(means), "high": trial._high(means)}
+
+
+def max_gap_of(rule: dict) -> tuple:
+    """(max_gap, where it came from): the belt's own, else the belt default."""
+    if rule.get("max_gap") is not None:
+        return rule["max_gap"], "belt"
+    return bar_rules.DEFAULTS["max_gap"], "default"
 
 
 # ---------------------------------------------------------------------------
@@ -306,9 +339,15 @@ class _Metered:
         return self.result
 
 
+def judge_id_of(candidate: dict) -> str:
+    """The id whole-task verdicts are kept under: the model judge's id plus NO_REFERENCE, so a calibration
+    measured on Kumite prompts (which had a recorded run) does not count for these."""
+    return f"llm:{candidate['provider']}:{candidate['model']}/r{shinpan.RUBRIC_VERSION}{NO_REFERENCE}"
+
+
 def _judge_of(candidate: dict) -> shinpan.LLMJudge:
-    judge_id = f"llm:{candidate['provider']}:{candidate['model']}/r{shinpan.RUBRIC_VERSION}"
-    return shinpan.LLMJudge(_Metered(candidate["adapter"]), judge_id, remote=candidate["provider"] != "mock")
+    return shinpan.LLMJudge(_Metered(candidate["adapter"]), judge_id_of(candidate),
+                            remote=candidate["provider"] != "mock")
 
 
 def judge_tasks(judge: shinpan.LLMJudge, candidate: dict, tasks: list, spend: Spend, seed: str) -> dict:
@@ -371,12 +410,12 @@ def _stamp(now: str) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
 
 
-def _verdict(scored: int, low, min_score, whole: dict | None) -> tuple:
+def _verdict(scored: int, gap_high, max_gap, whole: dict | None) -> tuple:
     if scored < MIN_CALLS:
         return "too_few_calls", []
     reasons = []
-    if low is None or low < min_score:
-        reasons.append("score_below_belt")
+    if gap_high is None or round(gap_high, 4) > max_gap:
+        reasons.append("gap_above_belt")
     if whole and whole.get("counted") and not_counted(whole) is None \
             and whole["success_low"] < whole["min_success"]:
         reasons.append("success_below_belt")
@@ -420,9 +459,13 @@ def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: i
         calls.append(entry if entry is not None else
                      {"call_id": _call_id(record), "trace_id": record.get("trace_id"), "score": None,
                       "outcome": "not_run"})
-    scores = [entry["score"] for entry in calls if entry["score"] is not None]
+    paired = [entry for entry in calls if entry["score"] is not None]
+    scores = [entry["score"] for entry in paired]
     slug = bench.category_slug(clan)
     spread = _range(scores, f"{seed}:{slug}")
+    baseline = _range([entry["sensei_score"] for entry in paired], f"{seed}:{slug}:sensei")
+    gap = _range([round(entry["sensei_score"] - entry["score"], 6) for entry in paired], f"{seed}:{slug}:gap")
+    max_gap, max_gap_from = max_gap_of(rule)
     whole = None
     if judge_candidate is not None:
         judged = judge_tasks(_judge_of(judge_candidate), judge_candidate,
@@ -433,7 +476,7 @@ def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: i
                  "max_error_rate": MAX_JUDGE_ERROR_RATE}
         whole["not_counted"] = not_counted(whole)
         whole["counted"] = whole["not_counted"] is None
-    verdict, reasons = _verdict(len(scores), spread["low"], rule["min_score"], whole)
+    verdict, reasons = _verdict(len(scores), gap["high"], max_gap, whole)
     counts = {**joined["counts"], "sampled": len(picked), "scored": len(scores),
               "sensei_errors": sum(entry["outcome"] == "sensei_error" for entry in calls),
               "not_run": sum(entry["outcome"] == "not_run" for entry in calls)}
@@ -443,8 +486,8 @@ def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: i
         "route": {key: route.get(key) for key in ("model", "provider", "candidate", "accepted_at")},
         "window": {"days": days, "since": route.get("accepted_at")}, "seed": seed,
         "sensei": {"id": sensei.get("id"), "provider": sensei.get("provider"), "model": sensei.get("model")},
-        "counts": counts, "score": spread, "min_calls": MIN_CALLS,
-        "belt": {"min_score": rule["min_score"], "min_success": rule.get("min_success"),
+        "counts": counts, "score": spread, "sensei_agreement": baseline, "gap": gap, "min_calls": MIN_CALLS,
+        "belt": {"max_gap": max_gap, "max_gap_from": max_gap_from, "min_success": rule.get("min_success"),
                  "reviewed": rule["reviewed"]},
         "verdict": verdict, "reasons": reasons, "whole_task": whole,
         "calls": calls, "spend": spend.summary(), "applied": None,
@@ -463,8 +506,8 @@ def demote(routes_path, clan: str, route: dict, report: dict) -> dict:
     current = router.load_routes(routes_path)["routes"].get(clan) or {}
     require(current.get("model") == route.get("model") and current.get("accepted_at") == route.get("accepted_at"),
             f"the route for {clan!r} changed while it was re-checked; run the re-check again")
-    evidence = {"report": report["report"], "score_low": report["score"]["low"],
-                "min_score": report["belt"]["min_score"], "cases": report["counts"]["scored"]}
+    evidence = {"report": report["report"], "gap_high": report["gap"]["high"],
+                "max_gap": report["belt"]["max_gap"], "cases": report["counts"]["scored"]}
     restored = router.rollback(routes_path, clan, now=report["at"], evidence=evidence, action="demote")
     kept = None if restored is None else {key: restored.get(key) for key in ("model", "provider", "candidate")}
     return {"action": "demote", "removed": route.get("model"), "restored": kept}
@@ -480,7 +523,7 @@ def _number(value) -> str:
 
 
 _NOT_COUNTED = {
-    "not_calibrated": "NOT calibrated: not counted",
+    "not_calibrated": "advisory: this judge id (no recorded run to compare with) has no calibration entry",
     "no_min_success": "calibrated, but the belt sets no min_success: not counted",
     "too_many_judge_errors": f"more than {MAX_JUDGE_ERROR_RATE:.0%} judge errors: not counted",
     "too_few_tasks": f"too few tasks with a verdict (under {MIN_TASKS}; raise --sample): not counted",
@@ -493,8 +536,10 @@ def format_report(report: dict) -> list:
              f"  routed calls {counts['routed_lines']}, captured {counts['captured']}, uncaptured "
              f"{counts['uncaptured']}, errors {counts['errors']}; sampled {counts['sampled']}, scored "
              f"{counts['scored']}",
-             f"  score {_number(score['mean'])} (95% low {_number(score['low'])}), belt min_score "
-             f"{report['belt']['min_score']}"]
+             f"  student agrees with the sensei {_number(score['mean'])}; the sensei with itself "
+             f"{_number(report['sensei_agreement']['mean'])}",
+             f"  gap {_number(report['gap']['mean'])} (95% high {_number(report['gap']['high'])}), belt max_gap "
+             f"{report['belt']['max_gap']}" + (" (belt default)" if report["belt"]["max_gap_from"] == "default" else "")]
     if counts["sensei_errors"] or counts["not_run"]:
         lines.append(f"  sensei errors {counts['sensei_errors']}, not run (spend cap) {counts['not_run']}")
     whole = report.get("whole_task")
@@ -523,7 +568,8 @@ def cmd_recheck(args) -> int:
         print(f"  Fewer than {MIN_CALLS} calls were scored, so nothing is judged and nothing is demoted.")
     if report["verdict"] != "below_belt":
         return 0
-    print(f"WARNING: {args.clan} is below its belt on live calls.", file=sys.stderr)
+    print(f"WARNING: {args.clan} is below its belt on live calls: it agrees with the sensei less than the "
+          "sensei agrees with itself, by more than the belt's max_gap.", file=sys.stderr)
     applied = report["applied"]
     if applied is None:
         print("  Nothing changed. Demote with: sova katana recheck ... --apply (or sova katana demote)")
@@ -550,9 +596,10 @@ def register(subparsers, add_state_args) -> None:
     sub.add_argument("--traces", default=None, metavar="DIR",
                      help="Perch's trace folder (default: Perch's own, Sova-Kit-data/traces/proxy)")
     sub.add_argument("--judge", default=None, metavar="SPEC",
-                     help="Also judge whole tasks with a Shinpan model judge, e.g. fireworks:MODEL; counts toward "
-                          f"the verdict only when calibrated, the belt sets min_success, at least {MIN_TASKS} tasks "
-                          "got a verdict and judge errors stayed rare")
+                     help="Also judge whole tasks with a Shinpan model judge, e.g. fireworks:MODEL. Advisory: counts "
+                          f"toward the verdict only when its {NO_REFERENCE} judge id has its own calibration entry, "
+                          f"the belt sets min_success, at least {MIN_TASKS} tasks got a verdict and judge errors "
+                          "stayed rare")
     sub.add_argument("--remote", action="store_true",
                      help="EXPLICIT opt-in to send stored requests to live models; keys come from the environment")
     sub.add_argument("--max-usd", type=float, default=None, help="Stop before live calls would spend more than this")

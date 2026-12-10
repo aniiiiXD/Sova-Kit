@@ -9,7 +9,8 @@ refuses to accept a route under an unreviewed rule.
 Two optional fields grade whole tasks from Kumite (`kumite.py`) rather than single steps:
 `min_success` (the low end of the task success rate's 95% range) and `max_success_gap` (how far below
 the sensei's success rate a student may finish, the high end of its range). They are unset by default
-and kept out of DEFAULTS; once a belt sets either, its Shinpan judge must also be calibrated.
+and kept out of DEFAULTS; once a belt sets either, whatever decided the successes must also be
+calibrated: the Shinpan judge for the rollouts it decided, the Verifier for the ones it decided.
 
 Prices use the `--prices` format: {"model": {"input": dollars per million, "output": ...}}.
 """
@@ -29,7 +30,8 @@ DEFAULTS = {"min_score": 0.8, "max_cost_usd": None, "max_cost_ratio": 1.0, "max_
 REASONS = ("too_few_cases", "score_below_bar", "no_reference", "gap_above_bar", "no_cost_limit",
            "cost_unknown", "cost_above_bar", "cost_ratio_unknown", "cost_ratio_above_bar")
 SUCCESS_FIELDS = ("min_success", "max_success_gap")
-SUCCESS_REASONS = ("success_below_belt", "success_gap_above_belt", "judge_not_calibrated")
+SUCCESS_REASONS = ("success_below_belt", "success_gap_above_belt", "judge_not_calibrated",
+                   "verifier_not_calibrated")
 
 NOTE = ("Your bar: what a model must meet before a category may be routed to it. "
         "A draft routes nothing; set reviewed to true when a rule is yours.")
@@ -233,8 +235,10 @@ def success_reasons(rule: dict, measured: dict) -> list:
     """The Kumite part of `judge`, in SUCCESS_REASONS order; empty when the rule sets neither field.
 
     `measured` may carry `success_low` (the low end of the task success rate's 95% range),
-    `success_gap_high` (the high end of how far below the sensei it finishes tasks) and
-    `judge_calibrated`. A missing number fails, never passes, and so does an uncalibrated judge."""
+    `success_gap_high` (the high end of how far below the sensei it finishes tasks), `judge_calibrated`,
+    `verifier_calibrated` and `decided_by` ({"judge": n, "verifier": m}, how many verdicts each gave).
+    Each source that decided a verdict must be calibrated; without `decided_by` the judge must be. A
+    missing number fails, never passes, and so does an uncalibrated source."""
     if all(rule.get(name) is None for name in SUCCESS_FIELDS):
         return []
     reasons = []
@@ -246,8 +250,13 @@ def success_reasons(rule: dict, measured: dict) -> list:
         gap = measured.get("success_gap_high")
         if gap is None or round(gap, 4) > rule["max_success_gap"]:
             reasons.append("success_gap_above_belt")
-    if measured.get("judge_calibrated") is not True:
+    decided = measured.get("decided_by")
+    if not isinstance(decided, dict) or not any(decided.values()):
+        decided = {"judge": 1}
+    if decided.get("judge") and measured.get("judge_calibrated") is not True:
         reasons.append("judge_not_calibrated")
+    if decided.get("verifier") and measured.get("verifier_calibrated") is not True:
+        reasons.append("verifier_not_calibrated")
     return reasons
 
 

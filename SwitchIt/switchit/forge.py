@@ -690,6 +690,9 @@ def register(subparsers, add_state_args) -> None:
     add_state_args(sub)
     sub.add_argument("--clan", required=True, help="The clan (category) name or its file slug")
     sub.add_argument("--method", required=True, choices=METHODS)
-    sub.add_argument("--dataset", default=None, help="Dataset folder (default: <state-dir>/forge/<clan>/dataset)")
+    sub.add_argument("--dataset", default=None,
+                     help="Dataset folder. Default by method, under <state-dir>/forge/<clan>/: sft dataset, "
+                          "distill distill/dataset, dpo bestofn/dataset; deepdream reads a SwitchUp project, "
+                          "not a dataset")
     sub.add_argument("--job-name", default=None, help="SageMaker job name (default: forge-METHOD-CLAN)")
     sub.set_defaults(func=cmd_plan)

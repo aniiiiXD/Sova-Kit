@@ -56,6 +56,23 @@ class Canned:
                 "usage": {"input_tokens": 50, "output_tokens": self.output_tokens, "basis": "recorded"}}
 
 
+PHRASED = "All the tests pass now; I fixed the parser in two places."
+REPHRASED = "Done - two parser bugs fixed, every test passes."
+
+
+class TwoMinds:
+    """A sensei that words the same answer two ways, in turn: asked twice, it agrees with itself only
+    partly (0.66 by the drill scoring), far under a min_score of 0.8."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def replay(self, request, case=None):
+        self.calls += 1
+        return {"text": PHRASED if self.calls % 2 else REPHRASED, "tool_calls": [],
+                "usage": {"input_tokens": 100, "output_tokens": 20, "basis": "recorded"}}
+
+
 def sensei(adapter=None, provider="mock", model="mock-scripted"):
     return {"id": f"{provider}:{model}", "provider": provider, "model": model, "adapter": adapter or Scripted()}
 
@@ -142,9 +159,10 @@ class VerdictTests(unittest.TestCase):
         before = self.world.routes_bytes()
         report = self.world.run()
         self.assertEqual(report["verdict"], "below_belt")
-        self.assertEqual(report["reasons"], ["score_below_belt"])
+        self.assertEqual(report["reasons"], ["gap_above_belt"])
         self.assertEqual(report["counts"]["scored"], 30)
         self.assertEqual(report["score"]["low"], 0.0)
+        self.assertEqual((report["sensei_agreement"]["mean"], report["gap"]["high"]), (1.0, 1.0))
         self.assertEqual({call["outcome"] for call in report["calls"]}, {"no_tool_call"})
         self.assertIsNone(report["applied"])
         self.assertEqual(self.world.routes_bytes(), before)
@@ -163,7 +181,7 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(routes["routes"][CLAN], older)
         last = routes["history"][-1]
         self.assertEqual((last["action"], last["category"], last["model"], last["removed"]), ("demote", CLAN, OLDER, STUDENT))
-        self.assertEqual(last["evidence"], {"report": report["report"], "score_low": 0.0, "min_score": 0.8, "cases": 30})
+        self.assertEqual(last["evidence"], {"report": report["report"], "gap_high": 1.0, "max_gap": 0.05, "cases": 30})
         self.assertEqual(json.loads(Path(report["report"]).read_text())["applied"]["restored"]["model"], OLDER)
 
     def test_apply_with_no_previous_route_removes_it(self):
@@ -182,6 +200,33 @@ class VerdictTests(unittest.TestCase):
         self.assertIsNone(report["applied"])
         self.assertEqual(self.world.routes_bytes(), before)
 
+    def test_a_student_as_good_as_the_sensei_is_kept_though_under_min_score(self):
+        self.world.calls(30, {"text": REPHRASED, "tool_calls": []})
+        before = self.world.routes_bytes()
+        report = self.world.run(sensei(TwoMinds()), apply=True)
+        self.assertLess(report["score"]["high"], 0.8)  # the belt's min_score would have demoted it
+        self.assertEqual(report["score"]["mean"], report["sensei_agreement"]["mean"])
+        self.assertEqual((report["gap"]["mean"], report["gap"]["high"]), (0.0, 0.0))
+        self.assertEqual((report["verdict"], report["reasons"], report["applied"]), ("ok", [], None))
+        self.assertEqual(self.world.routes_bytes(), before)
+
+    def test_a_planted_bad_student_is_caught_against_a_noisy_sensei(self):
+        for start, answer in ((0, {"text": "ok", "tool_calls": []}), (100, GOOD)):  # a junk reply; a tool call
+            world = World(self)
+            world.route()
+            world.calls(30, answer, start=start)
+            report = world.run(sensei(TwoMinds()), apply=True)
+            self.assertEqual((report["verdict"], report["reasons"]), ("below_belt", ["gap_above_belt"]))
+            self.assertGreater(report["gap"]["mean"], report["belt"]["max_gap"])
+            self.assertEqual(report["applied"]["action"], "demote")
+
+    def test_the_belts_max_gap_is_the_margin(self):
+        self.world.belt(max_gap=0.3)  # a lenient belt keeps the junk replier, whose gap is about 0.16
+        self.world.calls(30, {"text": "ok", "tool_calls": []})
+        report = self.world.run(sensei(TwoMinds()))
+        self.assertEqual((report["belt"]["max_gap"], report["belt"]["max_gap_from"], report["verdict"]),
+                         (0.3, "belt", "ok"))
+
     def test_too_few_calls_never_demotes(self):
         self.world.calls(10, BAD)
         before = self.world.routes_bytes()
@@ -194,7 +239,7 @@ class VerdictTests(unittest.TestCase):
         adapter = Scripted()
         self.world.calls(3, GOOD)
         self.world.run(sensei(adapter))
-        self.assertEqual(adapter.calls, 3)
+        self.assertEqual(adapter.calls, 6)  # each request twice: the second answer is the baseline
         self.assertTrue(all("historical" not in case for case in adapter.cases))
 
     def test_sensei_errors_are_not_scored(self):
@@ -279,17 +324,19 @@ class SpendTests(unittest.TestCase):
     def test_the_cap_stops_sensei_calls(self):
         adapter = Scripted()
         report = self.world.run(sensei(adapter, "openai", "gpt-sensei"), max_usd=5.0, prices=self.prices, remote=True)
-        self.assertTrue(0 < adapter.calls < 30)
+        scored = report["counts"]["scored"]
+        self.assertTrue(0 < scored < 30)
+        self.assertIn(adapter.calls, (2 * scored, 2 * scored + 1))  # a pair the cap cut in half is not scored
         self.assertLessEqual(report["spend"]["usd"], 5.0)
         self.assertTrue(report["spend"]["stopped_at_cap"])
         self.assertEqual(report["spend"]["calls"], adapter.calls)
-        self.assertEqual(report["counts"]["not_run"], 30 - adapter.calls)
+        self.assertEqual(report["counts"]["not_run"], 30 - scored)
         self.assertEqual(report["spend"]["basis"], "recorded")
         self.assertAlmostEqual(report["spend"]["usd"], adapter.calls * 0.12, places=6)
 
     def test_a_mock_sensei_costs_nothing(self):
         report = self.world.run()
-        self.assertEqual((report["spend"]["usd"], report["spend"]["calls"]), (0.0, 30))
+        self.assertEqual((report["spend"]["usd"], report["spend"]["calls"]), (0.0, 60))
 
     def test_a_live_sensei_is_refused_without_remote(self):
         with self.assertRaises(providers.ProviderError):
@@ -321,7 +368,7 @@ class ReportTests(unittest.TestCase):
         text = Path(report["report"]).read_text()
         for secret in (PRIVATE, "fix the failing test", "MOCK ECHO", "You are a coding agent", "pytest -q"):
             self.assertNotIn(secret, text)
-        self.assertEqual(set(report["calls"][0]), {"call_id", "trace_id", "score", "outcome"})
+        self.assertEqual(set(report["calls"][0]), {"call_id", "trace_id", "score", "sensei_score", "outcome"})
 
 
 class Erring:
@@ -352,7 +399,7 @@ class Mixed:
 class WholeTaskTests(unittest.TestCase):
     """Two-call tasks: run the tests, then a text reply. The judge here fails every task."""
 
-    JUDGE_ID = "llm:mock:mock-judge/r1"
+    JUDGE_ID = "llm:mock:mock-judge/r1/no-reference"
     FAILS = '{"success": false, "score": 0.1, "reason": "it did not finish"}'
 
     def setUp(self):
@@ -395,6 +442,16 @@ class WholeTaskTests(unittest.TestCase):
         whole = report["whole_task"]
         self.assertEqual((whole["scored"], whole["counted"], whole["not_counted"]), (25, True, None))
         self.assertEqual((report["verdict"], report["reasons"]), ("below_belt", ["success_below_belt"]))
+
+    def test_a_calibration_measured_with_a_recorded_run_does_not_count(self):
+        self.tasks(25)
+        self.calibrate("llm:mock:mock-judge/r1")  # what 'shinpan calibrate' records for Kumite prompts
+        report = self.run_with_judge(sample_size=60)
+        whole = report["whole_task"]
+        self.assertEqual((whole["judge"], whole["counted"], whole["not_counted"]),
+                         (self.JUDGE_ID, False, "not_calibrated"))
+        self.assertEqual((report["verdict"], report["reasons"]), ("ok", []))
+        self.assertIn("advisory", "\n".join(recheck.format_report(report)))
 
     def test_one_failed_task_with_good_calls_stays_ok(self):
         self.world.calls(31, GOOD, start=100)
@@ -440,7 +497,7 @@ class WholeTaskTests(unittest.TestCase):
 
     def test_a_judge_stopped_early_by_the_spend_cap_does_not_demote(self):
         self.tasks(25)
-        self.calibrate("llm:openai:gpt-judge/r1")
+        self.calibrate("llm:openai:gpt-judge/r1/no-reference")
         before = self.world.routes_bytes()
         prices = {"gpt-judge": {"input": 1000.0, "output": 1000.0}}
         costly = Canned(self.FAILS, output_tokens=4000)  # about $4 a verdict, so the cap stops it after two

@@ -224,5 +224,30 @@ class CalibrationTests(unittest.TestCase):
             self.assertIn("calibrated", shinpan.format_calibration(report)[0])
 
 
+class VerifierVerdictTests(unittest.TestCase):
+    def test_what_the_verifier_decides(self):
+        changed, empty = {"files": 1}, {"files": 0}
+        found = {"pass": {"passed": True, "diff": changed}, "fail": {"passed": False, "diff": empty},
+                 "null": {"passed": None, "diff": changed}, "error": {"passed": True, "error": "boom", "diff": changed},
+                 "no-change": {"passed": True, "diff": empty}}
+        self.assertEqual({key: shinpan.verifier_decision(value) for key, value in found.items()},
+                         {"pass": True, "fail": False, "null": None, "error": None, "no-change": None})
+        verdicts = shinpan.verifier_verdicts(found, "verifier/v2")
+        self.assertEqual({key: value["success"] for key, value in verdicts.items()}, {"pass": True, "fail": False})
+        self.assertEqual(verdicts["pass"]["judge"], "verifier/v2")
+        merged = shinpan.apply_verified({key: {"success": False} for key in found}, found)
+        self.assertEqual([key for key, value in merged.items() if value.get("verified")], ["pass", "fail"])
+
+    def test_sandbox_calls_are_described_as_executed(self):
+        ran = rollout(calls=[("bash", {"command": "pytest"}, None), ("bash", {"command": "rm -rf /"}, None)])
+        ran["steps"][0]["tool_calls"][0]["executed"] = "shell"
+        ran["steps"][0]["tool_calls"][1].update(executed="shell", blocked=True)
+        prompt = shinpan.judge_prompt(ran)
+        self.assertIn("(executed: ran for real, got its real result)", prompt)
+        self.assertIn("(blocked: not run)", prompt)
+        self.assertNotIn("(off-script)", prompt)
+        self.assertIn("(off-script)", shinpan.judge_prompt(rollout(calls=[("bash", {"command": "ls"}, None)])))
+
+
 if __name__ == "__main__":
     unittest.main()

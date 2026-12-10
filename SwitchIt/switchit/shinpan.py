@@ -12,7 +12,9 @@ stored rollout, so a new judge can grade old rollouts without running them again
 A judge is trusted for a belt only once it is calibrated: `calibrate` compares its verdicts with a
 person's yes/no labels for the same rollouts. It counts as calibrated with at least MIN_LABELS
 labels, both answers among them, and a false-pass rate (judge says yes, person says no, out of the
-person's no's) of at most MAX_FALSE_PASS.
+person's no's) of at most MAX_FALSE_PASS. The Verifier, whose verdicts replace the judge's where it
+decides (`apply_verified`), is calibrated the same way under its own id (`verifier_verdicts`), on the
+labelled rollouts it decided.
 """
 
 from __future__ import annotations
@@ -156,6 +158,8 @@ def _call_line(call: dict, marked: bool = True) -> str:
     line = f"- {call.get('name')} {_short(arguments, PROMPT_ARGS_LIMIT)}"
     if not marked:
         return line
+    if call.get("executed"):  # a sandbox rollout: the call really ran (or was refused), whatever the recording did
+        return line + (" (blocked: not run)" if call.get("blocked") else " (executed: ran for real, got its real result)")
     return line + (" (on-script)" if call.get("matched") is not None else " (off-script)")
 
 
@@ -284,6 +288,28 @@ def judge_rollouts(judge, rollouts: list, path) -> dict:
     return verdicts
 
 
+def verifier_decision(found):
+    """The Verifier's verdict on one rollout (True or False), or None when it decided nothing: no result,
+    an error, a null `passed`, or a pass with an empty diff (no evidence, left to the judge)."""
+    if not (isinstance(found, dict) and isinstance(found.get("passed"), bool) and not found.get("error")):
+        return None
+    diff = found.get("diff")
+    if found["passed"] and isinstance(diff, dict) and not diff.get("files"):
+        return None
+    return found["passed"]
+
+
+def verifier_verdicts(verified: dict, judge_id: str) -> dict:
+    """Verdict-shaped records for the rollouts the Verifier decided, to `calibrate` it like a judge."""
+    found = {}
+    for rollout_id, result in (verified or {}).items():
+        decided = verifier_decision(result)
+        if decided is not None:
+            found[rollout_id] = {"judge": judge_id, "rollout_id": rollout_id, "success": decided,
+                                 "score": 1.0 if decided else 0.0, "reason": "verifier", "error": None}
+    return found
+
+
 def apply_verified(verdicts: dict, verified: dict) -> dict:
     """Verdicts with the Verifier's word in place of the judge's where it gave one.
 
@@ -295,13 +321,10 @@ def apply_verified(verdicts: dict, verified: dict) -> dict:
     merged = {}
     for rollout_id, verdict in (verdicts or {}).items():
         found = (verified or {}).get(rollout_id)
-        if isinstance(found, dict) and isinstance(found.get("passed"), bool) and not found.get("error"):
-            diff = found.get("diff")
-            if found["passed"] and isinstance(diff, dict) and not diff.get("files"):
-                merged[rollout_id] = verdict
-                continue
-            verdict = {**(verdict or {"judge": None, "rollout_id": rollout_id}), "success": found["passed"],
-                       "score": 1.0 if found["passed"] else 0.0,
+        decided = verifier_decision(found)
+        if decided is not None:
+            verdict = {**(verdict or {"judge": None, "rollout_id": rollout_id}), "success": decided,
+                       "score": 1.0 if decided else 0.0,
                        "reason": f"verifier: {found.get('reason') or ''}"[:REASON_LIMIT], "error": None,
                        "verified": True}
         merged[rollout_id] = verdict

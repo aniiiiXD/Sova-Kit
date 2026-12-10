@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from switchit import bar, bench, cli, kumite, providers, router, shinpan, trial
+from switchit import bar, bench, cli, kumite, providers, router, shinpan, trial, verifier
 from switchit.contracts import ContractError, fingerprint
 
 CLAN = "pytest + failing + .py"
@@ -288,6 +288,21 @@ class BarTests(unittest.TestCase):
         self.assertTrue(bar.judge({**rule, "min_success": None, "max_success_gap": None}, measured)["passed"])
 
 
+    def test_the_source_that_decided_must_be_calibrated(self):
+        rule = {**bar.DEFAULTS, "min_cases": 1, "max_gap": None, "min_success": 0.6}
+        measured = {"score": 0.9, "cases": 5, "cost_ratio": 0.5, "success_low": 0.8}
+        only_verifier = {**measured, "decided_by": {"judge": 0, "verifier": 5}}
+        self.assertEqual(bar.judge(rule, {**only_verifier, "judge_calibrated": True})["reasons"],
+                         ["verifier_not_calibrated"])  # a calibrated judge does not vouch for the Verifier
+        self.assertTrue(bar.judge(rule, {**only_verifier, "verifier_calibrated": True})["passed"])
+        mixed = {**measured, "decided_by": {"judge": 2, "verifier": 3}}
+        self.assertEqual(bar.judge(rule, {**mixed, "verifier_calibrated": True})["reasons"], ["judge_not_calibrated"])
+        self.assertEqual(bar.judge(rule, mixed)["reasons"], ["judge_not_calibrated", "verifier_not_calibrated"])
+        self.assertTrue(bar.judge(rule, {**mixed, "judge_calibrated": True, "verifier_calibrated": True})["passed"])
+        # a row from before decided_by: the judge, as before
+        self.assertEqual(bar.judge(rule, {**measured, "verifier_calibrated": True})["reasons"], ["judge_not_calibrated"])
+
+
 def duel_tests():
     cases = [{"case_id": f"c{n}", "trajectory_id": f"t{n}", "step_index": 1, "recorded_model": "big-model",
               "recorded_usage": {"input_tokens": 1000, "output_tokens": 50},
@@ -409,6 +424,40 @@ class CommandTests(unittest.TestCase):
         self.assertIn("fail (success_gap_above_belt)", printed)  # no sensei, so no gap to check
         printed = self.run_cli("kumite", "--sensei", "mock:mirror", "--student", "mock:mirror", "--max-kata", "3")
         self.assertIn("  pass", printed)
+
+    def write_verified(self, outcomes):
+        """verified.jsonl for made-up rollouts: outcome is True, False, None (left to the judge) or 'empty'."""
+        folder = kumite.kumite_dir(self.state, CLAN)
+        for rollout_id, outcome in outcomes.items():
+            passed = True if outcome == "empty" else outcome
+            files = 0 if outcome == "empty" else 1
+            verifier.append_verified(folder / verifier.VERIFIED_FILE, {
+                "verifier_version": verifier.VERIFIER_VERSION, "rollout_id": rollout_id, "kata_id": "k",
+                "passed": passed, "checks": [], "reason": "made up", "runner": "host",
+                "diff": {"files": files, "insertions": files, "deletions": 0}, "error": None, "calls": {}})
+
+    def test_calibrate_the_verifier_against_labels(self):
+        outcomes = {f"v{i:02d}": i % 2 == 0 for i in range(24)}
+        outcomes.update({"judged": None, "nothing-changed": "empty"})
+        self.write_verified(outcomes)
+        labels = self.state / "labels.jsonl"
+        labels.write_text("".join(json.dumps({"rollout_id": key, "label": "yes" if value is True or key == "judged"
+                                              else "no"}) + "\n" for key, value in outcomes.items()))
+        printed = self.run_cli("shinpan", "calibrate", "--source", "verifier", "--labels", str(labels))
+        self.assertIn(f"Shinpan {verifier.CALIBRATION_ID}: calibrated", printed)
+        self.assertIn("2 labelled rollout(s) were not decided by the Verifier", printed)
+        entry = shinpan.load_calibration(self.state)["judges"][verifier.CALIBRATION_ID]
+        self.assertEqual((entry["labels"], entry["unmatched"], entry["false_pass"]), (24, 2, 0.0))
+        self.assertFalse(shinpan.is_calibrated(self.state, "rules/v1"))  # the judge's entry is its own
+        # three of your no's that the Verifier passed: false-pass 0.25, over the 0.1 the judge must meet too
+        flipped = {key: (True if key in ("v01", "v03", "v05") else value) for key, value in outcomes.items()}
+        self.write_verified(flipped)
+        printed = self.run_cli("shinpan", "calibrate", "--source", "verifier", "--labels", str(labels))
+        self.assertIn("NOT calibrated", printed)
+        self.assertFalse(shinpan.is_calibrated(self.state, verifier.CALIBRATION_ID))
+        with self.assertRaises(SystemExit):
+            cli.main(["shinpan", "calibrate", "--source", "verifier", "--judge", "mock:mirror", "--labels", str(labels),
+                      "--state-dir", str(self.state)])
 
     def test_refusals(self):
         with self.assertRaises(SystemExit) as stopped:

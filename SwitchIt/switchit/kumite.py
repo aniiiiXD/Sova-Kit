@@ -32,7 +32,7 @@ from pathlib import Path
 import sys
 
 from switchit import bar as bar_rules
-from switchit import bench, shinpan, trial, verifier
+from switchit import bench, redaction, shinpan, trial, verifier
 from switchit._run_utils import utc_now_iso
 from switchit.contracts import ContractError, fingerprint, require, version
 from switchit.storage import atomic_write_json
@@ -52,7 +52,7 @@ ERROR_LIMIT = 300
 STOPS = ("final_reply", "turn_cap", "provider_error")
 SKIPS = ("no_user_request", "no_action")
 DUEL_FIELDS = ("success_rate", "success_low", "success_gap", "success_gap_high", "off_script_rate",
-               "judge", "judge_calibrated")
+               "judge", "judge_calibrated", "verifier_calibrated", "decided_by")
 
 
 def kumite_dir(state_dir, category: str) -> Path:
@@ -220,14 +220,21 @@ def _rollout_id(student: str, entry: dict, steps: list, stop: str, mode: str = "
     return "r" + fingerprint(parts)[:12]
 
 
+def _kept(text: str) -> str:
+    """A student's text as stored in a rollout: redacted as import redacts, then cut to TEXT_LIMIT."""
+    return redaction.redact_literal(text, limit=None)[:TEXT_LIMIT]
+
+
 def run_kata(candidate: dict, entry: dict, tools: list, executor=None, transcript=None) -> dict:
     """Play one kata through to its end on one candidate; an exception from the adapter is not caught.
 
     The adapter gets the conversation so far and, as an offline hint only mock adapters read, the
     recorded action at the same turn. With an `executor` (a Verifier sandbox: `executor(name,
     arguments) -> {content, ok, kind, blocked}`) each tool call gets what the executor returns instead
-    of the recorded result; `matched` is still worked out against the recording. A `transcript` list
-    receives the whole conversation at the end."""
+    of the recorded result (the sandbox redacts it first); `matched` is still worked out against the
+    recording. A `transcript` list receives the whole conversation at the end, redacted. The stored
+    step texts and final reply are redacted too; the rollout's tool-call arguments are kept exactly,
+    since `verify rollout` runs them again."""
     found = entry["script"]
     pairs, actions = found["pairs"], found["actions"]
     messages, later = copy.deepcopy(found["opening"]), list(found["later_users"])
@@ -250,7 +257,7 @@ def run_kata(candidate: dict, entry: dict, tools: list, executor=None, transcrip
             break
         text = result.get("text") if isinstance(result.get("text"), str) else ""
         calls = [call for call in result.get("tool_calls") or [] if isinstance(call, dict)]
-        step = {"turn": turn, "text": text[:TEXT_LIMIT], "tool_calls": []}
+        step = {"turn": turn, "text": _kept(text), "tool_calls": []}
         steps.append(step)
         if calls:
             sent, answers = [], []
@@ -286,7 +293,7 @@ def run_kata(candidate: dict, entry: dict, tools: list, executor=None, transcrip
         stop, final = "final_reply", text
         break
     if transcript is not None:
-        transcript.extend(copy.deepcopy(messages))
+        transcript.extend(redaction.redact_literal_value(messages, limit=None))
     calls = [call for step in steps for call in step.get("tool_calls") or []]
     mode = "replay" if executor is None else "sandbox"
     return {
@@ -296,7 +303,7 @@ def run_kata(candidate: dict, entry: dict, tools: list, executor=None, transcrip
         "student": candidate["id"], "provider": candidate.get("provider"), "model": candidate.get("model"),
         "reference": bool(candidate.get("reference")),
         "task": found["task"], "max_turns": entry["max_turns"],
-        "turns": len(steps), "stop": stop, "error": error, "final_reply": final[:TEXT_LIMIT] if final is not None else None,
+        "turns": len(steps), "stop": stop, "error": error, "final_reply": _kept(final) if final is not None else None,
         "tool_calls": len(calls), "matched": sum(call["matched"] is not None for call in calls),
         "off_script": sum(call["matched"] is None for call in calls), "reached": sorted(reached),
         **tokens, "usage_basis": "recorded" if bases and all(b == "recorded" for b in bases) else "estimated",
@@ -377,12 +384,13 @@ def _won(verdict) -> float:
 
 
 def _row(candidate: dict, kata: list, done: dict, verdicts: dict, judge_id: str, calibrated: bool,
-         prices, seed: str, reference=None) -> dict:
+         prices, seed: str, reference=None, verifier_calibrated: bool = False) -> dict:
     rollouts = [done[(candidate["id"], entry["kata_id"])] for entry in kata if (candidate["id"], entry["kata_id"]) in done]
     finished = [rollout for rollout in rollouts if rollout["stop"] != "provider_error"]
     judged = {rollout["kata_id"]: verdicts.get(rollout["rollout_id"]) for rollout in finished}
     wins = {kata_id: _won(verdict) for kata_id, verdict in judged.items()}
     judge_errors = sum(1 for verdict in judged.values() if verdict is None or verdict.get("error"))
+    verified = sum(1 for verdict in judged.values() if verdict and verdict.get("verified"))
     calls = sum(rollout["tool_calls"] for rollout in finished)
     price = bar_rules.price_for(candidate.get("model"), prices)
     costs = [cost for cost in (bar_rules.cost_usd(r["input_tokens"], r["output_tokens"], price) for r in finished)
@@ -401,7 +409,10 @@ def _row(candidate: dict, kata: list, done: dict, verdicts: dict, judge_id: str,
            "input_tokens": sum(rollout["input_tokens"] for rollout in finished),
            "output_tokens": sum(rollout["output_tokens"] for rollout in finished),
            "usage_basis": trial._usage_basis(finished), "cost_usd": _mean(costs, 6),
-           "judge": judge_id, "judge_calibrated": bool(calibrated), "passed": None, "reasons": []}
+           "judge": judge_id, "judge_calibrated": bool(calibrated),
+           "verifier_calibrated": bool(verifier_calibrated),
+           "decided_by": {"judge": len(judged) - verified, "verifier": verified},
+           "passed": None, "reasons": []}
     if reference is not None:
         shared = sorted(set(wins) & set(reference))
         differences = [reference[kata_id] - wins[kata_id] for kata_id in shared]
@@ -422,24 +433,26 @@ def _verdict_on(rule, row: dict) -> None:
 
 
 def _results(dojo: dict, candidates: list, done: dict, verdicts: dict, judge_id: str, calibrated: bool,
-             rule, prices, now) -> dict:
+             rule, prices, now, verifier_calibrated: bool = False) -> dict:
     kata = dojo["kata"]
     digest = fingerprint(sorted(entry["digest"] for entry in kata))
     sensei = next((candidate for candidate in candidates if candidate.get("reference")), None)
     sensei_wins = None
     if sensei is not None:
-        sensei_row = _row(sensei, kata, done, verdicts, judge_id, calibrated, prices, digest)
+        sensei_row = _row(sensei, kata, done, verdicts, judge_id, calibrated, prices, digest,
+                          verifier_calibrated=verifier_calibrated)
         sensei_wins = sensei_row["_wins"]
     rows = []
     for candidate in candidates:
         row = _row(candidate, kata, done, verdicts, judge_id, calibrated, prices, digest,
-                   None if candidate.get("reference") else sensei_wins)
+                   None if candidate.get("reference") else sensei_wins, verifier_calibrated)
         row.pop("_wins")
         _verdict_on(rule, row)
         rows.append(row)
     return {"kumite_version": KUMITE_VERSION, "category": dojo["category"],
             "slug": bench.category_slug(dojo["category"]), "kata": len(kata), "kata_digest": digest,
             "skipped": dojo.get("skipped") or {}, "judge": judge_id, "judge_calibrated": bool(calibrated),
+            "verifier": verifier.CALIBRATION_ID, "verifier_calibrated": bool(verifier_calibrated),
             "bar": {name: rule.get(name) for name in bar_rules.SUCCESS_FIELDS} if rule else None,
             "prices_given": bool(prices), "reference": sensei["id"] if sensei else None,
             "students": rows, "finished_at": now or utc_now_iso()}
@@ -461,7 +474,7 @@ def _check(dojo: dict, candidates: list) -> None:
 
 def run_kumite(dojo: dict, candidates: list, out_dir, judge=None, rule: dict = None, prices: dict = None,
                resume: bool = True, calibrated: bool = False, rejudge: bool = False, progress=None,
-               now: str = None, verifier_options: dict = None) -> dict:
+               now: str = None, verifier_options: dict = None, verifier_calibrated: bool = False) -> dict:
     """Run every candidate through every kata of one clan, judge the rollouts, write results.json.
 
     With `resume`, finished rollouts in rollouts.jsonl for unchanged kata are kept and provider-error
@@ -469,8 +482,10 @@ def run_kumite(dojo: dict, candidates: list, out_dir, judge=None, rule: dict = N
     removed first (verdicts stay, keyed by rollout). With `rejudge` no student is contacted: only
     stored rollouts are judged, and missing kata count as errors. With `verifier_options` each kata
     runs in a Verifier sandbox (`verifier.open_sandbox`) and its result is appended to verified.jsonl.
-    A non-null verifier `passed` stands in for the judge's verdict (`shinpan.apply_verified`).
-    An exception from an adapter stops the run with every finished rollout kept."""
+    A non-null verifier `passed` stands in for the judge's verdict (`shinpan.apply_verified`); each row
+    counts the verdicts each source decided (`decided_by`) and carries `verifier_calibrated` beside
+    `judge_calibrated`, so a belt checks whichever decided. An exception from an adapter stops the run
+    with every finished rollout kept."""
     _check(dojo, candidates)
     judge = judge or shinpan.RuleJudge()
     out_dir = Path(out_dir)
@@ -504,7 +519,8 @@ def run_kumite(dojo: dict, candidates: list, out_dir, judge=None, rule: dict = N
                 if key[0] in names and rollout["stop"] != "provider_error"]
     verdicts = shinpan.judge_rollouts(judge, finished, out_dir / shinpan.VERDICTS_FILE)
     verdicts = shinpan.apply_verified(verdicts, verifier.load_verified(out_dir / verifier.VERIFIED_FILE))
-    results = _results(dojo, candidates, done, verdicts, judge.id, calibrated, rule, prices, now)
+    results = _results(dojo, candidates, done, verdicts, judge.id, calibrated, rule, prices, now,
+                       verifier_calibrated)
     atomic_write_json(out_dir / RESULTS_FILE, results)
     return results
 
@@ -612,6 +628,11 @@ def format_table(results: dict) -> list:
             f"{_number(row.get('mean_turns'), 1):>5}  {_number(row.get('cost_usd'), 6):>10}  {_verdict(row)}")
     state = "calibrated" if results.get("judge_calibrated") else "NOT calibrated: run 'shinpan calibrate'"
     lines.append(f"judge: {results.get('judge')} ({state})")
+    verified = sum((row.get("decided_by") or {}).get("verifier") or 0 for row in rows)
+    if verified:
+        state = ("calibrated" if results.get("verifier_calibrated")
+                 else "NOT calibrated: run 'shinpan calibrate --source verifier'")
+        lines.append(f"verifier: decided {verified} verdict(s) ({state})")
     return lines
 
 
@@ -662,6 +683,7 @@ def cmd_kumite(args) -> int:
     dojo = dojo_from_file(holdout, names, args.clan, args.max_kata, args.seed)
     judge = shinpan.build_judge(args.judge, remote=args.remote, timeout=args.timeout)
     calibrated = shinpan.is_calibrated(state, judge.id)
+    verifier_calibrated = shinpan.is_calibrated(state, verifier.CALIBRATION_ID)
     belt = bar_rules.load(state / "bar.json")
     prices = bar_rules.load_prices(args.prices) if args.prices else None
     candidates = _candidates(args)
@@ -673,7 +695,7 @@ def cmd_kumite(args) -> int:
         out_dir = kumite_dir(state, name)
         results = run_kumite(clan, candidates, out_dir, judge, rule=rule, prices=prices, resume=not args.fresh,
                              calibrated=calibrated, rejudge=args.rejudge, progress=_progress,
-                             verifier_options=options)
+                             verifier_options=options, verifier_calibrated=verifier_calibrated)
         print(f"\nKumite: {name}  ({results['kata']} kata, results in {out_dir / RESULTS_FILE})")
         for line in format_table(results):
             print("  " + line)
@@ -691,21 +713,36 @@ def cmd_kumite(args) -> int:
 
 
 def cmd_shinpan_calibrate(args) -> int:
-    """Compare a judge's verdicts on stored rollouts with your yes/no labels, and record whether it is calibrated."""
+    """Compare a judge's verdicts (or, with --source verifier, the Verifier's) on stored rollouts with your
+    yes/no labels, and record whether it is calibrated. Same rule for both: MIN_LABELS labels, false-pass
+    at most MAX_FALSE_PASS. The Verifier is measured on the labelled rollouts it decided; the rest were
+    left to the judge and are reported as not found."""
     state = _state(args)
     labels = shinpan.read_labels(args.labels)
-    judge = shinpan.build_judge(args.judge, remote=args.remote, timeout=args.timeout)
+    source = getattr(args, "source", "judge")
+    if source == "verifier" and args.judge != shinpan.RULES_JUDGE:
+        sys.exit("--judge is for --source judge; the Verifier is calibrated on its own verified.jsonl.")
     folders = ([kumite_dir(state, name) for name in args.clan] if args.clan
                else sorted(path for path in (state / "kumite").glob("*") if path.is_dir()))
     verdicts = {}
-    for folder in folders:
-        rollouts = {line["rollout_id"]: line for line in read_rollouts(folder / ROLLOUTS_FILE)
-                    if line["rollout_id"] in labels}
-        verdicts.update(shinpan.judge_rollouts(judge, list(rollouts.values()), folder / shinpan.VERDICTS_FILE))
-    report = shinpan.calibrate(judge.id, verdicts, labels)
+    if source == "verifier":
+        judge_id = verifier.CALIBRATION_ID
+        for folder in folders:
+            found = verifier.load_verified(folder / verifier.VERIFIED_FILE)
+            verdicts.update(shinpan.verifier_verdicts({k: v for k, v in found.items() if k in labels}, judge_id))
+    else:
+        judge = shinpan.build_judge(args.judge, remote=args.remote, timeout=args.timeout)
+        judge_id = judge.id
+        for folder in folders:
+            rollouts = {line["rollout_id"]: line for line in read_rollouts(folder / ROLLOUTS_FILE)
+                        if line["rollout_id"] in labels}
+            verdicts.update(shinpan.judge_rollouts(judge, list(rollouts.values()), folder / shinpan.VERDICTS_FILE))
+    report = shinpan.calibrate(judge_id, verdicts, labels)
     shinpan.save_calibration(state, report)
     for line in shinpan.format_calibration(report):
         print(line)
+    if source == "verifier" and report["unmatched"]:
+        print(f"  {report['unmatched']} labelled rollout(s) were not decided by the Verifier (left to the judge).")
     print(f"  Recorded in {shinpan.calibration_path(state)}. Run 'kumite' again (stored rollouts are reused) "
           "to carry it into the results.")
     return 0
@@ -736,7 +773,7 @@ def _extend_belt(subparsers) -> None:
             bar_rules.set_rule(belt_doc, args.approve, reviewed=True, **fields)
             bar_rules.save(belt_doc, path)
             print("  kumite: " + "  ".join(f"{name} {value}" for name, value in fields.items())
-                  + " (needs a calibrated Shinpan judge)")
+                  + " (needs a calibrated Shinpan judge, and a calibrated Verifier where it decides)")
         return code
 
     belt.set_defaults(func=run)
@@ -775,10 +812,14 @@ def register(subparsers, add_state_args) -> None:
 
     shinpan_parser = subparsers.add_parser("shinpan", help="Shinpan: the kumite judge; calibrate it against your labels")
     actions = shinpan_parser.add_subparsers(dest="shinpan_command", required=True)
-    sub = actions.add_parser("calibrate", help="Agreement, false-pass and false-fail of a judge against your yes/no labels")
+    sub = actions.add_parser("calibrate", help="Agreement, false-pass and false-fail of a judge (or the Verifier) "
+                                               "against your yes/no labels")
     add_state_args(sub)
     sub.add_argument("--labels", required=True, metavar="FILE",
                      help='JSONL, one {"rollout_id": "r...", "label": "yes"|"no"} per line')
+    sub.add_argument("--source", choices=("judge", "verifier"), default="judge",
+                     help="What to calibrate: the judge given by --judge (default), or the Verifier's verdicts in "
+                          "verified.jsonl, measured on the labelled rollouts it decided")
     sub.add_argument("--judge", default=shinpan.RULES_JUDGE, metavar="rules|SPEC",
                      help="The judge to calibrate (default: %(default)s)")
     sub.add_argument("--clan", "--category", dest="clan", action="append", metavar="NAME",

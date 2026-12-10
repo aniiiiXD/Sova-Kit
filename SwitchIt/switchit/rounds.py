@@ -218,7 +218,35 @@ def new_round(state_dir, clan: str, method: str, dataset=None, after: str = None
 # ---------------------------------------------------------------------------
 
 
-def read_replay(path, pass_threshold=None) -> tuple:
+def drill_digests(state_dir, round_id: str) -> dict:
+    """{case_id: digest} for the drills the round's dataset was checked against (manifest.json names them).
+
+    A drill's digest is `grading.digest` of its opening request (the first user message), the text a
+    training case would share if the drill leaked into training. Refused when the drills file is gone or
+    changed since the dataset was built, since a replay could then not be matched to its drills."""
+    folder, _ = load_round(state_dir, round_id)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    source = (manifest.get("sources") or {}).get("drills") or {}
+    path = source.get("path")
+    require(isinstance(path, str) and Path(path).is_file(),
+            f"round {folder.name}: its drills file ({path or 'not recorded'}) is not here, so the replay's cases "
+            "cannot be given digests for --train-digests")
+    drills = bench.load_tests(path)
+    require(drills["digest"] == source.get("digest"),
+            f"round {folder.name}: the drills at {path} changed since the dataset was built; "
+            "--train-digests cannot be checked against them")
+    return {str(case["case_id"]): grading.digest(_opening(case)) for case in drills["cases"]}
+
+
+def _opening(case: dict):
+    for message in case.get("messages") or []:
+        if isinstance(message, dict) and message.get("role") == "user" and isinstance(message.get("content"), str) \
+                and message["content"].strip():
+            return message["content"]
+    return case.get("messages") or []
+
+
+def read_replay(path, pass_threshold=None, digests: dict = None) -> tuple:
     """Split the worker's replay.json (`{case_id, base, adapter}` per drill) into base and candidate results.
 
     A case passes on its score, not on `same_action`: that flag is true for any non-empty text reply, which
@@ -226,7 +254,10 @@ def read_replay(path, pass_threshold=None) -> tuple:
     (default 0.5, the gate's own). A text drill's score starts at bench.TEXT_BASE for any reply, so only the
     part above that base is compared with the threshold (the reply must be at least that similar to the
     recorded one). A result with no score falls back to `same_action`. Drills the base already handled are
-    marked suite=regression, so a candidate that breaks one fails the gate; the rest are suite=improve."""
+    marked suite=regression, so a candidate that breaks one fails the gate; the rest are suite=improve.
+
+    The worker's lines carry no digest. With `digests` (`drill_digests`), each record gets its drill's
+    digest so `--train-digests` can be checked; a case that is not one of those drills is refused."""
     threshold = grading.GATE_DEFAULTS["pass_threshold"] if pass_threshold is None else pass_threshold
     text = Path(path).read_text(encoding="utf-8")
     try:
@@ -250,6 +281,9 @@ def read_replay(path, pass_threshold=None) -> tuple:
         suite = "regression" if _matched(before, threshold) else "improve"
         base[case_id] = _record(case_id, before, suite, threshold)
         candidate[case_id] = _record(case_id, after, suite, threshold)
+        if digests is not None:
+            require(case_id in digests, f"{path}: case {case_id!r} is not one of the round's drills")
+            base[case_id]["digest"] = candidate[case_id]["digest"] = digests[case_id]
     return base, candidate
 
 
@@ -327,7 +361,10 @@ def build_report(document: dict, manifest: dict, comparison: dict, actual_cost_u
               f"- McNemar p: {summary['mcnemar_p']}",
               f"- Repaired {summary['repaired']}, regressed {summary['regressed']}, kept passing "
               f"{summary['unchanged_pass']}, still failing {summary['unchanged_fail']}",
-              f"- Regression set: {regression['regressed']} of {regression['cases']} regressed"]
+              (f"- Regression set: not applicable (the base passed none of the {summary['paired_cases']} drills, "
+               "so none can regress; behaviour outside the drills is not covered)"
+               if regression.get("not_applicable") else
+               f"- Regression set: {regression['regressed']} of {regression['cases']} regressed")]
     failed = [c for c in comparison["checks"] if not c["passed"]]
     lines += ["", "## Failed checks", ""]
     lines += [f"- {c['check']}: {c['detail']}" for c in failed] or ["- None"]
@@ -340,6 +377,28 @@ def build_report(document: dict, manifest: dict, comparison: dict, actual_cost_u
               f"{verdict}: " + ("this round's result earned its keep: the gate passed." if kept else
                                "do not use this round's result; the reasons are the failed checks above."), ""]
     return "\n".join(lines)
+
+
+def _regate(comparison: dict) -> None:
+    failed = [check for check in comparison["checks"] if not check["passed"]]
+    comparison["gate"]["passed"] = not failed
+    comparison["gate"]["reasons"] = [f"{check['check']}: {check['detail']}" for check in failed]
+
+
+def _replay_regression_set(comparison: dict) -> None:
+    """With --replay the regression set is the drills the base passed. When it passed none, the set is
+    empty by construction and no drill can regress (a regression needs a base pass), so a missing set is
+    marked not applicable instead of failed. Every other check stands; the report says so."""
+    summary = comparison["summary"]
+    if summary["regression_set"]["cases"] or summary["unchanged_pass"] or summary["regressed"]:
+        return
+    for check in comparison["checks"]:
+        if check["check"] == "regression_set_present" and not check["passed"]:
+            check.update(passed=True, not_applicable=True,
+                         detail=f"not applicable: the base passed none of the {summary['paired_cases']} drills, "
+                                "so none can regress")
+            summary["regression_set"]["not_applicable"] = True
+    _regate(comparison)
 
 
 def _check_score_difference(comparison: dict, mode, margin) -> None:
@@ -363,8 +422,10 @@ def _check_score_difference(comparison: dict, mode, margin) -> None:
 def record_results(state_dir, round_id: str, base: dict, candidate: dict, *, mode: str = None,
                    min_cases: int = None, alpha: float = None, margin: float = None, train_digests=None,
                    actual_cost_usd=None, max_cost_ratio=None, max_latency_ratio=None, pass_threshold=None,
-                   max_regression_set_regressions=None, inputs: dict = None) -> dict:
-    """Compare, write gate.json and report.md, set the round's status and append a ledger line."""
+                   max_regression_set_regressions=None, inputs: dict = None, replay: bool = False) -> dict:
+    """Compare, write gate.json and report.md, set the round's status and append a ledger line.
+
+    `replay`: the results came from `read_replay`, whose regression set is the drills the base passed."""
     folder, document = load_round(state_dir, round_id)
     if actual_cost_usd is not None:
         require(isinstance(actual_cost_usd, (int, float)) and actual_cost_usd >= 0,
@@ -373,6 +434,8 @@ def record_results(state_dir, round_id: str, base: dict, candidate: dict, *, mod
         base, candidate, train_digests, mode=mode, min_cases=min_cases, alpha=alpha, margin=margin,
         max_cost_ratio=max_cost_ratio, max_latency_ratio=max_latency_ratio, pass_threshold=pass_threshold,
         max_regression_set_regressions=max_regression_set_regressions)
+    if replay:
+        _replay_regression_set(comparison)
     _check_score_difference(comparison, mode, margin)
     passed = comparison["gate"]["passed"]
     if actual_cost_usd is None:
@@ -463,6 +526,8 @@ def _print_plan(document: dict, plan: dict, folder: Path) -> None:
         print(f"  after approval, launch:\n    {plan['launch']}")
     print(f"  {plan['approval']}")
     print(f"  Next: after the run, 'sova forge round results --round {document['round_id']} --replay replay.json'")
+    print("  With --replay, the drills the base already passes are the regression set: by default one of them "
+          "broken discards the round (--max-regression-set-regressions)")
 
 
 def cmd_new(args) -> int:
@@ -479,7 +544,9 @@ def cmd_results(args) -> int:
     load_round(args.state_dir, args.round)  # an unknown round is refused before any file is read
     try:
         if args.replay:
-            base, candidate = read_replay(args.replay, args.pass_threshold)
+            # the worker's lines carry no digest: with --train-digests, take each drill's from the round's drills
+            digests = drill_digests(args.state_dir, args.round) if args.train_digests else None
+            base, candidate = read_replay(args.replay, args.pass_threshold, digests)
         else:
             base, candidate = grading.read_results(args.base), grading.read_results(args.candidate)
         digests = grading.read_digests(args.train_digests) if args.train_digests else None
@@ -491,7 +558,7 @@ def cmd_results(args) -> int:
         margin=args.margin, train_digests=digests, actual_cost_usd=args.actual_cost_usd,
         max_cost_ratio=args.max_cost_ratio, max_latency_ratio=args.max_latency_ratio,
         pass_threshold=args.pass_threshold, max_regression_set_regressions=args.max_regression_set_regressions,
-        inputs=inputs)
+        inputs=inputs, replay=bool(args.replay))
     if args.json:
         print(json.dumps({"round_id": outcome["round"]["round_id"], "status": outcome["round"]["status"],
                           "gate": outcome["gate"]}, indent=1))
@@ -571,7 +638,10 @@ def register(subparsers, add_state_args) -> None:
     sub.add_argument("--max-regression-set-regressions", type=int, default=gate["max_regression_set_regressions"])
     sub.add_argument("--max-cost-ratio", type=float, default=None, help="Candidate/base cost limit (needs cost_usd per case)")
     sub.add_argument("--max-latency-ratio", type=float, default=None, help="Candidate/base latency limit")
-    sub.add_argument("--train-digests", help="Digests of the training cases; any shared with an evaluation case fails the gate")
+    sub.add_argument("--train-digests",
+                     help="Digests of the training cases; any shared with an evaluation case fails the gate. With "
+                          "--replay, each drill's digest is grading.digest of its opening request, taken from the "
+                          "round's drills; give your training cases' digests the same way")
     sub.add_argument("--actual-cost-usd", type=float, default=None, help="What the run really cost")
     sub.add_argument("--json", action="store_true", help="Print the gate as JSON")
     sub.set_defaults(func=cmd_results)

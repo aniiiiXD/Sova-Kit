@@ -61,28 +61,30 @@ def redact_text(value) -> str:
 
 
 def redact_literal(value, limit: int = MESSAGE_CAP) -> str:
-    """Redact a freeform tool payload without changing whitespace/code semantics."""
+    """Redact a freeform tool payload without changing whitespace/code semantics.
+
+    `limit=None` keeps the whole text (the caller caps it)."""
     text = str(value) if value is not None else ""
     text = _SECRET_LABEL_PATTERN.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
     text = _AWS_KEY_PATTERN.sub("[REDACTED_KEY]", text)
     text = _SK_KEY_PATTERN.sub("[REDACTED_KEY]", text)
     text = _EMAIL_PATTERN.sub("[EMAIL]", text)
     text = _PHONE_PATTERN.sub("[NUMBER]", text)
-    if len(text) <= limit:
+    if limit is None or len(text) <= limit:
         return text
     head = max(1, int(limit * 0.75))
     tail = max(1, limit - head - 5)
     return text[:head] + " […] " + text[-tail:]
 
 
-def redact_literal_value(value):
+def redact_literal_value(value, limit: int = MESSAGE_CAP):
     """Deep redaction for custom input/output blocks whose whitespace is evidence."""
     if isinstance(value, str):
-        return redact_literal(value)
+        return redact_literal(value, limit)
     if isinstance(value, list):
-        return [redact_literal_value(item) for item in value]
+        return [redact_literal_value(item, limit) for item in value]
     if isinstance(value, dict):
-        return {key: redact_literal_value(item) for key, item in value.items()}
+        return {key: redact_literal_value(item, limit) for key, item in value.items()}
     return value
 
 

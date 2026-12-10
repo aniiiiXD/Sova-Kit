@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from switchit import bench, bestofn, cli, distill, forge, rounds
+from switchit import bench, bestofn, cli, distill, forge, grading, rounds
 from switchit.contracts import ContractError
 from tests.test_bestofn import CLAN, PREPARE, Policy, make_state, student
 from tests.test_distill import Scripted, teacher
@@ -69,6 +69,14 @@ def replay_lines(repaired=15, regressed=0, stable=10, failing=20):
     add("regressed", regressed, True, False)
     add("failing", failing, False, False)
     return lines
+
+
+def drill_replay(digests):
+    """A replay over the round's real drill ids: the base misses every drill, the adapter gets every one."""
+    return [{"case_id": case,
+             "base": {"score": 0.0, "outcome": "wrong_tool", "kind": "tool", "same_action": False},
+             "adapter": {"score": 1.0, "outcome": "matched", "kind": "tool", "same_action": True}}
+            for case in sorted(digests)]
 
 
 class RoundTestCase(unittest.TestCase):
@@ -411,6 +419,43 @@ class ResultsTests(RoundTestCase):
         self.assertFalse(out["gate"]["passed"])
         self.assertIn("score_difference_holds", out["comparison"]["gate"]["reasons"][-1])
 
+    def test_a_replay_where_the_base_passed_nothing_keeps_a_clear_win(self):
+        path = self.folder / "replay.json"
+        path.write_text(json.dumps(replay_lines(repaired=96, stable=0, failing=0)), encoding="utf-8")
+        out = self.record(self.round_id, *rounds.read_replay(path), replay=True)
+        self.assertTrue(out["gate"]["passed"], out["gate"]["reason"])
+        [present] = [c for c in out["comparison"]["checks"] if c["check"] == "regression_set_present"]
+        self.assertEqual((present["passed"], present["not_applicable"]), (True, True))
+        self.assertIn("Regression set: not applicable (the base passed none of the 96 drills", out["report"])
+        # the other checks still decide: the same empty base with no gain is discarded
+        path.write_text(json.dumps(replay_lines(repaired=0, stable=0, failing=40)), encoding="utf-8")
+        out = self.record(self.round_id, *rounds.read_replay(path), replay=True)
+        self.assertFalse(out["gate"]["passed"])
+        self.assertNotIn("regression_set_present", " ".join(out["comparison"]["gate"]["reasons"]))
+        # results that are not a replay keep the rule: no regression suite fails
+        base, candidate = results(repaired=40, stable=0, failing=0)
+        out = self.record(self.round_id, base, candidate)
+        self.assertIn("regression_set_present", " ".join(out["comparison"]["gate"]["reasons"]))
+        # and a replay where the base passed something always has its set
+        path.write_text(json.dumps(replay_lines(repaired=40, stable=1, failing=0)), encoding="utf-8")
+        out = self.record(self.round_id, *rounds.read_replay(path), replay=True)
+        self.assertEqual(out["comparison"]["summary"]["regression_set"], {"cases": 1, "regressed": 0})
+
+    def test_replay_records_carry_their_drills_digests(self):
+        digests = rounds.drill_digests(self.state, self.round_id)
+        _, _, drills = forge.resolve_clan(self.state, CLAN)
+        self.assertEqual(sorted(digests), sorted(case["case_id"] for case in drills["cases"]))
+        opening = next(m["content"] for m in drills["cases"][0]["messages"] if m["role"] == "user")
+        self.assertEqual(digests[drills["cases"][0]["case_id"]], grading.digest(opening))
+        path = self.folder / "replay.json"
+        path.write_text(json.dumps(drill_replay(digests)), encoding="utf-8")
+        base, candidate = rounds.read_replay(path, digests=digests)
+        self.assertTrue(all(candidate[case]["digest"] == digests[case] == base[case]["digest"] for case in digests))
+        lines = drill_replay(digests) + [dict(drill_replay(digests)[0], case_id="not-a-drill")]
+        path.write_text(json.dumps(lines), encoding="utf-8")
+        with self.assertRaises(ContractError):
+            rounds.read_replay(path, digests=digests)
+
     def test_a_replay_line_without_both_sides_is_refused(self):
         path = self.folder / "replay.json"
         lines = replay_lines()
@@ -483,6 +528,36 @@ class CommandTests(RoundTestCase):
         self.assertIn("actual cost $0.90", printed)
         code, printed = self.run_cli("forge", "round", "list", "--state-dir", state, "--category", CLAN, "--json")
         self.assertEqual(json.loads(printed)["totals"]["rounds"], 1)
+
+    def test_replay_with_train_digests_can_pass_and_still_catches_a_leak(self):
+        forge.build_dataset(self.state, CLAN)
+        round_id = self.new("sft")["round"]["round_id"]
+        state = str(self.state)
+        digests = rounds.drill_digests(self.state, round_id)
+        replay = self.folder / "replay.json"
+        replay.write_text(json.dumps(drill_replay(digests)), encoding="utf-8")  # base 0 of 8, adapter 8 of 8
+        train = self.folder / "train.json"
+        train.write_text(json.dumps([grading.digest("an unrelated training request")]), encoding="utf-8")
+        command = ("forge", "round", "results", "--state-dir", state, "--round", round_id, "--replay", str(replay),
+                   "--train-digests", str(train), "--min-cases", "8")
+        code, printed = self.run_cli(*command)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("Verdict: KEEP", printed)
+        self.assertIn("Regression set: not applicable", printed)
+        gate = json.loads((rounds.rounds_dir(self.state) / round_id / "gate.json").read_text())
+        [leak] = [c for c in gate["comparison"]["checks"] if c["check"] == "no_training_case_in_evaluation"]
+        self.assertEqual((leak["passed"], gate["comparison"]["summary"]["leakage"]["evaluation"]), (True, 2))
+        # a drill's opening request in the training digests is a leak
+        train.write_text(json.dumps([sorted(set(digests.values()))[0]]), encoding="utf-8")
+        code, printed = self.run_cli(*command)
+        self.assertEqual(code, 1)
+        self.assertIn("no_training_case_in_evaluation: 1 of 2 evaluation digests are in the training set", printed)
+        # without the round's drills the digests cannot be given, and that is said up front
+        _, path, _ = forge.resolve_clan(self.state, CLAN)
+        Path(path).unlink()
+        with self.assertRaises(SystemExit) as stopped:
+            cli.main(list(command))
+        self.assertIn("cannot be given digests for --train-digests", str(stopped.exception))
 
     def test_results_need_one_form_of_input_and_a_known_round(self):
         forge.build_dataset(self.state, CLAN)
