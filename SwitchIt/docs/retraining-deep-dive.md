@@ -2,6 +2,8 @@
 
 Written 10 December 2026 for Forge (`sova forge`). This note covers how to train a small model of your own (a **disciple**) on one clan's kata so it can take over that clan's calls from your **sensei** (the model you use now). It explains which training method fits which situation, which base model to start from, how to clean the data, how to keep the sealed kata sealed, how to judge the result, and what it costs. It ends with a recommended first experiment and a staged plan.
 
+**Where it runs.** Forge writes a portable training spec (`spec.json`, see [training-spec.md](training-spec.md)) that any GPU or provider can run, and evaluates the served result at any OpenAI-chat-compatible endpoint (`sova endpoint add`, `sova forge round evaluate`). Amazon SageMaker is one runner (`--runner sagemaker`); its prices are the ones used below.
+
 Numbers marked **(uncertain)** are planning guesses or come from papers on other tasks. Your own first run is the measurement that counts.
 
 ## 1. What you have per clan
@@ -97,6 +99,8 @@ A disciple has to clear these gates, in order:
 
 ## 7. Cost on SageMaker
 
+These are the reference runner's numbers. On your own GPU or another provider, the same estimate of hours applies to that machine's rate.
+
 **Prices.** On-demand SageMaker Training rates in us-east-1, from the [AWS Price List](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonSageMaker/current/us-east-1/index.csv) published 9 December 2026 (see also [SageMaker AI pricing](https://aws.amazon.com/sagemaker-ai/pricing/)):
 
 | Instance | GPU | $/hour |
@@ -138,10 +142,11 @@ Every launch needs your approval of the exact command, instance, duration cap an
 
 ```sh
 sova forge dataset --clan "CLAN" --finished-only --max-tokens 4096
-sova forge plan --clan "CLAN" --method sft        # prints the command, instance, cap and cost; launches nothing
-python3 SwitchUp/LoRA-Route/prepare.py --forge <dataset> --job-name forge-sft-... \
+sova forge plan --clan "CLAN" --method sft --runner sagemaker   # spec-sft.json, plus the command, instance, cap and cost; launches nothing
+python3 SwitchUp/LoRA-Route/prepare.py --forge <forge>/spec-sft.json --job-name forge-sft-... \
   --bucket "$SAGEMAKER_BUCKET" --prefix "$SAGEMAKER_PREFIX" --role-arn "$SAGEMAKER_ROLE_ARN" --profile "$AWS_PROFILE"
 # review payload/, approve, then: bash <kit-data>/runs/sagemaker/<job>/launch.sh
+# or: train spec-sft.json on your own GPU, serve it, then sova forge round evaluate --endpoint NAME --remote
 ```
 
 Even if the adapter does not pass, the run tells you four things: how the base model scores on the clan (the adapter-off side of the paired replay), whether SFT moves the score, what the real throughput is, and what it really cost. Feed those back into the planning assumptions above.

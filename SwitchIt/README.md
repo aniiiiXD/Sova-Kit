@@ -133,18 +133,18 @@ Nothing routes by itself: it takes a belt you approved, a duel that passed it an
 
 How good is it: [Grading](docs/testing-methodology.md) (`sova grading clans --planted`, `sova grading clans`, `sova grading retrain --base ... --candidate ...`) scores trajectory building, the split, clans and the classifier against a planted corpus, and gives a paired gate verdict for retraining results.
 
-#### Hideout: host your models
+#### Hideout: one way to host: Amazon SageMaker
 
-A student does not have to live at someone else's API. **Hideout** plans a model on your own SageMaker endpoint, and the same `duel`, `belt` and `katana` rules then apply to it.
+A student does not have to live at someone else's API. Any server that speaks OpenAI chat can host it (see *Your own model: any infrastructure* below). **Hideout** is the Amazon option: it plans a model on your own SageMaker endpoint, and the same `duel`, `belt` and `katana` rules then apply to it.
 
 ```sh
 sova hideout plan --model Qwen/Qwen2.5-1.5B-Instruct --instance ml.g5.xlarge --name qwen-hideout \
   --image ACCOUNT.dkr.ecr.REGION.amazonaws.com/IMAGE:TAG [--region us-east-1] [--env OPTION_MAX_MODEL_LEN=2048]
                                                        # writes a bundle under runs/hideout/qwen-hideout; no AWS call
 HIDEOUT_APPROVED=yes bash .../runs/hideout/qwen-hideout/deploy.sh   # after you approve the commands and cost
-sova hideout status --name qwen-hideout                # prints the aws command that shows its state; does not run it
-sova duel --student sagemaker:qwen-hideout --sensei KIND:MODEL --prices prices.json --remote
-sova katana promote --clan CLAN                        # only if it earned the belt
+sova hideout status --name qwen-hideout --register     # prints the aws status command (not run) and records endpoint:qwen-hideout
+sova duel --student endpoint:qwen-hideout --sensei KIND:MODEL --prices prices.json --remote   # sagemaker:qwen-hideout works too
+sova katana promote --clan CLAN --endpoint qwen-hideout   # only if it earned the belt
 sova perch --strike                                    # that clan's calls are answered by your endpoint
 bash .../runs/hideout/qwen-hideout/teardown.sh         # billing stops when the endpoint is deleted
 ```
@@ -154,7 +154,8 @@ bash .../runs/hideout/qwen-hideout/teardown.sh         # billing stops when the 
 - **Cost**: a small table of us-east-1 on-demand prices with its source, marked *check current AWS pricing*. An instance not in the table gets no estimate. The endpoint bills until it is deleted.
 - **`--adapter s3://.../model.tar.gz`** serves a LoRA adapter as an inference component on a base component, and `sagemaker:ENDPOINT/COMPONENT` names it. That wiring is **unverified against live AWS**; the generated README says so.
 - **`sagemaker:ENDPOINT`** calls `InvokeEndpoint` with an OpenAI chat body, signed with SigV4 in the standard library (checked against AWS's published examples). Keys come only from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, the region from `AWS_REGION`; they are never written down, and live use needs `--remote`.
-- **Strike**: a route to a `sagemaker:` student applies whichever provider the call arrived on, and Perch answers OpenAI chat calls from your endpoint, in the client's shape (JSON, or an event stream if it asked to stream). If the endpoint fails, or the call is not OpenAI chat, the call goes to the model the client asked for and the mission log says so. `--shadow` only logs.
+- **`--register`** writes a `sagemaker`-kind record (endpoint name, component, region) to `endpoints.json` so the endpoint is `endpoint:NAME` like any other. It makes no AWS call; whether the endpoint is up is for the printed status command to show.
+- **Strike**: a route to a `sagemaker:` or `endpoint:` student applies whichever provider the call arrived on, and Perch answers OpenAI chat calls from your endpoint, in the client's shape (JSON, or an event stream if it asked to stream). If the endpoint fails, or the call is not OpenAI chat, the call goes to the model the client asked for and the mission log says so. `--shadow` only logs.
 - **Not verified**: a real endpoint, the container image you choose, and the price table. No AWS call is made by anything in the kit's tests.
 
 #### Kumite and Shinpan
@@ -179,12 +180,13 @@ When no cheaper API model earns a clan's belt, you can train your own: a **disci
 
 ```sh
 sova forge dataset --clan CLAN --finished-only   # chat examples from the clan's train kata, checked against the sealed kata
-sova forge plan --clan CLAN --method sft         # exact command, machine, duration cap and cost; launches nothing
+sova forge plan --clan CLAN --method sft         # writes spec-sft.json (what to train) and plan-sft.json; launches nothing
+sova forge plan --clan CLAN --method sft --runner sagemaker   # adds the Amazon command, machine, duration cap and cost
 ```
 
 `forge dataset` keeps whole conversations, with tool calls and results, in the same shape as a drill. It marks the assistant turns to learn, learns each repeated decision once, cuts examples to `--max-tokens`, and keeps whole sessions apart for validation. It writes nothing if any example shares a session, an opening request or a decision point with the sealed kata or the clan's shuriken drills. The manifest records a digest of every source kata.
 
-`forge plan --method sft` gives the command that stages the run through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`). It trains a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct on one `ml.g5.xlarge`, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. The `deepdream` plan says what it still needs. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
+`forge plan --method sft` writes a portable **training spec** ([docs/training-spec.md](docs/training-spec.md)): the dataset files with digests, the pinned Qwen2.5-1.5B-Instruct, a rank-8 LoRA and its settings, the expected adapter, the drills and gate rule, and the leakage guarantees. Any GPU can run it. With `--runner sagemaker` the plan also gives the command that stages it on one `ml.g5.xlarge` through the reference runner (`SwitchUp/LoRA-Route/prepare.py --forge spec-sft.json`), which trains, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. The `deepdream` plan says what it still needs. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
 
 #### Teacher data
 
@@ -258,7 +260,7 @@ sova forge plan --clan CLAN --method sft --dataset STATE/forge/CLAN/bestofn/data
 - **Clean winners only.** No made-up tool result may end up in training. A try that ran in the sandbox must have got a real answer to every call: a refused shell command (no `--image` and no `--allow-host`), a blocked call or an unsupported tool makes it unclean. A try played from the recording must have matched a recorded call every time, so no `[no recorded result for this call]`. Ties go to the higher score, then fewer turns, then the earlier try. Identical tries count once.
 - **Pairs.** The winner and a failed try share their first messages. The pair is those messages, then the winner's next message (chosen) and the failed try's (rejected). They go in `pairs.jsonl` beside the examples, with the same token budget, scrubbing and split.
 - **Money.** A live student or judge needs a price and `--max-usd`. Before each live call the worst case is priced (a generous guess at the prompt, plus `--max-tokens` of reply), and the run stops cleanly if that could go over. The call asks the provider to stop the reply at `--max-tokens`, so the guess holds; a live model whose adapter cannot do that is refused. Every attempt is kept, redacted, in `forge/<clan>/bestofn/attempts.jsonl`, so running again continues where it stopped and asks nothing twice. A kata whose sandbox would not open is played from the recording once, and tried again only when its starting commit changes or with `--fresh`, which starts over.
-- **Not yet wired:** the provider adapters pass `max_tokens` but not `--temperature` or the per-attempt seed to live models yet. Live tries use the provider's default sampling until they do.
+- **Partly wired:** the provider adapters pass `max_tokens` but not `--temperature` or the per-attempt seed to live models, so their tries use the provider's default sampling. An `endpoint:NAME` student forwards both.
 
 #### Preference training (DPO): learn from the pairs
 
@@ -282,14 +284,38 @@ A round is one attempt to improve a clan's model. It keeps the dataset, the plan
 ```sh
 sova forge round new --clan CLAN --method sft          # or distill, bestofn, dpo; --after ROUND to follow another
 sova forge round results --round ID --replay replay.json    # or --base BASE.json --candidate CAND.json
+sova forge round evaluate --round ID --endpoint NAME --base-endpoint BASE --remote   # the drills, at your served model
+sova forge round results --round ID --evaluated             # the comparison from that evaluation
 sova forge round list                                  # status, cost and difference per round, with totals
 ```
 
-- **new** finds the clan's dataset for the method (`bestofn` trains on the winners, `dpo` on the pairs in the same folder), refuses one built by a different method, and prints the exact command, machine, duration cap, cost and the approval sentence. A plan that cannot run yet is kept as `blocked` with what it needs. Nothing is launched and no AWS call is made.
+- **new** finds the clan's dataset for the method (`bestofn` trains on the winners, `dpo` on the pairs in the same folder), refuses one built by a different method, and writes the round's `spec.json` (what to train, for any GPU). With `--runner sagemaker` it also prints the exact command, machine, duration cap, cost and the approval sentence. A plan that cannot run yet is kept as `blocked` with what it needs. Nothing is launched and no AWS call is made.
 - **results** runs the same paired comparison as `sova grading retrain` (bootstrap range, McNemar, regression set, leakage with `--train-digests`) and writes `gate.json` and a one-page `report.md`. Exit 0 means keep, 1 means discard. Give `--actual-cost-usd` to record what the run really cost. With `--replay`, drills the base already got right form the regression set, so a candidate that breaks one is discarded (the printed plan says so; raise `--max-regression-set-regressions` to allow some). When the base got none right, no drill can regress, so the missing set is marked not applicable instead of failing the gate, and the report says that behaviour outside the drills is not covered. The worker's replay carries no digests: with `--train-digests`, each drill gets `grading.digest` of its opening request, read from the drills named in the round's manifest (refused up front if they are gone or changed), so give your training cases' digests the same way. A replay case passes on its score (`--pass-threshold`; a text reply is judged on how close it is to the recorded one, since any reply earns a base score), not on the worker's `same_action` flag, and when every case has a score the paired score difference must also stay above zero.
+- **evaluate** runs the round's drills against a served model (`endpoint:NAME`, wherever it runs) with the worker gate's settings and scorer (temperature 0, 256 new tokens, `bench.score_action`), and the base from `--base-endpoint` or `--base-results FILE`. It needs `--remote`; `--max-usd` with `--prices` stops before a drill that could pass the cap. It writes `evaluate/<endpoint>/{candidate,base,replay}.json` and records the endpoint in `round.json`; `results --evaluated` then judges it and the report names the endpoint.
 - **list** shows every round with its status, examples, expected and actual cost and difference, and totals the data spend and costs.
 
-Everything is under `STATE/rounds/<id>/` (`round.json`, `manifest.json`, `plan.json`, `gate.json`, `report.md`), with an append-only `STATE/rounds/ledger.jsonl`. Ids look like `r003-<clan>-sft`.
+Everything is under `STATE/rounds/<id>/` (`round.json`, `manifest.json`, `spec.json`, `plan.json`, `gate.json`, `report.md`, `evaluate/`), with an append-only `STATE/rounds/ledger.jsonl`. Ids look like `r003-<clan>-sft`.
+
+#### Your own model: any infrastructure
+
+Training and serving your own model needs no particular cloud. The kit writes **what** to train, and talks to the result at **any** address that speaks OpenAI chat completions (vLLM, SGLang, TGI, llama.cpp server, Ollama, a hosted provider, or SageMaker).
+
+```sh
+sova forge round new --clan CLAN --method sft             # rounds/<id>/spec.json: data + digests, base model, LoRA, gate
+# train it anywhere (docs/training-spec.md), then serve it, e.g. vllm serve ... --enable-lora --lora-modules disciple=ADAPTER
+sova endpoint add --name mine --base-url https://gpu.example.com/v1 --model disciple --key-env MY_GPU_KEY
+sova endpoint check --name mine [--remote]                # offline by default; --remote sends one tiny made-up request
+sova forge round evaluate --round ID --endpoint mine --base-endpoint mine-base --remote
+sova forge round results --round ID --evaluated
+sova duel --student endpoint:mine --sensei KIND:MODEL --prices prices.json --remote
+sova katana promote --clan CLAN --endpoint mine           # then: sova perch --strike
+```
+
+- **Endpoints** live in `STATE/endpoints.json`: a name, the base URL, the model name to send, optional extra headers and a timeout. Never a key: only the **name** of the environment variable that holds it, read at call time and sent as `Authorization: Bearer`. A value that looks like a key in `--key-env`, a URL with credentials in it, credential headers (`Authorization`, `X-Api-Key`, cookies), and plain `http` to another machine (without `--allow-http`) are refused. `sova endpoint list` and `remove` manage them.
+- **`endpoint:NAME` goes wherever a model goes**: `duel`, `kumite`, `recheck`, `forge bestofn`, `forge distill --teacher`, `replay --target`. Live calls still need `--remote`.
+- **Routing**: a route to an endpoint is hosted. Perch answers that clan's OpenAI chat calls from it only with `--strike`, never forwards the client's key, logs no message text, and falls back to the model the client asked for on any failure (including a missing key variable).
+- **SageMaker is one kind**: `sova endpoint add --name N --kind sagemaker --sagemaker-endpoint ENDPOINT[/COMPONENT] [--region R]`, or `hideout status --register`. AWS keys come from the `AWS_*` variables as before.
+- **Not verified**: real servers. The tests use a local stand-in server; how a given server parses tool calls is up to it.
 
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
