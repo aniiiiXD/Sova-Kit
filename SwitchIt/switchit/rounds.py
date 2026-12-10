@@ -154,6 +154,8 @@ def _summarise_plan(plan: dict) -> dict:
     runner = plan.get("runner") or {}
     summary = {"runnable": bool(plan.get("runnable")), "training_method": plan.get("training_method"),
                "runtime_cap_seconds": plan.get("runtime_cap_seconds"), "runner": runner.get("name", "none"),
+               "plan_version": plan.get("plan_version"), "estimate_gpu_hours": plan.get("estimate_gpu_hours"),
+               "cap_gpu_hours": plan.get("cap_gpu_hours"),
                "spec": plan.get("spec"), **{key: runner.get(key) for key in RUNNER_KEYS}}
     if plan.get("requires"):
         summary["requires"] = list(plan["requires"])
@@ -220,6 +222,8 @@ def new_round(state_dir, clan: str, method: str, dataset=None, after: str = None
     _append_ledger(state_dir, {"action": "new", "round_id": round_id, "clan": clan, "method": method,
                                "expected_cost_usd": document["plan"]["expected_cost_usd"],
                                "cost_at_cap_usd": document["plan"]["cost_at_cap_usd"],
+                               "estimate_gpu_hours": document["plan"]["estimate_gpu_hours"],
+                               "cap_gpu_hours": document["plan"]["cap_gpu_hours"], "runner": document["plan"]["runner"],
                                "data_spend_usd": document["data_spend_usd"]})
     return {"round": document, "plan": plan, "spec": spec, "folder": folder}
 
@@ -337,6 +341,10 @@ def _pct(value) -> str:
     return "-" if value is None else f"{value:.3f}"
 
 
+def _hours(value) -> str:
+    return "not known" if value is None else f"{value:.2f} h"
+
+
 def _money(value) -> str:
     return "not known" if value is None else f"${value:,.2f}"
 
@@ -370,6 +378,16 @@ def build_report(document: dict, manifest: dict, comparison: dict, actual_cost_u
     evaluated = (document.get("result") or {}).get("evaluated") or {}
     if evaluated.get("endpoint"):
         lines.append(f"- Evaluated at: endpoint:{evaluated['endpoint']} (base: {evaluated.get('base') or 'none'})")
+        counts = evaluated.get("counts") or {}
+        if counts:
+            errored = counts.get("errored") or {}
+            lines.append(f"- Drills: {counts.get('evaluated')} of {counts.get('total')} evaluated, "
+                         f"{counts.get('paired')} paired; errored and left out: candidate "
+                         f"{errored.get('candidate', 0)}, base {errored.get('base', 0)}; skipped for context "
+                         f"{counts.get('skipped_context', 0)}")
+        if evaluated.get("partial"):
+            lines.append(f"- PARTIAL evaluation, gated with --allow-partial"
+                         + (f"; stopped: {evaluated['stopped']}" if evaluated.get("stopped") else ""))
     for block, fields in (("distill", (("teacher", "Teacher"),)),
                           ("bestofn", (("student", "Student"), ("judge", "Judge")))):
         for key, label in fields:
@@ -396,7 +414,11 @@ def build_report(document: dict, manifest: dict, comparison: dict, actual_cost_u
     lines += ["", "## Failed checks", ""]
     lines += [f"- {c['check']}: {c['detail']}" for c in failed] or ["- None"]
     lines += ["", "## Cost", "",
-              f"- Expected: {_money(plan.get('expected_cost_usd'))}",
+              f"- Estimated GPU time: {_hours(plan.get('estimate_gpu_hours'))} on one A10G-class GPU "
+              f"(cap {_hours(plan.get('cap_gpu_hours'))}; runner: {plan.get('runner') or 'none'})",
+              f"- Expected: {_money(plan.get('expected_cost_usd'))}"
+              + ("" if plan.get("expected_cost_usd") is not None else " in dollars (no runner priced it; use your "
+                                                                       "provider's rate times the GPU time)"),
               f"- At the duration cap: {_money(plan.get('cost_at_cap_usd'))}",
               f"- Data spend: {_money(document.get('data_spend_usd'))}",
               f"- Actual: {_money(actual_cost_usd)}",
@@ -512,6 +534,7 @@ def list_rounds(state_dir, clan: str = None) -> dict:
         rows.append({"round_id": document["round_id"], "clan": document["clan"], "method": document["method"],
                      "status": document["status"], "examples": sum((counts or {}).values()) if counts else None,
                      "expected_cost_usd": document["plan"].get("expected_cost_usd"),
+                     "estimate_gpu_hours": document["plan"].get("estimate_gpu_hours"),
                      "actual_cost_usd": document.get("actual_cost_usd"),
                      "difference": (result.get("difference") or {}).get("mean"),
                      "data_spend_usd": document.get("data_spend_usd") or 0})
@@ -521,6 +544,7 @@ def list_rounds(state_dir, clan: str = None) -> dict:
 
     return {"rounds": rows, "totals": {"rounds": len(rows), "data_spend_usd": total("data_spend_usd"),
                                        "expected_cost_usd": total("expected_cost_usd"),
+                                       "estimate_gpu_hours": total("estimate_gpu_hours"),
                                        "actual_cost_usd": total("actual_cost_usd")}}
 
 
@@ -594,6 +618,19 @@ def _worst_cost(request: dict, price) -> float:
     return bar_rules.cost_usd(prompt + trial._estimate(tools) if tools else prompt, forge.REPLAY_TOKENS, price) or 0.0
 
 
+def _fits(drills: dict, case: dict) -> bool:
+    """The worker's context rule: a drill whose prompt plus the reply budget does not fit the replay context is
+    skipped on both sides. The worker counts with the model's tokenizer; here the prompt is estimated
+    (`forge.estimate_tokens`), so a drill near the line may be judged differently."""
+    request = bench.request_of(drills, case)
+    prompt = forge.estimate_tokens(request["messages"], request.get("tools") or [])
+    return prompt + forge.REPLAY_TOKENS <= forge.REPLAY_CONTEXT_TOKENS
+
+
+def _errored(line) -> bool:
+    return not isinstance(line, dict) or bool(line.get("error")) or line.get("outcome") == "error"
+
+
 def _score(adapter, drills: dict, case: dict) -> tuple:
     """One drill on one side, scored the way the reference runner's gate scores it."""
     from switchit import trial
@@ -643,13 +680,19 @@ def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None,
                     "its model. Nothing was sent")
     cases = drills["cases"][:max_cases] if max_cases else drills["cases"]
     results = {side: {} for side in sides}
-    spent, stopped = 0.0, None
+    spent, stopped, skipped = 0.0, None, []
+    if max_cases and max_cases < len(drills["cases"]):
+        stopped = f"--max-cases {max_cases}: the first {max_cases} of {len(drills['cases'])} drills"
     for case in cases:
+        if not _fits(drills, case):  # as the worker: skipped on both sides, never sent
+            skipped.append(str(case["case_id"]))
+            continue
         request = {**bench.request_of(drills, case), "max_tokens": forge.REPLAY_TOKENS}
         if max_usd is not None:
             worst = sum(_worst_cost(request, price[side]) for side in sides)
             if spent + worst > max_usd:
-                stopped = f"the next drill could cost up to ${worst:.4f} and ${spent:.4f} of the ${max_usd} cap is spent"
+                stopped = (f"--max-usd: the next drill could cost up to ${worst:.4f} and ${spent:.4f} of the "
+                           f"${max_usd} cap is spent")
                 break
         for side, adapter in sides.items():
             sent, line = _score(adapter, drills, case)
@@ -665,20 +708,38 @@ def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None,
     if base_endpoint:
         files["base"] = out / "base.json"
         atomic_write_json(files["base"], [{"case_id": k, **v} for k, v in results["base"].items()])
+    errored = {"candidate": sorted(k for k, line in results["candidate"].items() if _errored(line))}
+    paired = []
     if base is not None:
+        errored["base"] = sorted(k for k in results["candidate"] if k in base and _errored(base[k]))
         shared = [k for k in results["candidate"] if k in base]
         require(shared, "the base results share no drill with this evaluation")
+        # A drill where either side failed to answer (an HTTP error, a timeout, a context-length refusal) says
+        # nothing about the model: it is left out of the pairing, never counted as a fail for that side.
+        left_out = set(errored["candidate"]) | set(errored["base"])
+        paired = [k for k in shared if k not in left_out]
+        require(paired, "every drill shared with the base errored on one side or the other; nothing to compare")
         files["replay"] = out / "replay.json"
         atomic_write_json(files["replay"], [{"case_id": k, "base": base[k], "adapter": results["candidate"][k]}
-                                            for k in shared])
+                                            for k in paired])
     summary = {side: bench.summarize(list(lines.values())) for side, lines in results.items()}
+    counts = {"total": len(drills["cases"]), "evaluated": len(results["candidate"]), "paired": len(paired),
+              "skipped_context": len(skipped), "errored": {side: len(ids) for side, ids in errored.items()},
+              "left_out": len(results["candidate"]) - len(paired) if base is not None else None}
+    partial = bool(stopped) or any(errored.values()) or (
+        base is not None and len(paired) < counts["evaluated"])
     entry = {"time": _now(), "endpoint": endpoints.describe(records["candidate"]),
              "base": (endpoints.describe(records["base"]) if base_endpoint else
                       {"results": str(Path(base_results).resolve())} if base_results else None),
              "drills": {"path": str(Path(document_drills_path(folder)).resolve()), "digest": drills["digest"],
                         "cases": len(drills["cases"]), "evaluated": len(results["candidate"])},
+             "counts": counts, "partial": partial,
+             "skipped_context_ids": skipped, "errored_ids": errored,
              "scorer": "switchit.bench.score_action, as the reference runner's gate",
-             "replay": {"max_new_tokens": forge.REPLAY_TOKENS, "temperature": 0},
+             "replay": {"max_new_tokens": forge.REPLAY_TOKENS, "temperature": 0,
+                        "max_context_tokens": forge.REPLAY_CONTEXT_TOKENS,
+                        "skip": "prompt (estimated) + max_new_tokens over max_context_tokens: skipped on both sides",
+                        "errors": "a drill either side errored on is left out of the pairing"},
              "summary": summary, "stopped": stopped,
              "spend_usd": round(spent, 6) if max_usd is not None else None, "max_usd": max_usd,
              "files": {name: str(path) for name, path in files.items()}}
@@ -688,7 +749,8 @@ def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None,
     _append_ledger(state_dir, {"action": "evaluate", "round_id": document["round_id"], "clan": document["clan"],
                                "endpoint": endpoint, "base": base_endpoint or (str(base_results) if base_results
                                                                                else None),
-                               "cases": len(results["candidate"]), "stopped": bool(stopped),
+                               "cases": len(results["candidate"]), "paired": len(paired), "partial": partial,
+                               "stopped": bool(stopped),
                                "spend_usd": entry["spend_usd"]})
     return {"round": document, "evaluation": entry, "folder": out}
 
@@ -704,8 +766,11 @@ def cmd_evaluate(args) -> int:
                        base_results=args.base_results, remote=args.remote, max_usd=args.max_usd, prices=prices,
                        timeout=args.timeout, max_cases=args.max_cases)
     entry, round_id = outcome["evaluation"], outcome["round"]["round_id"]
-    print(f"Round {round_id}: {entry['drills']['evaluated']} of {entry['drills']['cases']} drills evaluated at "
+    counts = entry["counts"]
+    print(f"Round {round_id}: {counts['evaluated']} of {counts['total']} drills evaluated at "
           f"endpoint:{args.endpoint}; results in {outcome['folder']}")
+    print(f"  paired {counts['paired']}; errored (left out) {counts['errored']}; skipped for context "
+          f"{counts['skipped_context']}")
     for side, summary in entry["summary"].items():
         print(f"  {side}: score {summary['score']}, same action {summary['same_action_rate']}, "
               f"errors {summary['errors']}")
@@ -714,7 +779,8 @@ def cmd_evaluate(args) -> int:
     if entry["stopped"]:
         print(f"  stopped early: {entry['stopped']}")
     if "replay" in entry["files"]:
-        print(f"  Next: sova forge round results --round {round_id} --evaluated")
+        print(f"  Next: sova forge round results --round {round_id} --evaluated"
+              + (" --allow-partial (this evaluation is partial)" if entry["partial"] else ""))
     else:
         print("  No base results: give --base-endpoint (the base model served the same way) or --base-results "
               "FILE, then 'sova forge round results --round ID --evaluated'")
@@ -738,6 +804,11 @@ def cmd_results(args) -> int:
         replay = (evaluated.get("files") or {}).get("replay")
         require(replay, f"round {document['round_id']} has no evaluation with a base yet: run 'sova forge round "
                         "evaluate --round ID --endpoint NAME --base-endpoint BASE --remote' first")
+        counts = evaluated.get("counts") or {}
+        require(not evaluated.get("partial") or args.allow_partial,
+                f"round {document['round_id']}'s last evaluation is partial ({counts.get('paired')} of "
+                f"{counts.get('total')} drills paired; errored {counts.get('errored')}; "
+                f"stopped: {evaluated.get('stopped') or 'no'}). Evaluate again, or pass --allow-partial to gate on it")
         args.replay = replay
     both = args.base is not None and args.candidate is not None
     require(both != (args.replay is not None) and (args.base is None) == (args.candidate is None),
@@ -754,9 +825,12 @@ def cmd_results(args) -> int:
         sys.exit(f"forge round results: {error}")
     inputs = {"replay": bool(args.replay), "cases": len(base), "train_digests": bool(args.train_digests)}
     if evaluated:
-        inputs["evaluated"] = {"endpoint": evaluated["endpoint"]["endpoint"], "time": evaluated["time"],
+        inputs["evaluated"] = {"endpoint": evaluated["endpoint"]["endpoint"],
+                               "fingerprint": evaluated["endpoint"].get("fingerprint"), "time": evaluated["time"],
                                "base": (evaluated.get("base") or {}).get("endpoint")
-                               or (evaluated.get("base") or {}).get("results")}
+                               or (evaluated.get("base") or {}).get("results"),
+                               "counts": evaluated.get("counts"), "partial": bool(evaluated.get("partial")),
+                               "stopped": evaluated.get("stopped")}
     outcome = record_results(
         args.state_dir, args.round, base, candidate, mode=args.mode, min_cases=args.min_cases, alpha=args.alpha,
         margin=args.margin, train_digests=digests, actual_cost_usd=args.actual_cost_usd,
@@ -791,8 +865,9 @@ def cmd_list(args) -> int:
     if not rows:
         print("No rounds yet. Start one with 'sova forge round new --clan CLAN --method sft'.")
         return 0
-    header = ("round", "clan", "method", "status", "examples", "expected", "actual", "difference")
+    header = ("round", "clan", "method", "status", "examples", "gpu hours", "expected", "actual", "difference")
     table = [header] + [(r["round_id"], r["clan"], r["method"], r["status"], _cell(r["examples"]),
+                         _cell(r["estimate_gpu_hours"]),
                          _cell(r["expected_cost_usd"], "money"), _cell(r["actual_cost_usd"], "money"),
                          _cell(r["difference"], "diff")) for r in rows]
     widths = [max(len(row[i]) for row in table) for i in range(len(header))]
@@ -800,7 +875,8 @@ def cmd_list(args) -> int:
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
     totals = listing["totals"]
     print(f"{totals['rounds']} rounds; data spend ${totals['data_spend_usd']:,.2f}, expected cost "
-          f"${totals['expected_cost_usd']:,.2f}, actual cost ${totals['actual_cost_usd']:,.2f}")
+          f"${totals['expected_cost_usd']:,.2f}, actual cost ${totals['actual_cost_usd']:,.2f}, estimated GPU time "
+          f"{totals['estimate_gpu_hours']:,.2f} h")
     return 0
 
 
@@ -856,6 +932,8 @@ def register(subparsers, add_state_args) -> None:
     sub.add_argument("--replay", help="The worker's replay.json instead of --base and --candidate")
     sub.add_argument("--evaluated", action="store_true",
                      help="Use the round's last 'round evaluate' (its replay.json) instead of --replay")
+    sub.add_argument("--allow-partial", action="store_true",
+                     help="With --evaluated: gate on an evaluation that stopped early or left drills out for errors")
     sub.add_argument("--mode", choices=("improve", "noninferior"), default=gate["mode"])
     sub.add_argument("--min-cases", type=int, default=gate["min_cases"])
     sub.add_argument("--alpha", type=float, default=gate["alpha"])

@@ -185,6 +185,8 @@ def _build_adapters(args):
     baseline_adapter = pv.build_adapter(args.baseline, {}, remote=False)
     baseline_spec = pv.adapter_spec(args.baseline, {})
     target_spec = pv.adapter_spec(target, target_config)
+    if target == "endpoint":  # the run is tied to the record as it is now, so a changed record is a new run
+        target_spec["fingerprint"] = target_adapter.endpoint_fingerprint
     if getattr(args, "chain", False):
         target_spec["chain"] = True
     return baseline_adapter, target_adapter, baseline_spec, target_spec
@@ -677,7 +679,12 @@ def cmd_glide_accept(args) -> int:
             sys.exit(f"No endpoint named {args.endpoint!r} in {endpoints.registry_path(_state_dir(args))}. "
                      "Add it with 'sova endpoint add', duel it as endpoint:NAME, then promote.")
         candidate = f"endpoint:{args.endpoint}"
-    entry = router.route_accept(_routes_path(args), results_path, bar, candidate=candidate)
+    from switchit import endpoints
+
+    def current(name):
+        return endpoints.fingerprint(endpoints.get(name, _state_dir(args)))
+    entry = router.route_accept(_routes_path(args), results_path, bar, candidate=candidate,
+                                endpoint_fingerprint=current)
     evidence = entry["evidence"]
     print(f"Promoted: {args.category} -> {entry['model']} (provider {entry['provider']},"
           f" student {entry['candidate']})")

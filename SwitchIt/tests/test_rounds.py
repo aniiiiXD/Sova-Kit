@@ -165,7 +165,9 @@ class NewRoundTests(RoundTestCase):
         self.assertEqual(second["note"], "try the teacher")
         line = rounds.read_ledger(self.state)[-1]
         self.assertEqual(set(line), {"time", "action", "round_id", "clan", "method", "expected_cost_usd",
-                                     "cost_at_cap_usd", "data_spend_usd"})
+                                     "cost_at_cap_usd", "estimate_gpu_hours", "cap_gpu_hours", "runner",
+                                     "data_spend_usd"})
+        self.assertGreater(line["estimate_gpu_hours"], 0)  # known even without a priced runner
         self.assertEqual((line["action"], line["round_id"]), ("new", second["round_id"]))
         self.assertEqual(line["expected_cost_usd"], second["plan"]["expected_cost_usd"])
         with self.assertRaises(ContractError):

@@ -29,6 +29,8 @@ Rules:
 
 from __future__ import annotations
 
+import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -57,7 +59,16 @@ _HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$")
 _KEY_PREFIXES = ("sk-", "sk_", "pk_", "rk_", "hf_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-",
                  "xoxa-", "xoxb-", "xoxp-", "AIza", "AKIA", "ASIA", "eyJ", "fw_", "gsk_", "nvapi-", "r8_")
 _CREDENTIAL_HEADERS = ("authorization", "proxy-authorization", "x-api-key", "api-key", "cookie", "x-auth-token")
-_SECRET_QUERY = re.compile(r"(?i)(^|[_-])(key|token|secret|password|passwd|sig|signature|auth|credential)s?($|[_-])")
+# A header or query parameter whose name has any of these in it may carry a credential: refused, whatever the
+# value looks like. Plain substrings, so X-Goog-Api-Key, Private-Token, apikey and the like are all caught.
+_CREDENTIAL_NAME = re.compile(r"(?i)(key|token|secret|auth|session|passw|signature|sig$|^sig|cookie|code|credential)")
+# Plain-http "this machine": the literal name localhost and loopback IP literals only (no other name is
+# resolved, so nothing can point a "local" name elsewhere).
+_LOCAL_NAMES = ("localhost",)
+# Other providers' and AWS's key variables: their keys are for those providers, not for an address you name.
+PROVIDER_KEY_ENVS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "AZURE_OPENAI_API_KEY",
+                     "COHERE_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID",
+                     "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK")
 
 _default_state_dir = None
 
@@ -140,7 +151,7 @@ def check_name(name) -> str:
 
 def _is_local(host: str) -> bool:
     host = (host or "").strip("[]").lower()
-    if host == "localhost" or host.endswith(".localhost"):
+    if host in _LOCAL_NAMES:
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
@@ -160,7 +171,7 @@ def check_url(url, allow_http: bool = False) -> str:
             "--base-url has credentials in it (user:password@). They would be written down in plain text: "
             "put the key in an environment variable and pass its name with --key-env")
     for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=True):
-        require(not _SECRET_QUERY.search(key) and not looks_like_key(value),
+        require(not _CREDENTIAL_NAME.search(key) and not looks_like_key(value) and not _has_control(key + value),
                 f"--base-url carries what looks like a credential in its query ({key}=...). Put the key in an "
                 "environment variable and pass its name with --key-env")
     require(not parts.fragment, "--base-url must not have a #fragment")
@@ -171,7 +182,16 @@ def check_url(url, allow_http: bool = False) -> str:
     return url
 
 
-def check_key_env(name):
+def _has_control(text: str) -> bool:
+    return any(ord(c) < 0x20 or ord(c) == 0x7f for c in text)
+
+
+def provider_key_envs() -> set:
+    return set(PROVIDER_KEY_ENVS) | {name for preset in providers.PROVIDER_PRESETS.values()
+                                     for name in preset.get("key_envs") or ()}
+
+
+def check_key_env(name, allow_provider_key: bool = False):
     if name is None:
         return None
     require(isinstance(name, str) and name.strip(), "--key-env is the NAME of an environment variable")
@@ -181,6 +201,10 @@ def check_key_env(name):
             "never stored: export it (e.g. export MY_ENDPOINT_KEY=...) and pass --key-env MY_ENDPOINT_KEY")
     require(_ENV_NAME.match(name), f"--key-env {name!r} is not an environment variable name "
                                    "(letters, digits and underscores, not starting with a digit)")
+    require(allow_provider_key or name.upper() not in provider_key_envs(),
+            f"--key-env {name} holds another provider's key: it would be sent as a Bearer token to this address. "
+            "Use a variable of its own for this endpoint, or pass --allow-provider-key if this address really is "
+            "that provider")
     return name
 
 
@@ -189,9 +213,13 @@ def parse_headers(pairs) -> dict:
     headers = {}
     for pair in pairs or []:
         name, separator, value = str(pair).partition("=")
+        require(not _has_control(name + value), "--header: control characters (such as line breaks) are refused")
         name, value = name.strip(), value.strip()
         require(separator and _HEADER_NAME.match(name), f"--header wants NAME=VALUE, not {pair!r}")
-        require(name.lower() not in _CREDENTIAL_HEADERS and not looks_like_key(value),
+        require(name.lower() not in ("host", "content-length", "transfer-encoding", "connection"),
+                f"--header {name}: set by the kit, not by you")
+        require(name.lower() not in _CREDENTIAL_HEADERS and not _CREDENTIAL_NAME.search(name)
+                and not looks_like_key(value),
                 f"--header {name}: credentials are never stored. Put the key in an environment variable and pass "
                 "its name with --key-env; it is sent as 'Authorization: Bearer ...'")
         headers[name] = value
@@ -232,7 +260,7 @@ def validate(record: dict, allow_http: bool = None) -> dict:
         require(isinstance(record.get("model"), str) and record["model"].strip()
                 and not any(c.isspace() for c in record["model"]),
                 "--model is the model name the server serves (what it expects in the request's \"model\")")
-        check_key_env(record.get("key_env"))
+        check_key_env(record.get("key_env"), record.get("allow_provider_key", False))
     if kind == "sagemaker" and record.get("model") is not None:
         require(isinstance(record["model"], str) and record["model"].strip(), "--model must be a model name")
     require(record.get("format", "openai-chat") in FORMATS, f"format must be one of {', '.join(FORMATS)}")
@@ -244,7 +272,8 @@ def validate(record: dict, allow_http: bool = None) -> dict:
 
 
 def make_record(name, base_url=None, model=None, key_env=None, headers=None, timeout=None, fmt="openai-chat",
-                kind="openai-chat", sagemaker_endpoint=None, region=None, allow_http=False, now=None) -> dict:
+                kind="openai-chat", sagemaker_endpoint=None, region=None, allow_http=False, now=None,
+                allow_provider_key=False) -> dict:
     """A validated record from the add command's values; nothing secret goes in."""
     require(kind in KINDS, f"--kind must be one of {', '.join(KINDS)}")
     record = {"name": check_name(name), "kind": kind, "format": fmt, "added_at": now or utc_now_iso()}
@@ -262,7 +291,10 @@ def make_record(name, base_url=None, model=None, key_env=None, headers=None, tim
                 "--sagemaker-endpoint and --region are for --kind sagemaker")
         require(base_url, "--base-url is required: the server's OpenAI-compatible base URL")
         require(model, "--model is required: the model name the server serves")
-        record.update(base_url=check_url(base_url, allow_http), model=model, key_env=check_key_env(key_env))
+        record.update(base_url=check_url(base_url, allow_http), model=model,
+                      key_env=check_key_env(key_env, allow_provider_key))
+        if allow_provider_key:
+            record["allow_provider_key"] = True
     if headers:
         record["headers"] = parse_headers([f"{k}={v}" for k, v in headers.items()]) if isinstance(headers, dict) \
             else parse_headers(headers)
@@ -278,18 +310,64 @@ def make_record(name, base_url=None, model=None, key_env=None, headers=None, tim
 # ---------------------------------------------------------------------------
 
 
-def add(record: dict, state_dir=None, replace: bool = False) -> Path:
+FINGERPRINT_FIELDS = ("kind", "base_url", "model", "sagemaker_endpoint", "region", "key_env")
+
+
+def fingerprint(record: dict) -> str:
+    """What a duel measured and a route was promoted to: where calls go (kind, address, model, SageMaker name and
+    region) and which key goes with them. A route keeps it, and Perch will not send a call to the name once the
+    record says something else."""
+    block = record.get("sagemaker") or {}
+    values = {"kind": record.get("kind", "openai-chat"), "base_url": record.get("base_url"),
+              "model": record.get("model"), "sagemaker_endpoint": block.get("endpoint"),
+              "region": block.get("region"), "key_env": record.get("key_env")}
+    text = json.dumps([values[field] for field in FINGERPRINT_FIELDS], separators=(",", ":"))
+    return "ep1-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def routes_using(name: str, state_dir=None, record: dict = None) -> list:
+    """The clans whose route (in the routes.json next to the registry) goes to this endpoint: by name, or for a
+    sagemaker record, a route written before the registry that names its SageMaker endpoint."""
+    from switchit import router
+    path = registry_path(state_dir).parent / "routes.json"
+    try:
+        routes = router.load_routes(path)["routes"]
+    except ContractError:
+        return []
+    target = ((record or {}).get("sagemaker") or {}).get("endpoint")
+    return sorted(clan for clan, entry in routes.items() if isinstance(entry, dict) and (
+        (entry.get("provider") == "endpoint" and entry.get("model") == name)
+        or (target and entry.get("provider") == "sagemaker" and entry.get("model") == target)))
+
+
+def _refuse_while_routed(name, state_dir, record, action, force):
+    used = routes_using(name, state_dir, record)
+    if not used:
+        return []
+    message = (f"endpoint:{name} is the route for {', '.join(repr(c) for c in used)}; {action} it would change "
+               "where those calls go without a new duel. Perch stops sending them to it (they fall back to the "
+               "client's model) until you duel and promote again")
+    require(force, message + ". Pass --force to do it anyway, or 'sova katana rollback --clan CLAN' first")
+    print(f"warning: {message}.", file=sys.stderr)
+    return used
+
+
+def add(record: dict, state_dir=None, replace: bool = False, force: bool = False) -> Path:
     document = load(state_dir)
     name = record["name"]
     require(replace or name not in document["endpoints"],
             f"an endpoint named {name!r} exists; remove it first or pass --replace")
+    old = document["endpoints"].get(name)
+    if old is not None and fingerprint(old) != fingerprint(record):
+        _refuse_while_routed(name, state_dir, old, "replacing", force)
     document["endpoints"][name] = record
     return save(document, state_dir)
 
 
-def remove(name: str, state_dir=None) -> dict:
+def remove(name: str, state_dir=None, force: bool = False) -> dict:
     document = load(state_dir)
     require(name in document["endpoints"], f"no endpoint named {name!r} (see 'sova endpoint list')")
+    _refuse_while_routed(name, state_dir, document["endpoints"][name], "removing", force)
     gone = document["endpoints"].pop(name)
     save(document, state_dir)
     return gone
@@ -341,6 +419,7 @@ def describe(record: dict) -> dict:
     for key in ("base_url", "model", "key_env", "timeout"):
         if record.get(key) is not None:
             shown[key] = record[key]
+    shown["fingerprint"] = fingerprint(record)
     return shown
 
 
@@ -418,7 +497,8 @@ class EndpointAdapter(providers.OpenAICompatibleAdapter):
         started = time.monotonic()
         try:
             body = self._post(payload)
-        except (urllib.error.URLError, TimeoutError, OSError, providers.ProviderError) as error:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, http.client.HTTPException,
+                providers.ProviderError) as error:
             if isinstance(error, providers.RemoteDisabledError):
                 raise
             return self._error_result(error, started)
@@ -439,10 +519,14 @@ def build(name: str, remote: bool = False, state_dir=None, timeout=None):
     if record.get("kind") == "sagemaker":
         from switchit.sagemaker_adapter import SageMakerAdapter
         block = record["sagemaker"]
-        return SageMakerAdapter(model=block["endpoint"], region=block.get("region"), base_url=record.get("base_url"),
-                                timeout=timeout or record.get("timeout") or providers.DEFAULT_TIMEOUT_SECONDS,
-                                remote=remote, payload_model=record.get("model"))
-    return EndpointAdapter(record, remote=remote, timeout=timeout)
+        adapter = SageMakerAdapter(model=block["endpoint"], region=block.get("region"), base_url=record.get("base_url"),
+                                   timeout=timeout or record.get("timeout") or providers.DEFAULT_TIMEOUT_SECONDS,
+                                   remote=remote, payload_model=record.get("model"))
+        adapter.endpoint = name
+    else:
+        adapter = EndpointAdapter(record, remote=remote, timeout=timeout)
+    adapter.endpoint_fingerprint = fingerprint(record)
+    return adapter
 
 
 def find_sagemaker(target: str, state_dir=None):
@@ -496,8 +580,9 @@ def _state(args):
 def cmd_add(args) -> int:
     record = make_record(args.name, base_url=args.base_url, model=args.model, key_env=args.key_env,
                          headers=args.header, timeout=args.timeout, fmt=args.format, kind=args.kind,
-                         sagemaker_endpoint=args.sagemaker_endpoint, region=args.region, allow_http=args.allow_http)
-    path = add(record, _state(args), replace=args.replace)
+                         sagemaker_endpoint=args.sagemaker_endpoint, region=args.region, allow_http=args.allow_http,
+                         allow_provider_key=args.allow_provider_key)
+    path = add(record, _state(args), replace=args.replace, force=args.force)
     print(f"Endpoint {record['name']!r} saved in {path} (no secret is stored).")
     shown = describe(record)
     if record["kind"] == "sagemaker":
@@ -529,8 +614,8 @@ def cmd_list(args) -> int:
 
 
 def cmd_remove(args) -> int:
-    remove(args.name, _state(args))
-    print(f"Endpoint {args.name!r} removed. Routes to endpoint:{args.name} now fall back to the client's model.")
+    remove(args.name, _state(args), force=args.force)
+    print(f"Endpoint {args.name!r} removed.")
     return 0
 
 
@@ -575,7 +660,11 @@ def register(subparsers, add_state_args) -> None:
                      help="With --kind sagemaker: the SageMaker endpoint, or ENDPOINT/COMPONENT")
     sub.add_argument("--region", default=None, help="With --kind sagemaker: AWS region (else AWS_REGION)")
     sub.add_argument("--allow-http", action="store_true", help="Allow plain http to a host other than this machine")
+    sub.add_argument("--allow-provider-key", action="store_true",
+                     help="Allow --key-env to name another provider's key variable (e.g. OPENAI_API_KEY)")
     sub.add_argument("--replace", action="store_true", help="Overwrite an endpoint of the same name")
+    sub.add_argument("--force", action="store_true",
+                     help="With --replace: even when a route uses the name (its calls then fall back until re-promoted)")
     sub.set_defaults(func=cmd_add)
     sub = actions.add_parser("list", help="The registered endpoints and whether each key is set (never its value)")
     add_state_args(sub)
@@ -584,6 +673,8 @@ def register(subparsers, add_state_args) -> None:
     sub = actions.add_parser("remove", help="Forget an endpoint")
     add_state_args(sub)
     sub.add_argument("--name", required=True)
+    sub.add_argument("--force", action="store_true",
+                     help="Even when a route uses it (its calls then fall back to the client's model)")
     sub.set_defaults(func=cmd_remove)
     sub = actions.add_parser("check", help="Check an endpoint: offline by default; --remote sends one tiny request")
     add_state_args(sub)

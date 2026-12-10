@@ -504,6 +504,10 @@ def hosted_chat_reply(answer, body):
     return "text/event-stream", text.encode("utf-8")
 
 
+class EndpointChanged(Exception):
+    """The registered endpoint no longer matches the route's fingerprint (re-registered or replaced)."""
+
+
 def default_hosted(timeout=None, state_dir=None):
     """How Perch reaches a model you host: built per call from the endpoint registry (`switchit.endpoints`).
 
@@ -679,7 +683,12 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                 if kind != "chat":
                     raise LookupError(f"a {kind} call cannot be answered by a hosted chat endpoint")
                 payload = {key: value for key, value in body.items() if key not in ("model", "stream", "stream_options")}
-                reply = hosted(self.hosted_spec).invoke_chat(payload)  # its own key, never the client's
+                adapter = hosted(self.hosted_spec)
+                if self.glide.get("hosted") == "endpoint":
+                    expected = self.glide.get("hosted_fingerprint")
+                    if not expected or getattr(adapter, "endpoint_fingerprint", None) != expected:
+                        raise EndpointChanged("the endpoint record is not the one this route was promoted to")
+                reply = adapter.invoke_chat(payload)  # its own key, never the client's
                 content_type, data = hosted_chat_reply(reply, {**body, "model": reply.get("model") or self.hosted_target})
             except Exception as failure:  # an endpoint that fails must never fail the agent's call
                 reason = type(failure).__name__

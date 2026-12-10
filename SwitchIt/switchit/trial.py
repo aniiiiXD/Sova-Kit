@@ -130,8 +130,11 @@ def build_candidate(spec: str, remote: bool = False, timeout: int = None, base_u
         secret["api_key_required"] = False
     adapter = providers.build_adapter(kind, {**config, **secret}, remote=remote)
     name = f"{parsed['id']} (reference)" if reference else parsed["id"]
+    spec_out = providers.adapter_spec(kind, config)
+    if kind == "endpoint":  # what the duel measures: the record as it is now (address, model, key name)
+        spec_out["fingerprint"] = adapter.endpoint_fingerprint
     return {"id": name, "provider": kind, "model": parsed["model"], "adapter": adapter,
-            "spec": providers.adapter_spec(kind, config), "reference": reference}
+            "spec": spec_out, "reference": reference}
 
 
 def trial_dir(state_dir, category: str) -> Path:
@@ -364,6 +367,8 @@ def _row(candidate: dict, cases: list, done: dict, rule, prices, reference=None,
            "median_latency_ms": _median([line["latency_ms"] for line in clean
                                          if isinstance(line.get("latency_ms"), (int, float))]),
            "complete": complete, "passed": None, "reasons": []}
+    if (candidate.get("spec") or {}).get("fingerprint"):
+        row["endpoint_fingerprint"] = candidate["spec"]["fingerprint"]
     mine = _scores(candidate, cases, done)
     row["score_low"] = _low(_bootstrap(list(mine.values()), f"{digest}:{candidate['id']}"))
     if candidate.get("reference"):

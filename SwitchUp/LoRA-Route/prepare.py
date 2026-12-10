@@ -165,6 +165,10 @@ def main():
         if (spec['base_model']['name'], spec['base_model']['revision']) != (MODEL, REVISION):
             parser.error(f'this reference runner trains only the pinned {MODEL} at {REVISION}; '
                          'run the spec on another runner for another base model')
+        problems = forge.reference_runner_mismatches(spec)
+        if problems:
+            parser.error('this reference runner cannot follow the spec as written: ' + '; '.join(problems)
+                         + '. Run it on another runner, or keep these settings as Forge wrote them')
         args.method = wanted
         args.forge = Path(spec['dataset']['path'])
     args.method = args.method or 'sft'
@@ -212,7 +216,7 @@ def main():
         if spec is not None:
             require(spec['dataset']['digest'] == dataset['dataset_digest'], 'the dataset differs from the spec')
             config.update(seed=spec['seed'], rank=spec['lora']['rank'], alpha=spec['lora']['alpha'],
-                          min_gate_cases=spec['evaluation']['gate']['min_cases'])
+                          min_gate_cases=spec['evaluation']['worker_check']['min_cases'])
         settings = (spec or {}).get('training') or (forge.DPO_SETTINGS if args.method == 'dpo' else forge.SFT_SETTINGS)
         if args.method == 'dpo':
             config.update(training_method='forge-dpo', beta=settings['beta'], epochs=settings['epochs'],

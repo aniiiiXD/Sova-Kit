@@ -404,7 +404,7 @@ def cmd_plan(args) -> int:
     return 0
 
 
-def register_endpoint(name, region=None, root=None, state_dir=None, replace=False) -> dict:
+def register_endpoint(name, region=None, root=None, state_dir=None, replace=False, force=False) -> dict:
     """Record a deployed Hideout endpoint in the endpoint registry as a sagemaker-kind endpoint named `name`.
 
     Reads the planned bundle (its region, and the inference component if it serves an adapter) when there is
@@ -421,7 +421,7 @@ def register_endpoint(name, region=None, root=None, state_dir=None, replace=Fals
     target = ((planned or {}).get("student") or f"sagemaker:{name}").split(":", 1)[1]
     region = region or (planned or {}).get("region")
     record = endpoints.make_record(name, kind="sagemaker", sagemaker_endpoint=target, region=region)
-    path = endpoints.add(record, state_dir, replace=replace)
+    path = endpoints.add(record, state_dir, replace=replace, force=force)
     return {"record": record, "registry": str(path), "planned": planned is not None}
 
 
@@ -431,7 +431,7 @@ def cmd_status(args) -> int:
     print("(printed, not run: this command talks to AWS with your credentials)")
     if args.register:
         made = register_endpoint(args.name, region=args.region or found["region"], root=args.out,
-                                 state_dir=args.state_dir, replace=args.replace)
+                                 state_dir=args.state_dir, replace=args.replace, force=args.force)
         print(f"Registered endpoint:{args.name} (SageMaker {made['record']['sagemaker']['endpoint']} in "
               f"{made['record']['sagemaker']['region'] or 'the AWS_REGION region'}) in {made['registry']}; "
               "no AWS call was made.")
@@ -469,5 +469,7 @@ def register(subparsers) -> None:
     sub.add_argument("--register", action="store_true",
                      help="After deploy: record it in the endpoint registry as endpoint:NAME (no AWS call)")
     sub.add_argument("--replace", action="store_true", help="With --register: overwrite an endpoint of that name")
+    sub.add_argument("--force", action="store_true",
+                     help="With --replace: even when a route uses the name (its calls fall back until re-promoted)")
     sub.add_argument("--state-dir", default=None, help="Where endpoints.json is (default: the workspace)")
     sub.set_defaults(func=cmd_status)

@@ -138,7 +138,7 @@ Every launch needs your approval of the exact command, instance, duration cap an
 
 ## 8. Recommended first experiment
 
-**SFT a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct for your largest clan with at least 100 finished train kata, on one ml.g5.xlarge with a cap of 60 minutes or less (about $1.41 at most). It passes if the paired drill gate's low end is above zero. Then duel it against the sensei.**
+**SFT a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct for your largest clan with at least 100 finished train kata, on one ml.g5.xlarge with a cap of 60 minutes or less (about $1.41 at most). The worker's own check passes if the paired score gain's low end is above zero; the round is kept or discarded by `sova forge round results` (McNemar, pass-rate gain, regression set; see [training-spec.md](training-spec.md)). Then duel it against the sensei.**
 
 ```sh
 sova forge dataset --clan "CLAN" --finished-only --max-tokens 4096

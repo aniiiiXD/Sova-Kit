@@ -39,6 +39,9 @@ from switchit.redaction import redact_literal
 from switchit.storage import atomic_write_json, digest_file
 
 FORGE_VERSION = 1
+# plan.json: 2 moved the Amazon command, instance and dollars into an optional `runner` section and added the
+# hardware-neutral `estimate_gpu_hours` / `cap_gpu_hours` at the top level.
+PLAN_VERSION = 2
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_VALIDATION = 0.1
 CHARS_PER_TOKEN = 3.5  # a rough estimate: code and JSON tokenise denser than prose
@@ -69,6 +72,24 @@ RUNNERS = ("none", "sagemaker")
 SEED = 814
 LORA = {"rank": 8, "alpha": 16, "dropout": 0.0, "target_modules": ["q_proj", "v_proj"], "bias": "none"}
 SFT_SETTINGS = {"epochs": SFT_EPOCHS, "batch_size": 8, "learning_rate": 0.0002}
+OPTIMIZER = "AdamW, weight decay 0, gradient clip 1.0"
+# What the reference runner (SwitchUp/Retraining/worker.py) can follow: rank, alpha, seed and the training numbers
+# are taken from the spec; these are built into the worker, so a spec that asks for others is refused.
+REFERENCE_RUNNER_FIXED = {"lora.target_modules": ["q_proj", "v_proj"], "lora.dropout": 0.0, "lora.bias": "none",
+                          "training.optimizer": OPTIMIZER}
+WORKER_RULES = {
+    "chat": "each row is rendered with the base model's chat template and the dataset's tools (tool-call arguments "
+            "as objects); leading consecutive system messages are first merged into one, joined by a blank line, "
+            "in training and in replay alike",
+    "sft": "each learned span is the text a marked assistant message adds after the generation prompt (end marker "
+           "included); a row is skipped when the template re-renders earlier turns so the spans do not line up; "
+           "after rendering the token ids are cut at max_tokens (Forge kept rows under an estimate of it, so the cut "
+           "only bites when the estimate was low), and a row with no learned token left is skipped",
+    "dpo": "only the final assistant message of each side is learned; a pair whose prompt plus either reply does "
+           "not fit max_tokens, or whose template re-renders the prompt, is skipped whole, never cut",
+    "replay": "a drill is rendered with the generation prompt; it is skipped on both sides when its tokens plus "
+              "max_new_tokens exceed max_context_tokens",
+}
 DPO_SETTINGS = {"epochs": DPO_EPOCHS, "batch_size": 1, "learning_rate": 0.00005, "beta": 0.1}
 MIN_GATE_CASES = 10
 GATE_BOOTSTRAP_ROUNDS = 2000
@@ -518,9 +539,12 @@ def _command(prepare_path: Path, flags: list, variables: str = "") -> str:
             ' --role-arn "$SAGEMAKER_ROLE_ARN" --profile "$AWS_PROFILE"')
 
 
-GATE_RULE = ("paired replay on the clan's shuriken drills: the trained model against the same base weights, case by "
-             "case; it passes only when the low end of the 95% range of the score gain is above zero. Then duel the "
-             "served disciple against the sensei under the belt.")
+GATE_RULE = ("keep or discard is decided by 'sova forge round results' (switchit.grading.compare_results) on a paired "
+             "replay of the trained model and the base on the clan's shuriken drills, case by case; with the defaults it keeps the "
+             "round only when more drills were repaired than regressed, exact McNemar p <= 0.05, the 95% range of "
+             "the pass-rate gain is above zero, the paired score gain's 95% range is above zero, none of the drills "
+             "the base passed regressed, and at least 30 drills were paired. Then duel the served disciple against "
+             "the sensei under the belt.")
 APPROVAL_NONE = ("Nothing was launched. The spec is portable: run it on any GPU or provider you choose "
                  f"({SPEC_DOC}); approve the machine, the duration and the cost where you run it.")
 APPROVAL_SAGEMAKER = ("Nothing was launched and no AWS API was called. Running launch.sh starts billable SageMaker "
@@ -547,6 +571,12 @@ def _runner(name: str, prepare, prepare_path: Path, flags: list, launch, seconds
     return runner
 
 
+def _gpu_hours(seconds: dict, cap) -> dict:
+    """The time a run takes on one A10G-class GPU, whoever provides it: price it at your own rate."""
+    return {"estimate_gpu_hours": round(seconds["total"] / 3600, 3), "cap_gpu_hours": round(cap / 3600, 3),
+            "gpu_hours_basis": "one A10G-class GPU (24 GB), bf16; planning guesses until a first run"}
+
+
 def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: str = None, root: Path = None,
                runner: str = "none", spec_path=None) -> dict:
     """What a Forge run would take: the estimate, the duration cap, and with `runner="sagemaker"` the command
@@ -563,7 +593,8 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
     data_root = kit_data_dir(root)
     launch = (data_root / "runs" / "sagemaker" / job / "launch.sh") if data_root else None
     amazon = runner == "sagemaker"
-    plan = {"forge_version": FORGE_VERSION, "clan": clan, "method": method, "job_name": job,
+    plan = {"plan_version": PLAN_VERSION, "forge_version": FORGE_VERSION, "clan": clan, "method": method,
+            "job_name": job,
             "base_model": {"name": prepare.MODEL, "revision": prepare.REVISION},
             "launched": False, "spec": str(spec_path) if spec_path else None, "runner": None,
             "approval": APPROVAL_SAGEMAKER if amazon else APPROVAL_NONE}
@@ -612,7 +643,7 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
         seconds = estimate_seconds(tokens["train"] * DPO_COMPUTE_FACTOR, tokens["validation"] * DPO_COMPUTE_FACTOR,
                                    len(drills["cases"]), epochs=DPO_EPOCHS)
         cap = runtime_cap(seconds["total"])
-        plan.update(runnable=True, estimate_seconds=seconds, runtime_cap_seconds=cap,
+        plan.update(runnable=True, estimate_seconds=seconds, runtime_cap_seconds=cap, **_gpu_hours(seconds, cap),
                     dataset={"path": str(dataset_dir.resolve()), "digest": manifest["dataset_digest"],
                              "pairs": pairs, "tokens": manifest["tokens"], "drill_cases": len(drills["cases"])},
                     assumptions={"train_tokens_per_second": TRAIN_TOKENS_PER_SECOND,
@@ -647,7 +678,7 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
                 f"{dataset_dir} is not teacher data; build it with 'sova forge distill'")
     cap = runtime_cap(seconds["total"])
     plan.update(runnable=True, training_method="forge-sft", estimate_seconds=seconds, runtime_cap_seconds=cap,
-                gate=GATE_RULE)
+                **_gpu_hours(seconds, cap), gate=GATE_RULE)
     if method == "distill":
         plan.update(teacher=manifest["distill"]["teacher"], data_spend_usd=manifest["spend"]["usd"])
     if amazon:
@@ -692,6 +723,48 @@ def _spec_files(dataset_dir: Path, manifest: dict, method: str) -> dict:
     return files
 
 
+def _decisive_gate() -> dict:
+    """The gate that keeps or discards a round: `sova forge round results` (grading.compare_results with the
+    CLI's defaults, after rounds.read_replay turns each drill's score into pass or fail)."""
+    from switchit import grading
+    d = grading.GATE_DEFAULTS
+    return {
+        "decides": True,
+        "rule": GATE_RULE,
+        "command": "sova forge round results --round ID --evaluated (or --replay replay.json from the reference runner)",
+        "implementation": "switchit.rounds.read_replay, then switchit.grading.compare_results, then the score check",
+        "inputs": "one line per drill: {case_id, base: {score, kind, outcome}, adapter: {score, kind, outcome}}; "
+                  "a drill either side errored on, or that did not fit the context, is not in it",
+        "pass_per_drill": f"a tool drill passes when its score is at least {d['pass_threshold']} and the outcome is "
+                          "not error, no_tool_call or wrong_tool; a text drill passes when (score - "
+                          f"{bench.TEXT_BASE}) / (1 - {bench.TEXT_BASE}) is at least {d['pass_threshold']} and the "
+                          "outcome is not error, empty or unexpected_tool_call",
+        "regression_set": "the drills the base passed; when the base passed none, this check is not applicable",
+        "mode": d["mode"],
+        "checks": [
+            f"enough_cases: at least {d['min_cases']} paired drills",
+            "repaired_more_than_regressed: drills the base failed and the trained model passes outnumber the reverse",
+            f"mcnemar_significant: exact McNemar p <= {d['alpha']}",
+            f"interval_above_zero: the 95% range (paired bootstrap, {_grading_rounds()} resamples, seed "
+            f"'{d['seed']}') of the pass-rate gain has its low end above 0",
+            f"regression_set_holds: at most {d['max_regression_set_regressions']} regressions among the drills "
+            "the base passed",
+            "regression_set_present: some drill is in the regression set (or not applicable, see above)",
+            f"score_difference_holds: the 95% range (seed '{d['seed']}:score') of the paired score gain has its low "
+            "end above 0",
+        ],
+        "noninferior_mode": f"with --mode noninferior the three improvement checks become one: the pass-rate "
+                            f"gain's low end is at least -{d['margin']} (and the score gain's low end too)",
+        "options": "--min-cases, --alpha, --pass-threshold, --max-regression-set-regressions, --mode, --margin, "
+                   "--train-digests change these; the values above are the defaults",
+    }
+
+
+def _grading_rounds() -> int:
+    from switchit import grading
+    return grading.BOOTSTRAP_ROUNDS
+
+
 def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path = None) -> dict:
     """The portable training spec for one run: everything a person with only their own GPU needs.
 
@@ -732,11 +805,16 @@ def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path =
         "scorer": "switchit.bench.score_action(expected, {text, tool_calls}): an error or a missing or wrong tool "
                   "scores 0; a tool drill scores the right tool and how close the arguments are; a text drill "
                   f"scores {bench.TEXT_BASE} for any reply plus the rest by word overlap with the recorded reply",
-        "gate": {"rule": GATE_RULE, "paired": "the base model (adapter off) and the trained model on the same drills",
-                 "statistic": "mean per-case gain (trained score minus base score) over drills both sides scored",
-                 "interval": f"bootstrap, {GATE_BOOTSTRAP_ROUNDS} resamples, seeded with the drills digest; the 2.5th "
-                             "and 97.5th percentiles", "passes_when": "the 2.5th percentile is above 0",
-                 "min_cases": MIN_GATE_CASES},
+        "gate": _decisive_gate(),
+        "worker_check": {
+            "decides": False,
+            "what": "the reference runner's own check (SwitchUp/Retraining/forge_sft.py paired_gate), written to its "
+                    "report.json as candidate_passed_gate. Advisory: it does not keep or discard the round; "
+                    "'sova forge round results' does (see gate)",
+            "statistic": "mean per-case gain (trained score minus base score) over drills both sides scored",
+            "interval": f"bootstrap, {GATE_BOOTSTRAP_ROUNDS} resamples, seeded with the drills digest; the 2.5th and "
+                        "97.5th percentiles",
+            "passes_when": "the 2.5th percentile is above 0", "min_cases": MIN_GATE_CASES},
         "from_anywhere": "serve the result, then: sova forge round evaluate --round ID --endpoint NAME "
                          "--base-endpoint BASE --remote, and sova forge round results --round ID --evaluated",
     }
@@ -789,7 +867,7 @@ def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path =
                     "is the same base weights with the adapter switched off (arXiv 2305.18290)",
             "rows": "pairs.jsonl rows with split=train; split=validation rows only for the validation loss",
             "skip": "a pair whose longer side does not fit max_tokens is skipped whole, never cut",
-            **DPO_SETTINGS, "optimizer": "AdamW, weight decay 0, gradient clip 1.0",
+            **DPO_SETTINGS, "optimizer": OPTIMIZER, "rules": dict(WORKER_RULES),
             "max_tokens": manifest["settings"]["max_tokens"],
         }
     else:
@@ -798,11 +876,27 @@ def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path =
             "loss": "next-token cross-entropy on the assistant messages each row's targets list marks (their text "
                     "and tool calls, end marker included); every other token is context with no loss",
             "rows": "train.jsonl; validation.jsonl only for the validation loss",
-            **SFT_SETTINGS, "optimizer": "AdamW, weight decay 0, gradient clip 1.0",
+            **SFT_SETTINGS, "optimizer": OPTIMIZER, "rules": dict(WORKER_RULES),
             "max_tokens": manifest["settings"]["max_tokens"],
         }
     spec["runnable"] = True
     return spec
+
+
+def reference_runner_mismatches(spec: dict) -> list:
+    """The spec's settings the reference runner cannot follow (it has them built in); empty when it can."""
+    problems = []
+    for path, wanted in REFERENCE_RUNNER_FIXED.items():
+        block, key = path.split(".")
+        value = (spec.get(block) or {}).get(key)
+        if value != wanted:
+            problems.append(f"{path} is {value!r}; the reference runner uses {wanted!r}")
+    lora = spec.get("lora") or {}
+    for key in ("rank", "alpha"):
+        value = lora.get(key)
+        if not (isinstance(value, int) and not isinstance(value, bool) and value > 0):
+            problems.append(f"lora.{key} must be a positive whole number, not {value!r}")
+    return problems
 
 
 def write_spec_and_plan(state_dir, clan: str, method: str, folder, spec_name: str, plan_name: str,

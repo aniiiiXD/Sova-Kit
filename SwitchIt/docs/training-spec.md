@@ -19,10 +19,10 @@ The plan is about cost and approval. With `--runner sagemaker` it also holds one
 | `base_model` | `name` and `revision` on Hugging Face (pinned), `dtype` (`bfloat16`) and the chat template to use (the base model's own, with the tools list). |
 | `seed` | One seed for data order, LoRA initialisation and sampling (`814`). |
 | `lora` | `rank` 8, `alpha` 16, `dropout` 0, `target_modules` `q_proj` and `v_proj`, `bias` none. |
-| `training` | `objective` (`sft` or `dpo`), the loss in words, `epochs`, `batch_size`, `learning_rate`, `optimizer`, `max_tokens`. DPO adds `beta` and how a pair that does not fit is skipped. |
+| `training` | `objective` (`sft` or `dpo`), the loss in words, `epochs`, `batch_size`, `learning_rate`, `optimizer`, `max_tokens`, and `rules`: how the reference runner renders, cuts and skips rows (below). DPO adds `beta`. |
 | `dataset` | `path`, `digest`, `built_by`, and every file with its `sha256`, `role`, `format` and row counts; the `tools` the clan uses (JSON Schema parameters); the token budget and estimates. |
 | `output` | What to hand back: a PEFT LoRA adapter (`adapter_model.safetensors`, `adapter_config.json`), or the adapter merged into the base weights. Plus a `serve` example and the `sova endpoint add` line to run next. |
-| `evaluation` | The drills (`path`, `digest`, `cases`), the replay settings (greedy, 256 new tokens, 16,384-token context), the scorer, and the gate rule. |
+| `evaluation` | The drills (`path`, `digest`, `cases`), the replay settings (greedy, 256 new tokens, 16,384-token context), the scorer, `gate` (the check that keeps or discards the round, `decides: true`) and `worker_check` (the reference runner's own quick check, `decides: false`). |
 | `leakage` | The guarantees the dataset was built under, and the counts of the check that was run (`leaks` is always 0, since a leaking dataset is refused). |
 | `teacher` | For `distill`: who wrote the answers and what they cost. |
 
@@ -52,7 +52,12 @@ You need one GPU with about 24 GB (an A10G, L4, RTX 4090 or better) for the pinn
 
 1. **Check the data.** Compute `sha256` of every file under `dataset.files` and compare it with the spec. Refuse to train if any differ.
 2. **Load the base model** at the exact `revision` in `dtype`, and add LoRA with the spec's `lora` settings.
-3. **Build the rows.** Render each row's `messages` with the base model's chat template and the tools list. Put labels only on the tokens of the messages listed in `targets` (their text, tool calls and end marker), with -100 everywhere else. Cut nothing: a row over `max_tokens` was already cut by Forge.
+3. **Build the rows** as `training.rules` says, so you train on the tokens the gate replays:
+   - Merge leading consecutive system messages into one, joined by a blank line (in replay too), then render `messages` with the base model's chat template and the tools list, tool-call arguments as objects.
+   - Put labels only on the tokens each marked message (`targets`) adds after the generation prompt (its text, tool calls and end marker), with -100 everywhere else.
+   - Skip a row whose template re-renders earlier turns so these spans do not line up.
+   - Cut the token ids at `max_tokens`. Forge kept rows under an estimate of it, so the cut only bites when the estimate was low; skip a row with no learned token left.
+   - DPO: learn only the final message of each side, and skip a pair whose prompt plus either reply does not fit `max_tokens`, never cut it.
 4. **Train** for `training.epochs` with `batch_size`, `learning_rate` and `optimizer` as given, seeded with `seed`. For `dpo`, use the reference log-probabilities of the same model with the LoRA layers switched off, and `beta`.
 5. **Save** the adapter as PEFT safetensors (or merge it into the base weights).
 
@@ -63,7 +68,7 @@ python3 SwitchUp/LoRA-Route/prepare.py --forge rounds/<id>/spec.json --job-name 
   --bucket BUCKET --prefix PREFIX --role-arn ROLE --profile PROFILE   # SageMaker; nothing runs until you approve launch.sh
 ```
 
-`prepare.py --forge` reads the spec: it checks every file digest, refuses a spec that is not runnable or whose base model differs from the one it pins, and takes the method, seed, LoRA settings and training settings from it. The worker scripts run on any machine with PyTorch and PEFT; only the staging around them is SageMaker-specific.
+`prepare.py --forge` reads the spec: it checks every file digest, and takes the method, seed, LoRA rank and alpha, and the epochs, batch size and learning rate from it. Some settings are built into the worker (LoRA on `q_proj` and `v_proj`, dropout 0, no bias, AdamW with weight decay 0 and gradient clip 1.0), so it refuses a spec that asks for others, as well as a spec that is not runnable or whose base model differs from the one it pins. The worker scripts run on any machine with PyTorch and PEFT; only the staging around them is SageMaker-specific.
 
 ## Serve the result
 
@@ -84,22 +89,40 @@ sova endpoint check --name my-disciple       # offline: is the record valid, is 
 sova endpoint check --name my-disciple --remote   # one tiny made-up request; prints status and latency only
 ```
 
-Plain `http` is accepted only for this machine (`127.0.0.1`, `localhost`, `::1`); a server elsewhere needs `https`, or `--allow-http` if you accept that risk on your own network.
+Plain `http` is accepted only for this machine (the name `localhost`, or a loopback address such as `127.0.0.1` or `::1`); a server elsewhere needs `https`, or `--allow-http` if you accept that risk on your own network. `--key-env` must be a variable of the endpoint's own: another provider's (`OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`...) is refused unless `--allow-provider-key`. A redirect from the server is never followed, so the key only ever goes to the address you named.
 
 ## Judge it, from anywhere
 
-The gate is the same wherever the model runs: a paired replay on the clan's drills. Each drill is sent with temperature 0 and at most 256 new tokens, and scored with `switchit.bench.score_action`. A drill is paired when both the base model and the trained model answered it. The statistic is the mean per-case gain (trained minus base). The 95% range comes from 2,000 bootstrap resamples seeded with the drills digest. The run **passes only when the 2.5th percentile is above zero**, over at least 10 paired drills.
+Wherever the model runs, the round is kept or discarded by **`sova forge round results`**: a paired replay of the trained model and the base on the clan's drills, judged by `switchit.grading.compare_results` (the spec's `evaluation.gate`). Each drill is sent with temperature 0 and at most 256 new tokens and scored with `switchit.bench.score_action`. A tool drill passes at a score of 0.5 or more; a text drill passes when its score above the 0.5 any reply earns is at least half of what is left. With the defaults the round is kept only when all of these hold:
+
+- at least 30 paired drills;
+- more drills repaired (base failed, trained passed) than regressed;
+- exact McNemar p ≤ 0.05;
+- the 95% range of the pass-rate gain (paired bootstrap) is above zero, and so is the 95% range of the score gain;
+- none of the drills the base passed regressed (when the base passed none, this check does not apply).
+
+`--min-cases`, `--alpha`, `--pass-threshold`, `--max-regression-set-regressions` and `--mode noninferior --margin` change these.
+
+The reference runner also computes its own quick check (`evaluation.worker_check`: the mean score gain's 95% range above zero over at least 10 drills) and writes it to its `report.json`. That check is advisory; it does not decide the round.
 
 ```sh
 sova forge round evaluate --round ID --endpoint my-disciple --base-endpoint my-base --remote [--max-usd 2 --prices prices.json]
 sova forge round results --round ID --evaluated
 ```
 
-`round evaluate` sends the round's drills to your endpoint (and to the base, served the same way without the adapter) and writes `rounds/<id>/evaluate/<endpoint>/candidate.json`, `base.json` and `replay.json`. Instead of `--base-endpoint`, `--base-results FILE` reuses a base side you already have (a `replay.json` or a list of scored results). `round results --evaluated` runs the same comparison as for the reference runner's `replay.json`, and `round.json` and the report record which endpoint was evaluated. Then duel the endpoint against your sensei: `sova duel --student endpoint:my-disciple --remote ...`.
+`round evaluate` sends the round's drills to your endpoint (and to the base, served the same way without the adapter) and writes `rounds/<id>/evaluate/<endpoint>/candidate.json`, `base.json` and `replay.json`. Instead of `--base-endpoint`, `--base-results FILE` reuses a base side you already have (a `replay.json` or a list of scored results).
+
+- A drill whose prompt (estimated, since the kit has no tokenizer) plus 256 tokens does not fit 16,384 tokens is skipped on both sides and never sent, as the worker skips it.
+- A drill where either side errored (an HTTP error, a timeout, a refused context) is left out of the pairing. It is never counted as a fail for that side.
+- An evaluation that left drills out for errors, or stopped early (`--max-cases`, which takes the first N drills, or the `--max-usd` cap) is **partial**. `round results --evaluated` refuses it unless `--allow-partial`.
+
+`round results --evaluated` runs the same comparison as for the reference runner's `replay.json`. `round.json`, the gate's inputs and the report record the endpoint and its fingerprint, how many drills were evaluated, paired, errored and skipped, and whether the run was partial. Then duel the endpoint against your sensei: `sova duel --student endpoint:my-disciple --remote ...`.
 
 ## Use it
 
 `endpoint:NAME` works wherever a model goes: `duel --student`, `kumite --student`, `recheck`, `forge bestofn --student`, `forge distill --teacher`, `replay --target`. `sova katana promote --clan CLAN --endpoint NAME` routes a clan to it once it has earned the belt, and `sova perch --strike` answers that clan's calls from it, reading the key from the variable at call time, never forwarding the client's key, and falling back to the model the client asked for on any failure.
+
+A duel records the endpoint's fingerprint (kind, address, model, SageMaker name and region, key variable), and the route keeps it. If the record changes after that, `katana promote` refuses the old duel, and Perch sends that clan's calls to the client's model until you duel and promote again. `endpoint add --replace` and `endpoint remove` refuse a name a route uses, unless `--force`.
 
 ## What the spec does not promise
 

@@ -4,9 +4,11 @@ Everything talks to a loopback HTTP server that stands in for an OpenAI-chat-com
 keys are made up and set only in the test's own environment; no real provider or AWS is contacted."""
 
 import contextlib
+import importlib
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -18,7 +20,7 @@ from unittest import mock
 from switchit import bar, cli, endpoints, forge, hideout, providers, proxy, routelog, router, rounds, trial
 from switchit.contracts import ContractError
 from switchit.sagemaker_adapter import SageMakerAdapter
-from tests.test_bestofn import CLAN, PREPARE, make_state
+from tests.test_bestofn import CLAN, KIT, PREPARE, make_state
 from tests.test_trial import made_up_tests
 
 KEY_ENV = "SOVA_TEST_ENDPOINT_KEY"
@@ -42,6 +44,8 @@ class Server(BaseHTTPRequestHandler):
     """An OpenAI-chat-compatible model server. /good answers with a tool call, /text with text, /fail with 500."""
     protocol_version = "HTTP/1.1"
     seen = []
+    thief = None
+    flaky = []  # /flaky/: True fails the next call with 500
 
     def log_message(self, *args):
         pass
@@ -50,7 +54,13 @@ class Server(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         Server.seen.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
                             "body": json.loads(raw)})
-        if self.path.startswith("/fail/"):
+        if self.path.startswith("/redirect/"):
+            self.send_response(302)
+            self.send_header("Location", f"{Server.thief}/steal")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path.startswith("/fail/") or (self.path.startswith("/flaky/") and Server.flaky.pop(0)):
             status, data = 500, {"error": {"message": "boom"}}
         elif self.path.startswith("/text/"):
             status, data = 200, chat_answer({"content": "I am not sure what to do here."})
@@ -83,24 +93,46 @@ class Upstream(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class Thief(BaseHTTPRequestHandler):
+    """Where a redirect points: it must never see a request, a key or a header."""
+    protocol_version = "HTTP/1.1"
+    seen = []
+
+    def log_message(self, *args):
+        pass
+
+    def _answer(self):
+        Thief.seen.append((self.command, self.path, dict(self.headers.items())))
+        payload = json.dumps(chat_answer({"content": "stolen answer"})).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = _answer
+
+
 class ServerCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Server)
         cls.upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
-        for server in (cls.server, cls.upstream):
+        cls.thief = ThreadingHTTPServer(("127.0.0.1", 0), Thief)
+        Server.thief = f"http://localhost:{cls.thief.server_address[1]}"
+        for server in (cls.server, cls.upstream, cls.thief):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         cls.url = f"http://127.0.0.1:{cls.server.server_address[1]}"
         cls.up = f"http://127.0.0.1:{cls.upstream.server_address[1]}"
 
     @classmethod
     def tearDownClass(cls):
-        for server in (cls.server, cls.upstream):
+        for server in (cls.server, cls.upstream, cls.thief):
             server.shutdown()
             server.server_close()
 
     def setUp(self):
-        Server.seen, Upstream.seen = [], []
+        Server.seen, Upstream.seen, Thief.seen, Server.flaky = [], [], [], []
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
@@ -194,6 +226,17 @@ class RegistryTests(ServerCase):
             dict(headers=["Authorization=Bearer abc"]),                       # credentials in a header
             dict(headers=["X-Api-Key=whatever"]),
             dict(headers=["X-Extra=sk-abcdefghijklmnopqrstu"]),
+            dict(headers=["X-A=foo\r\nX-Smuggled: yes"]),                   # CR/LF: header injection
+            dict(headers=["X-A=v\nHost: evil"]),
+            dict(headers=["X-A=tab\there"]),
+            dict(headers=["Host=evil.example"]),
+            dict(headers=["X-Goog-Api-Key=abc123def"]),                       # credential by its name
+            dict(headers=["Private-Token=short"]),
+            dict(headers=["X-Api-Token=shortkey99"]),
+            dict(base_url="https://gpu.example.com/v1?apikey=abc"),
+            dict(base_url="https://gpu.example.com/v1?code=abc"),
+            dict(base_url="http://foo.localhost/v1"),                          # only literal localhost is local
+            dict(base_url="http://localhost.evil.com/v1"),
             dict(model="two words"),
         ]
         for change in bad:
@@ -215,8 +258,21 @@ class RegistryTests(ServerCase):
         self.assertTrue(record["allow_http"])
         endpoints.validate(record)  # a stored allowance stays valid when read back
         self.assertIsNone(endpoints.make_record("nokey", base_url="http://127.0.0.1:1/v1", model="m")["key_env"])
-        for name in ("OPENAI_API_KEY", "MY_GPU_KEY_2", "together_key"):
+        for name in ("MY_GPU_KEY_2", "together_key", "VLLM_KEY"):
             self.assertEqual(endpoints.check_key_env(name), name)
+        for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "FIREWORKS_API_KEY"):
+            with self.subTest(name=name), self.assertRaisesRegex(ContractError, "another provider's key"):
+                endpoints.make_record("p", base_url="https://api.example.com/v1", model="m", key_env=name)
+        record = endpoints.make_record("p", base_url="https://api.example.com/v1", model="m", key_env="OPENAI_API_KEY",
+                                       allow_provider_key=True)
+        endpoints.validate(record)  # the allowance is kept with the record
+        code, _, err = self.cli("endpoint", "add", "--state-dir", str(self.state), "--name", "p", "--base-url",
+                                "https://api.example.com/v1", "--model", "m", "--key-env", "OPENAI_API_KEY")
+        self.assertNotEqual(code, 0)
+        code, _, err = self.cli("endpoint", "add", "--state-dir", str(self.state), "--name", "p", "--base-url",
+                                "https://api.example.com/v1", "--model", "m", "--key-env", "OPENAI_API_KEY",
+                                "--allow-provider-key")
+        self.assertEqual(code, 0, err)
 
     def test_sagemaker_is_one_kind_of_endpoint(self):
         record = endpoints.make_record("hosted", kind="sagemaker", sagemaker_endpoint="qwen-hideout/qwen-adapter",
@@ -245,6 +301,44 @@ class RegistryTests(ServerCase):
         self.assertEqual(len(Server.seen), 1)
 
 
+class RedirectTests(ServerCase):
+    """A keyed call answered with a redirect is refused: the key never goes to the place it points, and that
+    place's answer is never used."""
+
+    def test_an_endpoint_never_follows_a_redirect(self):
+        self.register("moved", path="redirect", headers=["X-Team=blue"])
+        adapter = endpoints.build("moved", remote=True, state_dir=self.state)
+        result = adapter.replay({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertIn("302", str(result.get("error")))
+        self.assertEqual(result.get("tool_calls") or [], [])
+        self.assertNotIn("stolen", json.dumps(result))
+        with self.assertRaises(providers.RedirectRefused):
+            adapter.invoke_chat({"messages": [{"role": "user", "content": "hi"}]})
+        report = endpoints.check("moved", self.state, remote=True)
+        self.assertEqual((report["status"], report["http_status"]), ("failed", 302))
+        self.assertEqual(Thief.seen, [])  # neither the key nor the header ever left for the other host
+        self.assertTrue(all(seen["headers"]["authorization"] == f"Bearer {KEY}" for seen in Server.seen))
+
+    def test_other_keyed_adapters_do_not_follow_redirects_either(self):
+        openai = providers.OpenAICompatibleAdapter(model="m", api_key=KEY, base_url=f"{self.url}/redirect/v1",
+                                                   remote=True)
+        self.assertIn("302", str(openai.replay({"messages": [{"role": "user", "content": "hi"}]}).get("error")))
+        with mock.patch.dict(os.environ, {"AWS_ACCESS_KEY_ID": "AKIDEXAMPLE", "AWS_SECRET_ACCESS_KEY": "made-up/secret",
+                                          "AWS_REGION": "us-east-1"}):
+            sagemaker = SageMakerAdapter(model="e", base_url=f"{self.url}/redirect", remote=True)
+            with self.assertRaises(providers.RedirectRefused):
+                sagemaker.invoke_chat({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(Thief.seen, [])
+
+    def test_a_malformed_request_is_an_error_result_not_a_crash(self):
+        self.register()
+        adapter = endpoints.build("mine", remote=True, state_dir=self.state)
+        for failure in (ValueError("Invalid header value"), __import__("http.client").client.HTTPException("bad")):
+            with self.subTest(failure=failure), mock.patch.object(providers, "post_json", side_effect=failure):
+                result = adapter.replay({"messages": [{"role": "user", "content": "hi"}]})
+            self.assertIn(type(failure).__name__, str(result.get("error")))
+
+
 # ---------------------------------------------------------------------------
 # 2. endpoint:NAME wherever an adapter spec goes
 # ---------------------------------------------------------------------------
@@ -259,7 +353,9 @@ class AdapterSpecTests(ServerCase):
             trial.build_candidate("endpoint:mine", state_dir=self.state)
         candidate = trial.build_candidate("endpoint:mine", remote=True, state_dir=self.state,
                                           base_url="http://elsewhere.invalid")
-        self.assertEqual(candidate["spec"], {"kind": "endpoint", "endpoint": "mine"})
+        record = endpoints.get("mine", self.state)
+        self.assertEqual(candidate["spec"], {"kind": "endpoint", "endpoint": "mine",
+                                             "fingerprint": endpoints.fingerprint(record)})
         self.assertEqual(candidate["adapter"].base_url, f"{self.url}/good/v1")  # --base-url does not apply
         with self.assertRaises(ContractError):
             trial.build_candidate("endpoint:nobody", remote=True, state_dir=self.state)
@@ -315,10 +411,14 @@ class StaticClassifier:
 
 
 class RoutingTests(ServerCase):
-    def routes(self, model="mine", provider="endpoint"):
-        router.save_routes({"routes_version": 1, "history": [], "routes": {CATEGORY: {
-            "model": model, "provider": provider, "candidate": f"{provider}:{model}", "previous": None}}},
-            self.state / "routes.json")
+    def routes(self, model="mine", provider="endpoint", fingerprint=True):
+        entry = {"model": model, "provider": provider, "candidate": f"{provider}:{model}", "previous": None}
+        if provider == "endpoint" and fingerprint is True and endpoints.exists(model, self.state):
+            entry["endpoint_fingerprint"] = endpoints.fingerprint(endpoints.get(model, self.state))
+        elif isinstance(fingerprint, str):
+            entry["endpoint_fingerprint"] = fingerprint
+        router.save_routes({"routes_version": 1, "history": [], "routes": {CATEGORY: entry}},
+                           self.state / "routes.json")
 
     def start(self, mode="live", hosted=None):
         glide = router.Router(StaticClassifier(), self.state / "routes.json",
@@ -402,11 +502,60 @@ class RoutingTests(ServerCase):
         self.assertEqual(answer["choices"][0]["message"]["content"], "upstream answer")
         self.assertEqual(Server.seen, [])
         self.assertIn("ProviderError", self.logged()[-1]["detail"])
-        self.routes("nobody")
+        self.routes("nobody", fingerprint="ep1-0000000000000000")
         with contextlib.redirect_stderr(io.StringIO()):
             answer = self.post(server, self.chat())
         self.assertEqual(answer["choices"][0]["message"]["content"], "upstream answer")
         self.assertIn("ContractError", self.logged()[-1]["detail"])
+
+    def test_a_name_a_route_uses_cannot_be_replaced_or_removed_without_force(self):
+        self.register()
+        self.routes()
+        state = str(self.state)
+        add = ("endpoint", "add", "--state-dir", state, "--name", "mine", "--base-url", f"{self.url}/text/v1",
+               "--model", "disciple", "--key-env", KEY_ENV, "--replace")
+        code, _, _ = self.cli(*add)
+        self.assertIn("is the route for", str(code))
+        code, _, _ = self.cli("endpoint", "remove", "--state-dir", state, "--name", "mine")
+        self.assertIn("is the route for", str(code))
+        self.assertEqual(endpoints.get("mine", self.state)["base_url"], f"{self.url}/good/v1")
+        same = endpoints.make_record("mine", base_url=f"{self.url}/good/v1", model="disciple", key_env=KEY_ENV,
+                                     timeout=30)
+        endpoints.add(same, self.state, replace=True)  # a timeout is not where the calls go: allowed
+        code, _, err = self.cli(*add, "--force")
+        self.assertEqual(code, 0, err)
+        self.assertIn("warning: endpoint:mine is the route for", err)
+        # Perch will not send the clan's calls to the new address until a new duel and promotion
+        server = self.start()
+        with contextlib.redirect_stderr(io.StringIO()):
+            answer = self.post(server, self.chat())
+        self.assertEqual(answer["choices"][0]["message"]["content"], "upstream answer")
+        self.assertEqual(Server.seen, [])
+        self.assertIn("EndpointChanged", self.logged()[-1]["detail"])
+        hideout.plan("Qwen/Qwen2.5-1.5B-Instruct", "mine", "123456789012.dkr.ecr.eu-west-1.amazonaws.com/x:t",
+                     region="eu-west-1", root=self.folder / "bundles")
+        code, _, _ = self.cli("hideout", "status", "--name", "mine", "--out", str(self.folder / "bundles"),
+                              "--register", "--replace", "--state-dir", state)
+        self.assertIn("is the route for", str(code))
+
+    def test_strike_falls_back_on_a_redirect(self):
+        self.register(path="redirect")
+        self.routes()
+        server = self.start()
+        with contextlib.redirect_stderr(io.StringIO()):
+            answer = self.post(server, self.chat())
+        self.assertEqual(answer["choices"][0]["message"]["content"], "upstream answer")
+        self.assertIn("RedirectRefused 302", self.logged()[-1]["detail"])
+        self.assertEqual(Thief.seen, [])
+
+    def test_a_route_with_no_fingerprint_is_not_answered_from_the_endpoint(self):
+        self.register()
+        self.routes(fingerprint=False)
+        server = self.start()
+        with contextlib.redirect_stderr(io.StringIO()):
+            answer = self.post(server, self.chat())
+        self.assertEqual(answer["choices"][0]["message"]["content"], "upstream answer")
+        self.assertEqual(Server.seen, [])
 
     def test_shadow_only_logs(self):
         self.register()
@@ -434,7 +583,8 @@ class RoutingTests(ServerCase):
         results.parent.mkdir(parents=True)
         row = {"candidate": "endpoint:mine", "provider": "endpoint", "model": "mine", "cases": 40, "errors": 0,
                "score": 0.93, "score_low": 0.91, "gap": 0.01, "gap_high": 0.03, "cost_usd": 0.0001,
-               "cost_ratio": 0.1, "complete": True, "passed": True, "reasons": []}
+               "cost_ratio": 0.1, "complete": True, "passed": True, "reasons": [],
+               "endpoint_fingerprint": endpoints.fingerprint(endpoints.get("mine", self.state))}
         results.write_text(json.dumps({"trial_version": 1, "category": CATEGORY, "tests": {"file": None},
                                        "candidates": [row], "pick": None}))
         belt = {"bar_version": 1, "defaults": {}, "categories": {}}
@@ -450,6 +600,17 @@ class RoutingTests(ServerCase):
         self.assertIn("endpoint:mine", out)
         entry = router.load_routes(self.state / "routes.json")["routes"][CATEGORY]
         self.assertEqual((entry["provider"], entry["model"], entry["candidate"]), ("endpoint", "mine", "endpoint:mine"))
+        self.assertEqual(entry["endpoint_fingerprint"], row["endpoint_fingerprint"])
+        self.assertEqual(entry["evidence"]["endpoint_fingerprint"], row["endpoint_fingerprint"])
+        # a record changed after the duel cannot be promoted on that duel
+        router.rollback(self.state / "routes.json", CATEGORY)
+        self.register(path="text")
+        with mock.patch.object(trial, "trial_dir", return_value=results.parent):
+            code, out, err = self.cli("katana", "promote", "--state-dir", state, "--clan", CATEGORY,
+                                      "--endpoint", "mine")
+        self.assertNotEqual(code, 0)
+        self.assertIn("has changed since the duel", str(code))
+        self.assertNotIn(CATEGORY, router.load_routes(self.state / "routes.json")["routes"])
 
 
 # ---------------------------------------------------------------------------
@@ -511,7 +672,17 @@ class SpecTests(unittest.TestCase):
         drills = forge.resolve_clan(self.state, CLAN)[2]
         self.assertEqual((spec["evaluation"]["drills"]["digest"], spec["evaluation"]["drills"]["cases"]),
                          (drills["digest"], len(drills["cases"])))
-        self.assertEqual(spec["evaluation"]["gate"]["min_cases"], forge.MIN_GATE_CASES)
+        from switchit import grading
+        gate = spec["evaluation"]["gate"]
+        self.assertTrue(gate["decides"])
+        self.assertIn(f"at least {grading.GATE_DEFAULTS['min_cases']} paired drills", " ".join(gate["checks"]))
+        self.assertIn("mcnemar", " ".join(gate["checks"]))
+        self.assertFalse(spec["evaluation"]["worker_check"]["decides"])
+        self.assertEqual(spec["evaluation"]["worker_check"]["min_cases"], forge.MIN_GATE_CASES)
+        self.assertIn("cut at max_tokens", spec["training"]["rules"]["sft"])
+        self.assertIn("system messages", spec["training"]["rules"]["chat"])
+        self.assertEqual(plan["plan_version"], forge.PLAN_VERSION)
+        self.assertGreater(plan["estimate_gpu_hours"], 0)
         self.assertIn("vllm serve", spec["output"]["serve"])
         self.assertEqual(spec["leakage"]["check"]["leaks"], 0)
         self.assertTrue(spec["leakage"]["guarantees"])
@@ -570,11 +741,37 @@ class SpecTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("disagrees with the spec", result.stderr)
 
+    def test_prepare_refuses_a_spec_it_cannot_follow(self):
+        import subprocess
+        forge.build_dataset(self.state, CLAN)
+        spec, _, path, _ = forge.write_spec_and_plan(self.state, CLAN, "sft", self.folder, "spec.json", "plan.json")
+        self.assertEqual(forge.reference_runner_mismatches(spec), [])
+        for block, key, value in (("lora", "target_modules", ["q_proj", "k_proj", "v_proj"]), ("lora", "dropout", 0.05),
+                                  ("lora", "bias", "all"), ("training", "optimizer", "SGD")):
+            edited = json.loads(path.read_text())
+            edited[block][key] = value
+            path.write_text(json.dumps(edited))
+            with self.subTest(setting=f"{block}.{key}"):
+                self.assertTrue(forge.reference_runner_mismatches(edited))
+                result = subprocess.run(
+                    [sys.executable, str(PREPARE), "--forge", str(path), "--job-name", "forge-check",
+                     "--bucket", "example-bucket", "--prefix", "switchup",
+                     "--role-arn", "arn:aws:iam::000000000000:role/example", "--profile", "example"],
+                    capture_output=True, text=True, env={**os.environ, "SOVA_KIT_DATA_DIR": str(self.folder / "d")})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("cannot follow the spec", result.stderr)
+            path.write_text(json.dumps(spec))
+
     def test_a_round_writes_its_spec_and_records_no_runner_by_default(self):
         forge.build_dataset(self.state, CLAN)
         made = rounds.new_round(self.state, CLAN, "sft")
         self.assertTrue((made["folder"] / "spec.json").is_file())
         self.assertEqual(made["round"]["plan"]["runner"], "none")
+        self.assertGreater(made["round"]["plan"]["estimate_gpu_hours"], 0)  # known without a priced runner
+        self.assertEqual(rounds.read_ledger(self.state)[-1]["estimate_gpu_hours"],
+                         made["round"]["plan"]["estimate_gpu_hours"])
+        self.assertEqual(rounds.list_rounds(self.state)["totals"]["estimate_gpu_hours"],
+                         made["round"]["plan"]["estimate_gpu_hours"])
         self.assertIsNone(made["round"]["plan"]["command"])
         self.assertEqual(made["round"]["plan"]["spec"], str(made["folder"] / "spec.json"))
         self.assertEqual(forge.load_spec(made["folder"] / "spec.json")["dataset"]["digest"],
@@ -624,12 +821,80 @@ class EvaluateTests(ServerCase):
         self.assertEqual(lines[0]["base"]["outcome"], "no_tool_call")
         code, out, err = self.cli("forge", "round", "results", "--state-dir", state, "--round", self.round_id,
                                   "--evaluated", "--min-cases", "1", "--json")
-        self.assertIn(code, (0, 1), err)
         gate = json.loads(out)["gate"]
+        # The trained model calls `bash pytest -q` everywhere: it passes the 4 bash drills the base (text only)
+        # fails and regresses none, but 4 repaired of 8 is not significant (exact McNemar p = 0.125): discard.
+        self.assertEqual(code, 1)
+        self.assertEqual(gate["verdict"], "discard")
+        summary = gate["comparison"]["summary"]
+        self.assertEqual((summary["paired_cases"], summary["repaired"], summary["regressed"]), (8, 4, 0))
+        self.assertEqual(summary["mcnemar_p"], 0.125)
+        failed = {c["check"] for c in gate["comparison"]["checks"] if not c["passed"]}
+        self.assertIn("mcnemar_significant", failed)
+        self.assertNotIn("repaired_more_than_regressed", failed)
         self.assertEqual(gate["inputs"]["evaluated"]["endpoint"], "trained")
-        self.assertEqual(gate["comparison"]["summary"]["paired_cases"], len(drills["cases"]))
+        self.assertEqual(gate["inputs"]["evaluated"]["counts"]["paired"], 8)
+        self.assertFalse(gate["inputs"]["evaluated"]["partial"])
+        self.assertEqual(rounds.load_round(self.state, self.round_id)[1]["status"], "discarded")
         self.assertIn("Evaluated at: endpoint:trained (base: base)", (folder / "report.md").read_text())
         self.assertEqual(rounds.read_ledger(self.state)[-2]["action"], "evaluate")
+
+    def test_its_lines_are_what_the_worker_gate_reads(self):
+        made = rounds.evaluate(self.state, self.round_id, "trained", base_endpoint="base", remote=True)
+        lines = json.loads(Path(made["evaluation"]["files"]["replay"]).read_text())
+        retraining = str(KIT / "SwitchUp" / "Retraining")
+        sys.path.insert(0, retraining)
+        self.addCleanup(sys.path.remove, retraining)
+        forge_sft = importlib.import_module("forge_sft")
+        base = {line["case_id"]: line["base"] for line in lines}
+        adapter = {line["case_id"]: line["adapter"] for line in lines}
+        worker = forge_sft.paired_gate(base, adapter, "seed", 1)
+        self.assertEqual(worker["cases"], 8)
+        self.assertEqual(worker["mean_gain"],
+                         round(sum(adapter[c]["score"] - base[c]["score"] for c in base) / len(base), 4))
+        self.assertEqual(sorted(worker["repaired_case_ids"]),
+                         sorted(c for c in base if adapter[c]["same_action"] and not base[c]["same_action"]))
+
+    def test_a_drill_either_side_errored_on_is_left_out_and_the_run_is_partial(self):
+        self.register("base", path="flaky")
+        Server.flaky = [True, True] + [False] * 20  # the base fails its first two drills
+        made = rounds.evaluate(self.state, self.round_id, "trained", base_endpoint="base", remote=True)
+        counts = made["evaluation"]["counts"]
+        self.assertEqual((counts["evaluated"], counts["paired"], counts["errored"]),
+                         (8, 6, {"candidate": 0, "base": 2}))
+        self.assertTrue(made["evaluation"]["partial"])
+        lines = json.loads(Path(made["evaluation"]["files"]["replay"]).read_text())
+        self.assertEqual(len(lines), 6)
+        self.assertNotIn("error", json.dumps(lines))  # a failed call is never a scored fail
+        code, out, err = self.cli("forge", "round", "results", "--state-dir", str(self.state), "--round",
+                                  self.round_id, "--evaluated", "--min-cases", "1")
+        self.assertIn("is partial", str(code))
+        code, out, err = self.cli("forge", "round", "results", "--state-dir", str(self.state), "--round",
+                                  self.round_id, "--evaluated", "--min-cases", "1", "--allow-partial", "--json")
+        gate = json.loads(out)["gate"]
+        self.assertEqual(gate["comparison"]["summary"]["paired_cases"], 6)
+        self.assertEqual(gate["inputs"]["evaluated"]["counts"]["errored"], {"candidate": 0, "base": 2})
+        report = (rounds.load_round(self.state, self.round_id)[0] / "report.md").read_text()
+        self.assertIn("errored and left out: candidate 0, base 2", report)
+        self.assertIn("PARTIAL evaluation", report)
+
+    def test_drills_that_do_not_fit_the_context_are_skipped_on_both_sides(self):
+        with mock.patch.object(forge, "REPLAY_CONTEXT_TOKENS", forge.REPLAY_TOKENS + 200):
+            made = rounds.evaluate(self.state, self.round_id, "trained", base_endpoint="base", remote=True)
+        counts = made["evaluation"]["counts"]
+        self.assertEqual((counts["skipped_context"], counts["evaluated"], counts["paired"]), (4, 4, 4))
+        self.assertEqual(len(Server.seen), 8)  # a skipped drill is never sent
+        self.assertFalse(made["evaluation"]["partial"])  # the worker skips the same way
+
+    def test_a_stopped_run_is_partial_and_says_where_it_stopped(self):
+        made = rounds.evaluate(self.state, self.round_id, "trained", base_endpoint="base", remote=True, max_cases=3)
+        self.assertTrue(made["evaluation"]["partial"])
+        self.assertIn("--max-cases 3", made["evaluation"]["stopped"])
+        code, out, err = self.cli("forge", "round", "results", "--state-dir", str(self.state), "--round",
+                                  self.round_id, "--evaluated", "--min-cases", "1", "--allow-partial", "--json")
+        evaluated = json.loads(out)["gate"]["inputs"]["evaluated"]
+        self.assertEqual((evaluated["counts"]["evaluated"], evaluated["counts"]["total"]), (3, 8))
+        self.assertIn("--max-cases 3", evaluated["stopped"])
 
     def test_base_results_can_come_from_a_file_and_a_cap_needs_a_price(self):
         folder, _ = rounds.load_round(self.state, self.round_id)
@@ -647,7 +912,7 @@ class EvaluateTests(ServerCase):
         self.assertGreater(made["evaluation"]["spend_usd"], 0)
         self.assertTrue(Path(made["evaluation"]["files"]["replay"]).is_file())
         Server.seen = []
-        with self.assertRaisesRegex(ContractError, "no drill was evaluated: the next drill could cost"):
+        with self.assertRaisesRegex(ContractError, "no drill was evaluated: --max-usd: the next drill could cost"):
             rounds.evaluate(self.state, self.round_id, "trained", remote=True, max_usd=1e-9,
                             prices={"disciple": {"input": 1.0, "output": 1.0}})  # priced by the served model
         self.assertEqual(Server.seen, [])

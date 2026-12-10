@@ -146,10 +146,12 @@ def _evidence(results_path, results: dict, row: dict, rule: dict) -> dict:
             "score": row.get("score"), "score_low": row.get("score_low"), "cases": row.get("cases"),
             "reference": results.get("reference"), "gap_high": row.get("gap_high"),
             "cost_usd": row.get("cost_usd"), "cost_ratio": row.get("cost_ratio"),
+            "endpoint_fingerprint": row.get("endpoint_fingerprint"),
             "bar": {name: rule[name] for name in _BAR_NUMBERS}}
 
 
-def route_accept(routes_path, results_path, bar: dict, candidate: str = None, now: str = None) -> dict:
+def route_accept(routes_path, results_path, bar: dict, candidate: str = None, now: str = None,
+                 endpoint_fingerprint=None) -> dict:
     """Write a route from a trial result that passed the user's reviewed bar; return the new entry.
 
     Every check runs before anything is written, so a refusal leaves routes.json as it was. The bar
@@ -160,6 +162,17 @@ def route_accept(routes_path, results_path, bar: dict, candidate: str = None, no
     require(rule["reviewed"], f"the bar for {category!r} is still a draft; review it and set reviewed "
                               "(switchit bar --approve) before accepting a route")
     row = _chosen_row(results, candidate)
+    if row.get("provider") == "endpoint":
+        # The route is bound to the endpoint record the duel measured; `endpoint_fingerprint(name)` gives the
+        # record's fingerprint now, so a record changed since the duel is refused here too.
+        require(row.get("endpoint_fingerprint"),
+                f"the duel row for {row['candidate']!r} does not say which endpoint record it measured; "
+                "duel it again, then promote")
+        if endpoint_fingerprint is not None:
+            now_print = endpoint_fingerprint(row["model"])
+            require(now_print == row["endpoint_fingerprint"],
+                    f"endpoint:{row['model']} has changed since the duel (address, model or key name): its record "
+                    f"is {now_print}, the duel measured {row['endpoint_fingerprint']}. Duel it again, then promote")
     judged = barmod.judge(rule, row)
     require(judged["passed"], f"candidate {row['candidate']!r} does not meet the bar for {category!r} "
                               f"now: {', '.join(judged['reasons'])}")
@@ -169,6 +182,8 @@ def route_accept(routes_path, results_path, bar: dict, candidate: str = None, no
     evidence = _evidence(results_path, results, row, rule)
     entry = {"model": row["model"], "provider": row.get("provider"), "candidate": row["candidate"],
              "accepted_at": time, "evidence": evidence, "previous": routes["routes"].get(category)}
+    if row.get("endpoint_fingerprint"):
+        entry["endpoint_fingerprint"] = row["endpoint_fingerprint"]
     routes["routes"][category] = entry
     routes["history"].append({"time": time, "action": "accept", "category": category,
                               "model": entry["model"], "evidence": evidence["results"]})
@@ -260,6 +275,8 @@ class Router:
         if chosen["reason"] == "route" and is_hosted(hosted):
             decision["hosted"] = hosted  # Perch calls this endpoint itself instead of changing the model name
             decision["hosted_target"] = hosted_target(hosted, model)
+            if hosted == "endpoint":  # Perch answers only from the record the route was promoted to
+                decision["hosted_fingerprint"] = (chosen.get("route") or {}).get("endpoint_fingerprint")
         return decision
 
     def note_fallback(self, decision: dict, provider, trace_id, detail: str) -> None:

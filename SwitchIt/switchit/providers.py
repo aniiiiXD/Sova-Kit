@@ -840,11 +840,33 @@ def region_from_env() -> str:
     return os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or ""
 
 
+class RedirectRefused(urllib.error.HTTPError):
+    """A keyed call was answered with a redirect. It is never followed: following it would send the key (and
+    the conversation) to wherever the server points, and use that place's answer."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            fp.close()  # the redirect's body is never read
+        raise RedirectRefused(req.full_url, code, f"redirect refused ({code}); keyed calls never follow redirects",
+                              headers, None)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def open_no_redirect(request, timeout):
+    """`urlopen` for calls that carry a key: a 3xx answer raises `RedirectRefused` instead of being followed."""
+    return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+
+
 def post_json(url: str, payload: dict, headers: dict, timeout: int) -> dict:
-    """POST JSON and parse the JSON response. Errors raise urllib exceptions."""
+    """POST JSON and parse the JSON response. Errors raise urllib exceptions; a redirect is refused, never
+    followed, since the headers carry the key."""
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with open_no_redirect(request, timeout) as response:
         raw = response.read().decode("utf-8", "replace")
     try:
         return json.loads(raw)

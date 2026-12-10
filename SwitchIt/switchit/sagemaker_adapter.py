@@ -229,7 +229,7 @@ class SageMakerAdapter(OpenAICompatibleAdapter):
                               amz_date=_amz_date(self._clock() if self._clock else None))
         signed.pop("Host", None)  # urllib sets it from the URL; the signed value is the same
         request = urllib.request.Request(url, data=data, headers=signed, method="POST")
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+        with providers.open_no_redirect(request, self.timeout) as response:  # signed: never follow a redirect
             raw = response.read().decode("utf-8", "replace")
         try:
             return json.loads(raw)
