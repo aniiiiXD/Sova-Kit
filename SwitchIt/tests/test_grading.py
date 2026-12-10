@@ -445,6 +445,37 @@ class ApiTests(unittest.TestCase):
             with self.assertRaisesRegex(api.ContractError, "retrain gate:"):
                 api.retrain_gate(Path(folder) / "missing.json", paths["good-cand"])
 
+    def test_a_misspelled_mode_or_bad_number_is_refused_never_the_weaker_gate(self):
+        """Identical results fail the strict gate; a typo in mode must not turn it into non-inferiority."""
+        same = results([index % 2 == 0 for index in range(40)], suite={0, 2, 4, 6})
+        with tempfile.TemporaryDirectory() as folder:
+            base, candidate = Path(folder) / "base.json", Path(folder) / "cand.json"
+            for path in (base, candidate):
+                path.write_text(json.dumps(list(same.values())))
+            self.assertIs(api.retrain_gate(base, candidate)["gate"]["passed"], False)
+            self.assertIs(api.retrain_gate(base, candidate, mode="improve")["gate"]["passed"], False)
+            self.assertIs(api.retrain_gate(base, candidate, mode="noninferior")["gate"]["passed"], True)
+            out = Path(folder) / "verdict.json"
+            for options, words in ((dict(mode="Improve"), "mode must be one of improve, noninferior"),
+                                   (dict(mode="improvement"), "mode must be"), (dict(mode="strict"), "mode must be"),
+                                   (dict(alpha="0.05"), "alpha must be a number"), (dict(alpha=0), "alpha"),
+                                   (dict(margin=-0.1), "margin must be"), (dict(margin=True), "margin must be"),
+                                   (dict(pass_threshold=1.5), "pass_threshold must be"),
+                                   (dict(pass_threshold="0.5"), "pass_threshold must be"),
+                                   (dict(min_cases=2.5), "min_cases must be a whole number"),
+                                   (dict(min_cases="30"), "min_cases must be"), (dict(min_cases=0), "min_cases"),
+                                   (dict(max_regression_set_regressions=-1), "max_regression_set_regressions"),
+                                   (dict(max_cost_ratio="cheap"), "max_cost_ratio must be"),
+                                   (dict(max_latency_ratio=float("nan")), "max_latency_ratio must be")):
+                with self.subTest(options=options):
+                    with self.assertRaisesRegex(api.ContractError, words):
+                        api.retrain_gate(base, candidate, out=out, **options)
+                    with self.assertRaisesRegex(api.ContractError, words):
+                        grading.compare_results(same, same, **options)
+            self.assertFalse(out.exists())  # refused before anything is written
+        with self.assertRaisesRegex(api.ContractError, "unknown gate settings: modee"):
+            grading.compare_results(same, same, modee="improve")
+
     def test_retrain_with_training_digests_file(self):
         gate = RetrainGateTests()
         base, candidate = gate.pair()

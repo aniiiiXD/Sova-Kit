@@ -27,7 +27,7 @@ from pathlib import Path
 import random
 
 from switchit import roost, storage
-from switchit.contracts import fingerprint
+from switchit.contracts import ContractError, fingerprint
 from switchit.normalization import make_call
 from switchit.trajectories import (NEAR_DUPLICATE, build_trajectories, build_trajectory, near_duplicate_pairs,
                                    opening_tokens, segregate, unusable_reason)
@@ -767,6 +767,48 @@ GATE_DEFAULTS = {"mode": "improve", "min_cases": 30, "alpha": 0.05, "margin": 0.
                  "pass_threshold": 0.5, "max_cost_ratio": None, "max_latency_ratio": None, "seed": "retrain"}
 
 
+GATE_MODES = ("improve", "noninferior")
+
+
+def _number(value, integer=False) -> bool:
+    kinds = (int,) if integer else (int, float)
+    return isinstance(value, kinds) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def gate_settings(**options) -> dict:
+    """The gate's settings: GATE_DEFAULTS with `options` (None means the default), checked.
+
+    Refuses an unknown option, a mode other than "improve" or "noninferior" (a typo must never pick the
+    weaker gate), and settings that are not numbers in range. Raises ContractError."""
+    unknown = sorted(set(options) - set(GATE_DEFAULTS))
+    if unknown:
+        raise ContractError(f"unknown gate settings: {', '.join(unknown)}")
+    config = dict(GATE_DEFAULTS, **{k: v for k, v in options.items() if v is not None})
+    problems = []
+    if config["mode"] not in GATE_MODES:
+        problems.append(f"mode must be one of {', '.join(GATE_MODES)}, not {config['mode']!r}")
+    if not (_number(config["min_cases"], integer=True) and config["min_cases"] >= 1):
+        problems.append(f"min_cases must be a whole number of 1 or more, not {config['min_cases']!r}")
+    if not (_number(config["alpha"]) and 0 < config["alpha"] <= 1):
+        problems.append(f"alpha must be a number above 0 and at most 1, not {config['alpha']!r}")
+    if not (_number(config["margin"]) and 0 <= config["margin"] <= 1):
+        problems.append(f"margin must be a number from 0 to 1, not {config['margin']!r}")
+    if not (_number(config["pass_threshold"]) and 0 <= config["pass_threshold"] <= 1):
+        problems.append(f"pass_threshold must be a number from 0 to 1, not {config['pass_threshold']!r}")
+    if not (_number(config["max_regression_set_regressions"], integer=True)
+            and config["max_regression_set_regressions"] >= 0):
+        problems.append("max_regression_set_regressions must be a whole number of 0 or more, "
+                        f"not {config['max_regression_set_regressions']!r}")
+    for key in ("max_cost_ratio", "max_latency_ratio"):
+        if config[key] is not None and not (_number(config[key]) and config[key] > 0):
+            problems.append(f"{key} must be a number above 0, not {config[key]!r}")
+    if not isinstance(config["seed"], (str, int)) or isinstance(config["seed"], bool):
+        problems.append(f"seed must be a string or a whole number, not {config['seed']!r}")
+    if problems:
+        raise ContractError("; ".join(problems))
+    return config
+
+
 def compare_results(base: dict, candidate: dict, training_digests: list = None, **options) -> dict:
     """Paired comparison of a base model and a candidate on the same cases, and the gate verdict.
 
@@ -776,7 +818,8 @@ def compare_results(base: dict, candidate: dict, training_digests: list = None, 
     In both: the same cases in both files, at least `min_cases`, every case answered in both, no more than
     `max_regression_set_regressions` regressions among cases of the `regression` suite, no training digest shared
     with an evaluation case, and the cost and latency ratios within limits when limits are given."""
-    config = dict(GATE_DEFAULTS, **{k: v for k, v in options.items() if v is not None})
+    config = gate_settings(**options)
+    config["seed"] = str(config["seed"])
     checks = []
 
     def check(name, ok, detail):
