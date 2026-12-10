@@ -10,16 +10,18 @@ Per kata, the best clean success becomes one chat example (every assistant turn 
 failed attempt of the same kata against that winner becomes a preference pair: the messages they
 share, then the winner's next message (chosen) and the failed one's (rejected).
 
-"Clean" means no placeholder enters training: the attempt ran in the sandbox (real tool results),
-or every call it made matched a recorded one (`off_script == 0`), so no tool answered
+"Clean" means no placeholder enters training: the attempt ran in the sandbox and every call got a
+real answer (none refused, blocked or unsupported there), or it was played from the recording and
+every call it made matched a recorded one (`off_script == 0`), so no tool answered
 `[no recorded result for this call]`.
 
 The sealed holdout is opened only through `forge._sealed`, and every train kata of the clan is
 checked against it before the student hears anything. Attempts are kept one line each in
 `forge/<clan>/bestofn/attempts.jsonl`, so a run resumes; a dollar cap stops a run cleanly with
-every attempt kept, and a later run continues. The dataset (`bestofn/dataset/`) has the same files
-and manifest keys as `forge dataset`, plus `pairs.jsonl`, so `forge plan` and the bundle builder
-take it unchanged.
+every attempt kept, and a later run continues. Every live call carries `max_tokens`, the output
+size its worst case was priced with, and a live adapter that cannot cap its output is refused.
+The dataset (`bestofn/dataset/`) has the same files and manifest keys as `forge dataset`, plus
+`pairs.jsonl`, so `forge plan` and the bundle builder take it unchanged.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ import shlex
 import sys
 
 from switchit import bar as bar_rules
-from switchit import bench, forge, kumite, roost, shinpan, trial, verifier
+from switchit import bench, forge, kumite, providers, roost, shinpan, trial, verifier
 from switchit._run_utils import utc_now_iso
 from switchit.contracts import ContractError, fingerprint, require
 from switchit.storage import atomic_write_json, digest_file
@@ -50,6 +52,10 @@ VERIFIER_JUDGE = "verifier"
 PROVIDER_OVERHEAD_TOKENS = 200  # the provider's own framing around a prompt, priced in the worst case
 MAX_ERROR_STREAK = 5
 PAIR_SKIPS = ("no_divergence", "over_max_tokens")
+# Sandbox answers that stand in for a result the tool never produced (see verifier.Sandbox).
+PLACEHOLDER_PREFIXES = ("[refused", "[unsupported", "[blocked")
+# Adapters that send request["max_tokens"] to the provider, so a live call's output is capped.
+BOUNDED_ADAPTERS = (providers.OpenAICompatibleAdapter, providers.AnthropicAdapter, providers.BedrockConverseAdapter)
 
 
 class SpendCapReached(Exception):
@@ -134,15 +140,26 @@ class _Spend:
         atomic_write_json(self.path, self.state)
 
 
+def _bounds_output(adapter) -> bool:
+    """True when the adapter sends request["max_tokens"] on, so the provider stops the reply there."""
+    return isinstance(adapter, BOUNDED_ADAPTERS) or getattr(adapter, "bounds_output", False) is True
+
+
 class _Metered:
-    """An adapter whose live calls are priced: refused before a call that could pass the cap."""
+    """An adapter whose live calls are priced: refused before a call that could pass the cap.
+
+    Each live request carries the output cap it was priced with as `max_tokens`."""
 
     def __init__(self, adapter, spend: _Spend, price, live: bool, max_tokens: int):
         self.adapter, self.spend, self.price, self.live, self.max_tokens = adapter, spend, price, live, max_tokens
 
     def replay(self, request: dict, case: dict = None) -> dict:
         if self.live:
-            worst = bar_rules.cost_usd(_worst_input_tokens(request), self.max_tokens, self.price)
+            asked = (request or {}).get("max_tokens")
+            limit = min(asked, self.max_tokens) if isinstance(asked, int) and not isinstance(asked, bool) \
+                and asked > 0 else self.max_tokens
+            request = {**(request or {}), "max_tokens": limit}
+            worst = bar_rules.cost_usd(_worst_input_tokens(request), limit, self.price)
             cap = self.spend.state["cap_usd"]
             if self.spend.over or self.spend.usd + worst > cap:
                 raise SpendCapReached(self.spend.over or (
@@ -159,8 +176,8 @@ class _Metered:
 class _Sampled:
     """The student's adapter with this attempt's sampling settings on every request.
 
-    providers.py forwards none of `temperature`, `seed` or `max_tokens` to a live provider today:
-    they ride on the request for adapters that read them (and for the fakes in the tests)."""
+    providers.py forwards `max_tokens` to a live provider but not yet `temperature` or `seed`:
+    those ride on the request for adapters that read them (and for the fakes in the tests)."""
 
     def __init__(self, adapter, temperature: float, seed: int, max_tokens: int):
         self.adapter, self.temperature, self.seed, self.max_tokens = adapter, temperature, seed, max_tokens
@@ -227,8 +244,29 @@ def _failure(line: dict) -> bool:
     return isinstance(verdict, dict) and verdict.get("success") is False and not verdict.get("error")
 
 
+def _placeholder(outcome) -> bool:
+    """A sandbox answer that is not a real tool result: refused, blocked or an unsupported tool."""
+    if not isinstance(outcome, dict):
+        return True
+    content = outcome.get("content")
+    return (bool(outcome.get("blocked")) or outcome.get("kind") == "unsupported"
+            or (isinstance(content, str) and content.lstrip().startswith(PLACEHOLDER_PREFIXES)))
+
+
+def _placeholders_in(transcript) -> int:
+    return sum(1 for message in transcript or [] if isinstance(message, dict) and message.get("role") == "tool"
+               and str(message.get("content") or "").lstrip().startswith(PLACEHOLDER_PREFIXES))
+
+
 def _clean(line: dict) -> bool:
-    return bool(line.get("sandboxed")) or line["rollout"].get("off_script") == 0
+    """No placeholder in the transcript: a sandboxed try got only real answers, a replayed one only
+    recorded ones."""
+    if line.get("sandboxed"):
+        count = line.get("placeholders")
+        if not isinstance(count, int) or isinstance(count, bool):
+            count = _placeholders_in(line.get("transcript"))
+        return count == 0
+    return line["rollout"].get("off_script") == 0
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +352,12 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
     if judge_live:
         require(judge_price is not None, f"judge {judge.id!r} is live and has no price: give --prices with its "
                 '"input" and "output" dollars per million tokens. Nothing was asked')
+    if student_live:
+        require(_bounds_output(student["adapter"]), f"student {student['id']!r} is live and its adapter cannot cap "
+                "a reply's length, so the spend cap cannot hold. Nothing was asked")
+    if judge_live:
+        require(_bounds_output(judge.adapter), f"judge {judge.id!r} is live and its adapter cannot cap a reply's "
+                "length, so the spend cap cannot hold. Nothing was asked")
     if student_live or judge_live:
         require(isinstance(max_usd, (int, float)) and not isinstance(max_usd, bool) and 0 < max_usd < float("inf"),
                 "a live model is used: give --max-usd, the most to spend on this clan's attempts. Nothing was asked")
@@ -404,9 +448,16 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
             line.update(verdict=(rule if mode == "rules" else judge).judge(rollout), judged_by=judge_id)
 
     def needs_run(line) -> bool:
+        """Missing, a provider error, or played from the recording when the sandbox can now open. A
+        sandbox that failed to open is tried again only for a new starting commit (or --fresh)."""
         if line is None or line["rollout"]["stop"] == "provider_error":
             return True
-        return mode == VERIFIER_JUDGE and not line.get("sandboxed") and can_rebuild(line["kata_id"]) is not None
+        if mode != VERIFIER_JUDGE or line.get("sandboxed"):
+            return False
+        status = can_rebuild(line["kata_id"])
+        if status is None:
+            return False
+        return not (line.get("sandbox_error") and line.get("sandbox_commit") == status.get("commit"))
 
     def needs_judge(line) -> bool:
         verdict = line.get("verdict")
@@ -422,16 +473,25 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
                 "k": k, "student": student["id"], "temperature": temperature, "seed": value, "sandboxed": False,
                 "verified": None, "verdict": None, "judged_by": None}
         status = can_rebuild(kata_id)
+        placeholders = [0]
+
+        def run_tool(name, arguments):
+            outcome = box(name, arguments)
+            placeholders[0] += _placeholder(outcome)
+            return outcome
+
         with contextlib.ExitStack() as stack:
             box = None
             if status is not None:
                 try:
                     box = stack.enter_context(verifier.open_sandbox(row_of[kata_id], options, status))
                 except ContractError as error:
-                    line["sandbox_error"] = str(error)[:300]
-            rollout = kumite.run_kata(candidate, entry, tools, executor=box, transcript=transcript)
+                    line.update(sandbox_error=str(error)[:300], sandbox_commit=status.get("commit"))
+            rollout = kumite.run_kata(candidate, entry, tools, executor=run_tool if box is not None else None,
+                                      transcript=transcript)
             if box is not None:
-                line.update(sandboxed=True, verified=box.finish(rollout, row_of[kata_id]))
+                line.update(sandboxed=True, placeholders=placeholders[0],
+                            verified=box.finish(rollout, row_of[kata_id]))
         line.update(rollout_id=rollout["rollout_id"], rollout=rollout, transcript=transcript)
         try:
             if rollout["stop"] != "provider_error":
@@ -669,7 +729,8 @@ def cmd_bestofn(args) -> int:
         judge = shinpan.build_judge(args.judge, remote=args.remote, timeout=args.timeout)
     options = verifier.options_from(args) if args.judge == VERIFIER_JUDGE else None
     if options and verifier.runner_for(options) is None:
-        print("No docker image (--image) and no --allow-host: shell commands are refused in the sandbox.")
+        print("No docker image (--image) and no --allow-host: shell commands are refused in the sandbox, "
+              "and a try with a refused command is not used for training.")
     report = build(args.state_dir, args.clan, student, n=args.n, judge=judge, temperature=args.temperature,
                    max_kata=args.max_kata, pairs_per_kata=args.pairs_per_kata, max_usd=args.max_usd,
                    prices=prices, max_tokens=args.max_tokens, validation_fraction=args.validation, seed=args.seed,

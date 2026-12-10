@@ -73,6 +73,8 @@ SCRIPTS = {
 class Policy:
     """A scripted student: which script an attempt plays is chosen by the seed it is sent."""
 
+    bounds_output = True  # honours request["max_tokens"], as the real provider adapters do
+
     def __init__(self, plans=None, default="good", usage=None):
         self.plans = {bestofn.attempt_seed(SEED, kata_id, k): name for (kata_id, k), name in (plans or {}).items()}
         self.default = default
@@ -354,6 +356,41 @@ class ResumeAndCapTests(unittest.TestCase):
             self.assertEqual(manifest["spend"]["calls"], len(first.requests) + len(second.requests))
             self.assertEqual(manifest["spend"]["basis"], "recorded")
 
+    def test_a_live_call_carries_the_output_cap_it_was_priced_with(self):
+        prices = {"student-model": {"input": 1.0, "output": 1.0}}
+        with tempfile.TemporaryDirectory() as folder:
+            state = make_state(folder)
+            policy = Policy()
+            bestofn.build(state, CLAN, student(policy, "fireworks", "student-model"), n=1, max_kata=1,
+                          prices=prices, max_usd=1.0, max_tokens=900)
+            self.assertEqual({request["max_tokens"] for request in policy.requests}, {900})
+
+    def test_a_live_adapter_that_cannot_cap_its_output_is_refused(self):
+        class Unbounded(Policy):
+            bounds_output = False
+
+        prices = {"student-model": {"input": 1.0, "output": 1.0}}
+        with tempfile.TemporaryDirectory() as folder:
+            state = make_state(folder)
+            policy = Unbounded()
+            with self.assertRaisesRegex(ContractError, "cannot cap"):
+                bestofn.build(state, CLAN, student(policy, "fireworks", "student-model"), n=1,
+                              prices=prices, max_usd=1.0)
+            self.assertEqual(policy.requests, [])
+
+    def test_openai_compatible_adapters_send_the_output_cap(self):
+        from switchit import providers
+        sent = []
+        adapter = providers.OpenAICompatibleAdapter("some-model", api_key="not-a-key", remote=True)
+        self.assertTrue(bestofn._bounds_output(adapter))
+        answer = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                  "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+        with mock.patch.object(adapter, "_post", side_effect=lambda payload: sent.append(payload) or answer):
+            adapter.replay({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 300})
+            adapter.replay({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(sent[0]["max_tokens"], 300)
+        self.assertNotIn("max_tokens", sent[1])
+
     def test_the_sampling_settings_reach_the_adapter(self):
         with tempfile.TemporaryDirectory() as folder:
             state = make_state(folder)
@@ -369,11 +406,15 @@ class ResumeAndCapTests(unittest.TestCase):
         verdict = json.dumps({"success": True, "score": 0.9, "reason": "done"})
 
         class Judge:
+            bounds_output = True
+
             def __init__(self):
                 self.requests = 0
+                self.limits = set()
 
             def replay(self, request, case=None):
                 self.requests += 1
+                self.limits.add(request.get("max_tokens"))
                 return {"text": verdict, "tool_calls": [], "error": None,
                         "usage": {"input_tokens": 2000, "output_tokens": 20, "basis": "recorded"}}
 
@@ -384,6 +425,7 @@ class ResumeAndCapTests(unittest.TestCase):
             report = bestofn.build(state, CLAN, student(Policy()), n=1, judge=judge, max_usd=1.0,
                                    prices={"judge-model": {"input": 1.0, "output": 1.0}})
             self.assertEqual(adapter.requests, 4)
+            self.assertEqual(adapter.limits, {forge.DEFAULT_MAX_TOKENS})  # the priced output cap is sent
             manifest = report["manifest"]
             self.assertEqual(manifest["bestofn"]["judge"], "llm:fireworks:judge-model/r1")
             self.assertEqual(manifest["spend"]["calls"], 4)
@@ -462,6 +504,87 @@ class VerifierTests(unittest.TestCase):
             bestofn.build(state, CLAN, student(Policy()), n=1, judge="verifier")
             lines = list(bestofn.read_attempts(folder_of(state) / bestofn.ATTEMPTS_FILE).values())
             self.assertTrue(all(line["sandboxed"] and line["judged_by"] == "rules/v1" for line in lines))
+
+    def _placeholder_run(self, box_class, plans=None):
+        @contextlib.contextmanager
+        def fake_open(kata, options, status=None):
+            yield box_class()
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(verifier, "rebuild_status", return_value=self.STATUS), \
+                mock.patch.object(verifier, "open_sandbox", fake_open):
+            state = make_state(folder)
+            with self.assertRaisesRegex(ContractError, "no clean winning attempt"):
+                bestofn.build(state, CLAN, student(Policy(plans)), n=1, judge="verifier")
+            self.assertFalse(dataset(state).exists())
+            return list(bestofn.read_attempts(folder_of(state) / bestofn.ATTEMPTS_FILE).values())
+
+    def test_a_win_with_refused_shell_calls_is_not_clean(self):
+        class Refusing(FakeBox):  # no --image and no --allow-host: every shell call is refused
+            def __call__(self, name, arguments):
+                self.calls.append(name)
+                if name == "bash":
+                    return {"content": "[refused: shell commands need docker (--image) or --allow-host]",
+                            "ok": False, "kind": "shell", "blocked": False}
+                return super().__call__(name, arguments)
+
+            def finish(self, rollout, kata):
+                return {**super().finish(rollout, kata), "passed": None,
+                        "error": "the recorded checks need docker (--image) or --allow-host"}
+
+        lines = self._placeholder_run(Refusing)
+        self.assertEqual(len(lines), 4)
+        # the rules judge still calls them successes, but none may become an example
+        self.assertTrue(all(line["sandboxed"] and line["judged_by"] == "rules/v1" for line in lines))
+        self.assertTrue(all(bestofn._success(line) and line["placeholders"] == 2 for line in lines))
+
+    def test_a_win_with_unsupported_or_blocked_calls_is_not_clean(self):
+        class Unsupported(FakeBox):
+            def __call__(self, name, arguments):
+                self.calls.append(name)
+                if name == "web_search":
+                    return {"content": "[unsupported tool in the verifier sandbox: web_search]", "ok": False,
+                            "kind": "unsupported", "blocked": False}
+                if name == "edit":
+                    return {"content": "[blocked: writes must stay inside the workspace]", "ok": False,
+                            "kind": "edit", "blocked": True}
+                return super().__call__(name, arguments)
+
+        plans = {(kata_id, 0): "offscript" for kata_id in ("ta", "tb", "tc", "td")}
+        lines = self._placeholder_run(Unsupported, plans)
+        self.assertTrue(all(line["judged_by"] == "verifier" and line["placeholders"] == 2 for line in lines))
+
+    def test_a_kata_whose_sandbox_will_not_open_is_not_played_again(self):
+        opened = []
+
+        @contextlib.contextmanager
+        def broken(kata, options, status=None):
+            opened.append(kata["trajectory_id"])
+            raise ContractError("git clone failed")
+            yield  # pragma: no cover
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(verifier, "rebuild_status", return_value=self.STATUS), \
+                mock.patch.object(verifier, "open_sandbox", broken):
+            state = make_state(folder)
+            first = Policy()
+            report = bestofn.build(state, CLAN, student(first), n=1, judge="verifier")
+            self.assertEqual(report["attempts"]["ran_now"], 4)
+            self.assertEqual(len(first.requests), 16)
+            lines = list(bestofn.read_attempts(folder_of(state) / bestofn.ATTEMPTS_FILE).values())
+            self.assertTrue(all(not line["sandboxed"] and "git clone failed" in line["sandbox_error"]
+                                for line in lines))
+            again = Policy()
+            report = bestofn.build(state, CLAN, student(again), n=1, judge="verifier")
+            self.assertEqual(again.requests, [])
+            self.assertEqual(report["attempts"]["ran_now"], 0)
+            self.assertEqual(len(opened), 4)
+            moved = {**self.STATUS, "commit": "b" * 40}  # a new starting commit is worth another try
+            with mock.patch.object(verifier, "rebuild_status", return_value=moved):
+                later = Policy()
+                bestofn.build(state, CLAN, student(later), n=1, judge="verifier")
+            self.assertEqual(len(later.requests), 16)
+            self.assertEqual(len(opened), 8)
 
     def test_kata_that_cannot_be_rebuilt_are_played_from_the_recording(self):
         with tempfile.TemporaryDirectory() as folder, \

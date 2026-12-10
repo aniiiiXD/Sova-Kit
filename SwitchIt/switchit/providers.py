@@ -75,6 +75,12 @@ def _recorded_usage(input_tokens, output_tokens) -> dict:
     }
 
 
+def _output_limit(request) -> int | None:
+    """A cap on the reply's tokens, when the request carries one (`request["max_tokens"]`)."""
+    value = (request or {}).get("max_tokens")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
 class ProviderAdapter:
     """Base adapter. ``kind`` is offline|live; ``remote`` gates any network use."""
 
@@ -488,6 +494,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         messages = (request or {}).get("messages") or []
         tools = (request or {}).get("tools") or []
         payload = {"model": self.model, "messages": to_openai_messages(messages)}
+        limit = _output_limit(request)
+        if limit:
+            payload["max_tokens"] = limit
         if tools:
             payload["tools"] = to_openai_tools(tools)
             payload["tool_choice"] = "auto"
@@ -615,7 +624,7 @@ class AnthropicAdapter(ProviderAdapter):
         system_text, converted = to_anthropic_messages(messages)
         payload = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": _output_limit(request) or self.max_tokens,
             "messages": converted,
         }
         if system_text:
@@ -767,6 +776,9 @@ class BedrockConverseAdapter(ProviderAdapter):
         tools = (request or {}).get("tools") or []
         system_text, converted = to_bedrock_messages(messages)
         kwargs = {"modelId": self.model, "messages": converted}
+        limit = _output_limit(request)
+        if limit:
+            kwargs["inferenceConfig"] = {"maxTokens": limit}
         if system_text:
             kwargs["system"] = [{"text": system_text}]
         tool_config = to_bedrock_tools(tools)
