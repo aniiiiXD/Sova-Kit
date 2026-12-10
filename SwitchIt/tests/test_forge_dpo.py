@@ -269,10 +269,10 @@ class PlanTests(unittest.TestCase):
     def test_not_runnable_without_a_bestofn_dataset_or_enough_pairs(self):
         with tempfile.TemporaryDirectory() as folder:
             state = make_state(folder)
-            plan = forge.build_plan(state, CLAN, "dpo")
+            plan = forge.build_plan(state, CLAN, "dpo", runner="sagemaker")
             self.assertFalse(plan["runnable"])
             self.assertFalse(plan["launched"])
-            self.assertNotIn("command", plan)
+            self.assertIsNone(plan["runner"])  # nothing to stage yet, so no runner command either
             self.assertIn("sova forge bestofn", plan["requires"][0])
             self.assertEqual(plan["pairs"], {"train": 0, "validation": 0})
             make_bestofn_dataset(state, forge.MIN_DPO_PAIRS - 1)
@@ -289,20 +289,21 @@ class PlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             state = make_state(folder)
             out, manifest = make_bestofn_dataset(state, 24, 3)
-            plan = forge.build_plan(state, CLAN, "dpo")
+            plan = forge.build_plan(state, CLAN, "dpo", runner="sagemaker")
+            runner = plan["runner"]
             self.assertTrue(plan["runnable"])
             self.assertFalse(plan["launched"])
             self.assertEqual(plan["training_method"], "forge-dpo")
-            self.assertEqual((plan["instance"], plan["rate_usd_per_hour"]), ("ml.g5.xlarge", 1.408))
+            self.assertEqual((runner["instance"], runner["rate_usd_per_hour"]), ("ml.g5.xlarge", 1.408))
             self.assertEqual(plan["pairs"], {"train": 24, "validation": 3})
-            self.assertIn(f"{PREPARE} --forge {out.resolve()} --method dpo --job-name forge-dpo-", plan["command"])
-            self.assertIn('--bucket "$SAGEMAKER_BUCKET"', plan["command"])
+            self.assertIn(f"{PREPARE} --forge {out.resolve()} --method dpo --job-name forge-dpo-", runner["command"])
+            self.assertIn('--bucket "$SAGEMAKER_BUCKET"', runner["command"])
             drills = len(forge.resolve_clan(state, CLAN)[2]["cases"])
             expected = forge.estimate_seconds(24 * 40 * 3, 3 * 40 * 3, drills, epochs=2)
             self.assertEqual(plan["estimate_seconds"], expected)
             self.assertEqual(plan["runtime_cap_seconds"], forge.runtime_cap(expected["total"]))
-            self.assertEqual(plan["cost_at_cap_usd"], round(1.408 * plan["runtime_cap_seconds"] / 3600, 3))
-            self.assertEqual(plan["expected_cost_usd"], round(1.408 * expected["total"] / 3600, 3))
+            self.assertEqual(runner["cost_at_cap_usd"], round(1.408 * plan["runtime_cap_seconds"] / 3600, 3))
+            self.assertEqual(runner["expected_cost_usd"], round(1.408 * expected["total"] / 3600, 3))
             self.assertEqual(plan["dataset"]["digest"], manifest["dataset_digest"])
             self.assertEqual(plan["assumptions"]["dpo_compute_factor"], 3)
             self.assertIn("guesses", plan["assumptions"]["status"])
@@ -322,9 +323,10 @@ class PlanTests(unittest.TestCase):
             make_bestofn_dataset(state, 24)
             with redirect_stdout(io.StringIO()) as printed:
                 self.assertEqual(cli.main(["forge", "plan", "--state-dir", str(state), "--clan", CLAN,
-                                           "--method", "dpo"]), 0)
+                                           "--method", "dpo", "--runner", "sagemaker"]), 0)
             self.assertIn("runnable now: yes", printed.getvalue())
             self.assertIn("--method dpo", printed.getvalue())
+            self.assertIn("spec-dpo.json", printed.getvalue())  # the runner stages the spec
             saved = json.loads((forge.forge_dir(state, CLAN) / "plan-dpo.json").read_text())
             self.assertEqual(saved["training_method"], "forge-dpo")
 

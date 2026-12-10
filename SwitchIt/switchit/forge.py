@@ -14,9 +14,13 @@ decision point (the conversation so far and the action taken) with the sealed
 holdout or the clan's shuriken drills: those decide whether the disciple earns
 its belt, so it must never have seen them.
 
-`plan` prints what a training run would cost and the exact command that stages
-it through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`)
-and worker. It never launches a job and never calls AWS.
+`plan` writes two files: `spec-METHOD.json`, a portable training spec any GPU or
+provider can run (docs/training-spec.md: the data and its digests, the base model,
+the method and its settings, the expected output, the drills and the gate rule,
+and the leakage guarantees), and `plan-METHOD.json`, what the run would take. A
+runner is optional: `--runner sagemaker` adds the exact command that stages it on
+Amazon SageMaker through the reference runner (`SwitchUp/LoRA-Route/prepare.py
+--forge SPEC`) and its cost. It never launches a job and never calls AWS.
 """
 
 from __future__ import annotations
@@ -57,6 +61,17 @@ DISTILL_COMPUTE_FACTOR = 4  # student rollouts plus sensei scoring per token: a 
 MIN_DPO_PAIRS = 20  # fewer train pairs than this is too little to move a preference
 DPO_EPOCHS = 2
 DPO_COMPUTE_FACTOR = 3  # chosen and rejected passes plus one reference pass per pair: a guess, not a measurement
+
+# The training settings the spec states and the reference runner (SwitchUp/Retraining) uses.
+SPEC_VERSION = 1
+SPEC_DOC = "SwitchIt/docs/training-spec.md"
+RUNNERS = ("none", "sagemaker")
+SEED = 814
+LORA = {"rank": 8, "alpha": 16, "dropout": 0.0, "target_modules": ["q_proj", "v_proj"], "bias": "none"}
+SFT_SETTINGS = {"epochs": SFT_EPOCHS, "batch_size": 8, "learning_rate": 0.0002}
+DPO_SETTINGS = {"epochs": DPO_EPOCHS, "batch_size": 1, "learning_rate": 0.00005, "beta": 0.1}
+MIN_GATE_CASES = 10
+GATE_BOOTSTRAP_ROUNDS = 2000
 
 
 # ---------------------------------------------------------------------------
@@ -503,43 +518,77 @@ def _command(prepare_path: Path, flags: list, variables: str = "") -> str:
             ' --role-arn "$SAGEMAKER_ROLE_ARN" --profile "$AWS_PROFILE"')
 
 
-def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: str = None, root: Path = None) -> dict:
-    """What a Forge run would be: the command that stages it, the machine, the cap and the cost."""
+GATE_RULE = ("paired replay on the clan's shuriken drills: the trained model against the same base weights, case by "
+             "case; it passes only when the low end of the 95% range of the score gain is above zero. Then duel the "
+             "served disciple against the sensei under the belt.")
+APPROVAL_NONE = ("Nothing was launched. The spec is portable: run it on any GPU or provider you choose "
+                 f"({SPEC_DOC}); approve the machine, the duration and the cost where you run it.")
+APPROVAL_SAGEMAKER = ("Nothing was launched and no AWS API was called. Running launch.sh starts billable SageMaker "
+                      "time: approve the exact command, instance, duration cap and cost first.")
+
+
+def _default_dataset(state_dir, clan: str, method: str) -> Path:
+    folder = forge_dir(state_dir, clan)
+    return folder / {"distill": "distill/dataset", "dpo": "bestofn/dataset"}.get(method, "dataset")
+
+
+def _runner(name: str, prepare, prepare_path: Path, flags: list, launch, seconds=None, cap=None,
+            variables: str = "") -> dict:
+    """The optional section that runs the spec on one provider. Only sagemaker exists in the kit."""
+    runner = {"name": name, "reference": "SwitchUp/LoRA-Route/prepare.py and SwitchUp/Retraining/worker.py",
+              "instance": prepare.INSTANCE, "rate_usd_per_hour": prepare.RATE,
+              "max_pending_seconds": prepare.PENDING_SECONDS,
+              "command": _command(prepare_path, flags, variables),
+              "launch": f"bash {launch}" if launch else None, "approval": APPROVAL_SAGEMAKER}
+    if seconds is not None:
+        runner["expected_cost_usd"] = round(prepare.RATE * seconds / 3600, 3)
+    if cap is not None:
+        runner["cost_at_cap_usd"] = round(prepare.RATE * cap / 3600, 3)
+    return runner
+
+
+def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: str = None, root: Path = None,
+               runner: str = "none", spec_path=None) -> dict:
+    """What a Forge run would take: the estimate, the duration cap, and with `runner="sagemaker"` the command
+    that stages it on Amazon SageMaker and its cost. `spec_path` is where the spec is (or will be) written;
+    the runner's command reads it."""
     require(method in METHODS, f"method must be one of {', '.join(METHODS)}")
+    require(runner in RUNNERS, f"runner must be one of {', '.join(RUNNERS)}")
     clan, _, _ = resolve_clan(state_dir, clan)
     root = root or kit_root()
     prepare = load_prepare(root)
     prepare_path = root / "SwitchUp" / "LoRA-Route" / "prepare.py"
-    dataset_dir = Path(dataset_dir) if dataset_dir else (
-        forge_dir(state_dir, clan) / ("distill/dataset" if method == "distill" else "dataset"))
+    dataset_dir = Path(dataset_dir) if dataset_dir else _default_dataset(state_dir, clan, method)
     job = job_name or _job_name(clan, method)
     data_root = kit_data_dir(root)
     launch = (data_root / "runs" / "sagemaker" / job / "launch.sh") if data_root else None
+    amazon = runner == "sagemaker"
     plan = {"forge_version": FORGE_VERSION, "clan": clan, "method": method, "job_name": job,
             "base_model": {"name": prepare.MODEL, "revision": prepare.REVISION},
-            "launched": False,
-            "approval": "Nothing was launched and no AWS API was called. Running launch.sh starts billable "
-                        "SageMaker time: approve the exact command, instance, duration cap and cost first."}
+            "launched": False, "spec": str(spec_path) if spec_path else None, "runner": None,
+            "approval": APPROVAL_SAGEMAKER if amazon else APPROVAL_NONE}
+    forge_input = str(Path(spec_path).resolve()) if spec_path else None
     if method == "distill" and not (dataset_dir / "manifest.json").is_file():
-        plan.update(runnable=False, instance=prepare.INSTANCE, rate_usd_per_hour=prepare.RATE,
-                    requires=["run 'sova forge distill' first"],
+        plan.update(runnable=False, requires=["run 'sova forge distill' first"],
                     note="No teacher data yet: 'sova forge distill' asks a teacher model at your decision points "
                          "and builds the dataset this plan stages.")
+        if amazon:
+            plan["runner"] = _runner(runner, prepare, prepare_path, [], None)
+            del plan["runner"]["command"]
         return plan
     if method == "deepdream":
         hours = prepare.RUNTIME_SECONDS / 3600
-        plan.update(runnable=False, instance=prepare.INSTANCE, rate_usd_per_hour=prepare.RATE,
-                    runtime_cap_seconds=prepare.RUNTIME_SECONDS,
-                    max_pending_seconds=prepare.PENDING_SECONDS,
-                    cost_at_cap_usd=round(prepare.RATE * hours, 3),
-                    command=_command(prepare_path, ["--job-name", job],
-                                     ' --dream "$SWITCHUP_PROJECT" --round "$SWITCHUP_ROUND"'),
-                    launch=f"bash {launch}" if launch else None,
+        plan.update(runnable=False, runtime_cap_seconds=prepare.RUNTIME_SECONDS,
                     requires=["a SwitchUp project for this clan's work, connected to the pinned model",
                               "at least one recorded correction or tool result with an outcome",
                               "a prepared round ('switchup improve prepare --project PROJECT')"],
                     note="Deep Dream reads a SwitchUp project's corrections, not Dojo kata, and gates on that "
-                         "project's pinned suite rather than the clan's shuriken drills. Forge does not feed it yet.")
+                         "project's pinned suite rather than the clan's shuriken drills. Forge does not feed it yet, "
+                         "and its only runner today is the SageMaker reference runner.")
+        if amazon:
+            plan["runner"] = _runner(runner, prepare, prepare_path, ["--job-name", job], launch,
+                                     variables=' --dream "$SWITCHUP_PROJECT" --round "$SWITCHUP_ROUND"')
+            plan["runner"]["cost_at_cap_usd"] = round(prepare.RATE * hours, 3)
         return plan
     if method == "dpo":
         # The sft folder never holds pairs; by default dpo reads the best-of-N dataset beside it.
@@ -549,8 +598,7 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
         if manifest is not None:
             require(manifest["clan"] == clan, f"{dataset_dir} holds clan {manifest['clan']!r}, not {clan!r}")
         pairs = (manifest or {}).get("counts", {}).get("pairs") or {"train": 0, "validation": 0}
-        plan.update(training_method="forge-dpo", instance=prepare.INSTANCE, rate_usd_per_hour=prepare.RATE,
-                    pairs=pairs)
+        plan.update(training_method="forge-dpo", pairs=pairs)
         if manifest is None or "pairs.jsonl" not in manifest["files"] or pairs["train"] < MIN_DPO_PAIRS:
             plan.update(runnable=False,
                         requires=[f"a dataset with pairs.jsonl and at least {MIN_DPO_PAIRS} train preference pairs "
@@ -565,9 +613,6 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
                                    len(drills["cases"]), epochs=DPO_EPOCHS)
         cap = runtime_cap(seconds["total"])
         plan.update(runnable=True, estimate_seconds=seconds, runtime_cap_seconds=cap,
-                    max_pending_seconds=prepare.PENDING_SECONDS,
-                    expected_cost_usd=round(prepare.RATE * seconds["total"] / 3600, 3),
-                    cost_at_cap_usd=round(prepare.RATE * cap / 3600, 3),
                     dataset={"path": str(dataset_dir.resolve()), "digest": manifest["dataset_digest"],
                              "pairs": pairs, "tokens": manifest["tokens"], "drill_cases": len(drills["cases"])},
                     assumptions={"train_tokens_per_second": TRAIN_TOKENS_PER_SECOND,
@@ -575,14 +620,14 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
                                  "setup_seconds": SETUP_SECONDS, "epochs": DPO_EPOCHS,
                                  "replay_tokens": REPLAY_TOKENS, "dpo_compute_factor": DPO_COMPUTE_FACTOR,
                                  "token_counts": manifest["tokens"]["basis"],
+                                 "gpu": "one A10G-class GPU (24 GB), bf16",
                                  "status": "planning guesses, not measurements (the compute factor most of all); "
                                            "the first run's report is the measurement"},
-                    command=_command(prepare_path, ["--forge", str(dataset_dir.resolve()), "--method", "dpo",
-                                                    "--job-name", job]),
-                    launch=f"bash {launch}" if launch else None,
-                    gate="the same paired replay on the clan's shuriken drills as sft: adapter against the same base "
-                         "weights, case by case; it passes only when the low end of the 95% range of the score gain "
-                         "is above zero. Then duel the served disciple against the sensei under the belt.")
+                    gate=GATE_RULE)
+        if amazon:
+            plan["runner"] = _runner(runner, prepare, prepare_path,
+                                     ["--forge", forge_input or str(dataset_dir.resolve()), "--method", "dpo",
+                                      "--job-name", job], launch, seconds["total"], cap)
         return plan
     manifest = load_dataset(dataset_dir)
     require(manifest["clan"] == clan, f"{dataset_dir} holds clan {manifest['clan']!r}, not {clan!r}")
@@ -594,28 +639,202 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
     plan["assumptions"] = {"train_tokens_per_second": TRAIN_TOKENS_PER_SECOND,
                            "generate_tokens_per_second": GENERATE_TOKENS_PER_SECOND,
                            "setup_seconds": SETUP_SECONDS, "epochs": SFT_EPOCHS, "replay_tokens": REPLAY_TOKENS,
-                           "token_counts": manifest["tokens"]["basis"],
+                           "token_counts": manifest["tokens"]["basis"], "gpu": "one A10G-class GPU (24 GB), bf16",
                            "status": "planning guesses, not measurements; the first run's report is the measurement"}
-    sft_command = _command(prepare_path, ["--forge", str(dataset_dir.resolve()), "--job-name", job])
-    if method == "sft":
-        cap = runtime_cap(seconds["total"])
-        plan.update(runnable=True, training_method="forge-sft", instance=prepare.INSTANCE,
-                    rate_usd_per_hour=prepare.RATE, estimate_seconds=seconds, runtime_cap_seconds=cap,
-                    max_pending_seconds=prepare.PENDING_SECONDS,
-                    expected_cost_usd=round(prepare.RATE * seconds["total"] / 3600, 3),
-                    cost_at_cap_usd=round(prepare.RATE * cap / 3600, 3),
-                    command=sft_command, launch=f"bash {launch}" if launch else None,
-                    gate="paired replay on the clan's shuriken drills: adapter against the same base weights, "
-                         "case by case; it passes only when the low end of the 95% range of the score gain is "
-                         "above zero. Then duel the served disciple against the sensei under the belt.")
-        return plan
-    # distill: SFT on the teacher's answers, staged and gated exactly like sft
-    require(manifest.get("method") == "distill",
-            f"{dataset_dir} is not teacher data; build it with 'sova forge distill'")
-    staged = build_plan(state_dir, clan, "sft", dataset_dir=dataset_dir, job_name=job, root=root)
-    staged.update(method="distill", teacher=manifest["distill"]["teacher"],
-                  data_spend_usd=manifest["spend"]["usd"])
-    return staged
+    if method == "distill":
+        # SFT on the teacher's answers, planned and gated exactly like sft
+        require(manifest.get("method") == "distill",
+                f"{dataset_dir} is not teacher data; build it with 'sova forge distill'")
+    cap = runtime_cap(seconds["total"])
+    plan.update(runnable=True, training_method="forge-sft", estimate_seconds=seconds, runtime_cap_seconds=cap,
+                gate=GATE_RULE)
+    if method == "distill":
+        plan.update(teacher=manifest["distill"]["teacher"], data_spend_usd=manifest["spend"]["usd"])
+    if amazon:
+        plan["runner"] = _runner(runner, prepare, prepare_path,
+                                 ["--forge", forge_input or str(dataset_dir.resolve()), "--job-name", job],
+                                 launch, seconds["total"], cap)
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Spec: the portable description of one training run (docs/training-spec.md)
+# ---------------------------------------------------------------------------
+
+
+def _rows(path: Path, split: str = None) -> int:
+    if not path.is_file():
+        return 0
+    count = 0
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip() and (split is None or json.loads(line).get("split") == split):
+                count += 1
+    return count
+
+
+def _spec_files(dataset_dir: Path, manifest: dict, method: str) -> dict:
+    roles = {"train.jsonl": ("train", "sova-chat-v1"), "validation.jsonl": ("validation", "sova-chat-v1"),
+             "pairs.jsonl": ("pairs", "sova-pairs-v1")}
+    wanted = ("pairs.jsonl",) if method == "dpo" else ("train.jsonl", "validation.jsonl")
+    files = {}
+    for name in wanted:
+        require(name in manifest["files"], f"{dataset_dir} has no {name}")
+        role, fmt = roles[name]
+        entry = {"path": str((dataset_dir / name).resolve()), "sha256": manifest["files"][name], "role": role,
+                 "format": fmt, "rows": _rows(dataset_dir / name)}
+        if name == "pairs.jsonl":
+            entry["rows_by_split"] = {side: _rows(dataset_dir / name, side) for side in ("train", "validation")}
+        files[name] = entry
+    files["manifest.json"] = {"path": str((dataset_dir / "manifest.json").resolve()),
+                              "sha256": digest_file(dataset_dir / "manifest.json"), "role": "manifest",
+                              "format": "sova-forge-manifest-v1"}
+    return files
+
+
+def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path = None) -> dict:
+    """The portable training spec for one run: everything a person with only their own GPU needs.
+
+    Always returns a spec; one that cannot run yet says `runnable: false` and what it `requires`."""
+    require(method in METHODS, f"method must be one of {', '.join(METHODS)}")
+    clan, drills_path, _ = resolve_clan(state_dir, clan)
+    prepare = load_prepare(root or kit_root())
+    dataset_dir = Path(dataset_dir) if dataset_dir else _default_dataset(state_dir, clan, method)
+    if method == "dpo" and dataset_dir == forge_dir(state_dir, clan) / "dataset":
+        dataset_dir = forge_dir(state_dir, clan) / "bestofn" / "dataset"
+    spec = {
+        "spec_version": SPEC_VERSION, "kind": "sova-training-spec", "documentation": SPEC_DOC,
+        "clan": clan, "method": method, "runnable": False, "requires": [],
+        "base_model": {"name": prepare.MODEL, "revision": prepare.REVISION, "source": "huggingface",
+                       "dtype": "bfloat16", "chat_template": "the base model's own (tokenizer.apply_chat_template, "
+                                                             "with the tools list)"},
+        "seed": SEED,
+        "lora": dict(LORA),
+    }
+    spec["output"] = {
+        "artifact": "lora-adapter",
+        "files": ["adapter_model.safetensors", "adapter_config.json"],
+        "format": "PEFT LoRA: safetensors with keys base_model.model.<module>.lora_A.weight and .lora_B.weight, and "
+                  "an adapter_config.json naming the base model, r, lora_alpha and target_modules",
+        "also_accepted": "merged weights: the adapter merged into the base model, saved in Hugging Face format",
+        "serve": "any OpenAI-chat-compatible server that can load the base model with a LoRA adapter (or the merged "
+                 "weights) and parse the model's tool calls into OpenAI tool_calls; e.g. vLLM: "
+                 f"vllm serve {prepare.MODEL} --revision {prepare.REVISION} --enable-lora "
+                 "--lora-modules disciple=ADAPTER_DIR --max-lora-rank 8 --enable-auto-tool-choice "
+                 "--tool-call-parser hermes",
+        "then": "sova endpoint add --name NAME --base-url URL/v1 --model disciple [--key-env ENV_NAME]",
+    }
+    spec["evaluation"] = {
+        "drills": {"path": str(drills_path.resolve()), "format": "sova-drills-v1"},
+        "replay": {"decoding": "greedy", "max_new_tokens": REPLAY_TOKENS, "max_context_tokens": REPLAY_CONTEXT_TOKENS,
+                   "skip": "a drill whose prompt plus max_new_tokens does not fit max_context_tokens is skipped on "
+                           "both sides"},
+        "scorer": "switchit.bench.score_action(expected, {text, tool_calls}): an error or a missing or wrong tool "
+                  "scores 0; a tool drill scores the right tool and how close the arguments are; a text drill "
+                  f"scores {bench.TEXT_BASE} for any reply plus the rest by word overlap with the recorded reply",
+        "gate": {"rule": GATE_RULE, "paired": "the base model (adapter off) and the trained model on the same drills",
+                 "statistic": "mean per-case gain (trained score minus base score) over drills both sides scored",
+                 "interval": f"bootstrap, {GATE_BOOTSTRAP_ROUNDS} resamples, seeded with the drills digest; the 2.5th "
+                             "and 97.5th percentiles", "passes_when": "the 2.5th percentile is above 0",
+                 "min_cases": MIN_GATE_CASES},
+        "from_anywhere": "serve the result, then: sova forge round evaluate --round ID --endpoint NAME "
+                         "--base-endpoint BASE --remote, and sova forge round results --round ID --evaluated",
+    }
+    spec["leakage"] = {
+        "guarantees": [
+            "no training row shares a session, an opening request or a decision point (the conversation so far and "
+            "the action taken) with the sealed holdout or the clan's shuriken drills; the dataset was refused, "
+            "writing nothing, if any did",
+            "the drills are for evaluation only: never train on them, tune on them, or pick a checkpoint by them",
+            "validation rows are whole session groups kept apart from the train rows",
+            "secrets were scrubbed from every row (keys, password= values, emails, phone-like numbers) without "
+            "changing whitespace",
+        ],
+    }
+    if method == "deepdream":
+        spec["requires"] = ["a SwitchUp project with recorded corrections and a prepared round; Deep Dream is not "
+                            "described by this spec yet, and its only runner is the SageMaker reference runner"]
+        spec["dataset"] = None
+        return spec
+    if not (dataset_dir / "manifest.json").is_file():
+        build = {"sft": "sova forge dataset", "distill": "sova forge distill", "dpo": "sova forge bestofn"}[method]
+        spec["requires"] = [f"a dataset at {dataset_dir}: run '{build}' first, or pass --dataset"]
+        spec["dataset"] = {"path": str(dataset_dir.resolve())}
+        return spec
+    manifest = load_dataset(dataset_dir)
+    require(manifest["clan"] == clan, f"{dataset_dir} holds clan {manifest['clan']!r}, not {clan!r}")
+    drills = check_drills(manifest)
+    spec["evaluation"]["drills"].update(digest=drills["digest"], cases=len(drills["cases"]))
+    spec["dataset"] = {"path": str(dataset_dir.resolve()), "digest": manifest["dataset_digest"],
+                       "built_by": manifest.get("method", "sft"), "files": _spec_files(dataset_dir, manifest, method),
+                       "tools": manifest["tools"], "max_tokens": manifest["settings"]["max_tokens"],
+                       "tokens": manifest["tokens"]}
+    spec["leakage"]["check"] = manifest["leakage_check"]
+    if method == "distill":
+        if manifest.get("method") != "distill":
+            spec["requires"] = [f"{dataset_dir} is not teacher data; build it with 'sova forge distill'"]
+            return spec
+        spec["teacher"] = (manifest.get("distill") or {}).get("teacher")
+    if method == "dpo":
+        pairs = manifest["counts"].get("pairs") or {"train": 0, "validation": 0}
+        if "pairs.jsonl" not in manifest["files"] or pairs.get("train", 0) < MIN_DPO_PAIRS:
+            spec["requires"] = [f"at least {MIN_DPO_PAIRS} train preference pairs in pairs.jsonl (this dataset has "
+                                f"{pairs.get('train', 0)}): run 'sova forge bestofn' first"]
+            spec["dataset"]["files"].pop("pairs.jsonl", None)
+            return spec
+        spec["training"] = {
+            "objective": "dpo",
+            "loss": "-log sigmoid(beta * ((policy_chosen - ref_chosen) - (policy_rejected - ref_rejected))), each "
+                    "term the summed log-probability of the final assistant message's tokens only; the reference "
+                    "is the same base weights with the adapter switched off (arXiv 2305.18290)",
+            "rows": "pairs.jsonl rows with split=train; split=validation rows only for the validation loss",
+            "skip": "a pair whose longer side does not fit max_tokens is skipped whole, never cut",
+            **DPO_SETTINGS, "optimizer": "AdamW, weight decay 0, gradient clip 1.0",
+            "max_tokens": manifest["settings"]["max_tokens"],
+        }
+    else:
+        spec["training"] = {
+            "objective": "sft",
+            "loss": "next-token cross-entropy on the assistant messages each row's targets list marks (their text "
+                    "and tool calls, end marker included); every other token is context with no loss",
+            "rows": "train.jsonl; validation.jsonl only for the validation loss",
+            **SFT_SETTINGS, "optimizer": "AdamW, weight decay 0, gradient clip 1.0",
+            "max_tokens": manifest["settings"]["max_tokens"],
+        }
+    spec["runnable"] = True
+    return spec
+
+
+def write_spec_and_plan(state_dir, clan: str, method: str, folder, spec_name: str, plan_name: str,
+                        dataset_dir=None, job_name: str = None, runner: str = "none", root: Path = None) -> tuple:
+    """Write the spec and the plan next to each other; (spec, plan, spec path, plan path)."""
+    folder = Path(folder)
+    spec_path, plan_path = folder / spec_name, folder / plan_name
+    spec = build_spec(state_dir, clan, method, dataset_dir=dataset_dir, root=root)
+    plan = build_plan(state_dir, clan, method, dataset_dir=dataset_dir, job_name=job_name, root=root,
+                      runner=runner, spec_path=spec_path)
+    folder.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(spec_path, spec)
+    atomic_write_json(plan_path, plan)
+    return spec, plan, spec_path, plan_path
+
+
+def load_spec(path) -> dict:
+    """A spec, refused when it is not one, cannot run, or a dataset file changed since it was written."""
+    path = Path(path)
+    try:
+        spec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ContractError(f"cannot read the training spec at {path}: {error}") from None
+    require(isinstance(spec, dict) and spec.get("kind") == "sova-training-spec",
+            f"{path} is not a Sova training spec")
+    version(spec, "spec_version", SPEC_VERSION)
+    require(spec.get("runnable") is True, f"{path} cannot run yet: " + "; ".join(spec.get("requires") or []))
+    for name, entry in spec["dataset"]["files"].items():
+        file = Path(entry["path"])
+        require(file.is_file() and digest_file(file) == entry["sha256"],
+                f"{file} changed since the spec was written; plan again")
+    return spec
 
 
 # ---------------------------------------------------------------------------
@@ -646,28 +865,41 @@ def cmd_dataset(args) -> int:
     return 0
 
 
-def cmd_plan(args) -> int:
-    plan = build_plan(args.state_dir, args.clan, args.method, dataset_dir=args.dataset, job_name=args.job_name)
-    path = forge_dir(args.state_dir, plan["clan"]) / f"plan-{args.method}.json"
-    atomic_write_json(path, plan)
-    print(f"Forge plan ({args.method}) for clan {plan['clan']!r}; NOT launched. Saved to {path}")
+def print_plan(plan: dict, spec_path) -> None:
+    """The plan's lines for a person: the spec, the estimate, and the runner's command and cost if there is one."""
+    runner = plan.get("runner") or {}
     print(f"  runnable now: {'yes' if plan['runnable'] else 'no'}")
-    print(f"  instance: {plan['instance']} at ${plan['rate_usd_per_hour']}/hour (on-demand, us-east-1)")
+    print(f"  spec (portable, any GPU or provider): {spec_path}  ({SPEC_DOC})")
     if "estimate_seconds" in plan:
-        print(f"  estimate: {plan['estimate_seconds']['total'] // 60} minutes, about ${plan['expected_cost_usd']}")
+        print(f"  estimate: {plan['estimate_seconds']['total'] // 60} minutes on one A10G-class GPU"
+              + (f", about ${runner['expected_cost_usd']} on {runner['name']}" if "expected_cost_usd" in runner else ""))
     if "runtime_cap_seconds" in plan:
-        print(f"  duration cap: {plan['runtime_cap_seconds'] // 60} minutes, at most ${plan['cost_at_cap_usd']}"
-              " of instance time")
+        print(f"  duration cap: {plan['runtime_cap_seconds'] // 60} minutes"
+              + (f", at most ${runner['cost_at_cap_usd']} of instance time" if "cost_at_cap_usd" in runner else ""))
     for need in plan.get("requires", []):
         print(f"  needs: {need}")
     if plan.get("note"):
         print(f"  {plan['note']}")
-    command = plan.get("command") or plan.get("closest_runnable", {}).get("command")
-    if command:
-        print(f"  stage the bundle (local files only):\n    {command}")
-    if plan.get("runnable") and plan.get("launch"):
-        print(f"  after approval, launch:\n    {plan['launch']}")
+    if runner:
+        print(f"  runner: {runner['name']}, {runner['instance']} at ${runner['rate_usd_per_hour']}/hour "
+              "(on-demand, us-east-1)")
+        if runner.get("command"):
+            print(f"  stage the bundle (local files only):\n    {runner['command']}")
+        if plan.get("runnable") and runner.get("launch"):
+            print(f"  after approval, launch:\n    {runner['launch']}")
+    else:
+        print("  runner: none (add --runner sagemaker for an Amazon SageMaker launch)")
     print(f"  {plan['approval']}")
+
+
+def cmd_plan(args) -> int:
+    clan, _, _ = resolve_clan(args.state_dir, args.clan)
+    folder = forge_dir(args.state_dir, clan)
+    _, plan, spec_path, path = write_spec_and_plan(
+        args.state_dir, clan, args.method, folder, f"spec-{args.method}.json", f"plan-{args.method}.json",
+        dataset_dir=args.dataset, job_name=args.job_name, runner=args.runner)
+    print(f"Forge plan ({args.method}) for clan {plan['clan']!r}; NOT launched. Saved to {path}")
+    print_plan(plan, spec_path)
     return 0
 
 
@@ -686,7 +918,7 @@ def register(subparsers, add_state_args) -> None:
     sub.add_argument("--seed", default="switchit", help="Changes which groups are kept for validation")
     sub.add_argument("--out", default=None, help="Output folder (default: <state-dir>/forge/<clan>/dataset)")
     sub.set_defaults(func=cmd_dataset)
-    sub = actions.add_parser("plan", help="The command, machine, duration cap and cost of a run; never launches")
+    sub = actions.add_parser("plan", help="A portable training spec and what the run would take; never launches")
     add_state_args(sub)
     sub.add_argument("--clan", required=True, help="The clan (category) name or its file slug")
     sub.add_argument("--method", required=True, choices=METHODS)
@@ -694,5 +926,8 @@ def register(subparsers, add_state_args) -> None:
                      help="Dataset folder. Default by method, under <state-dir>/forge/<clan>/: sft dataset, "
                           "distill distill/dataset, dpo bestofn/dataset; deepdream reads a SwitchUp project, "
                           "not a dataset")
-    sub.add_argument("--job-name", default=None, help="SageMaker job name (default: forge-METHOD-CLAN)")
+    sub.add_argument("--runner", default="none", choices=RUNNERS,
+                     help="Who runs the spec: none (default; run spec-METHOD.json on any GPU, see "
+                          "docs/training-spec.md) or sagemaker (adds the Amazon SageMaker command and cost)")
+    sub.add_argument("--job-name", default=None, help="Job name for a runner (default: forge-METHOD-CLAN)")
     sub.set_defaults(func=cmd_plan)

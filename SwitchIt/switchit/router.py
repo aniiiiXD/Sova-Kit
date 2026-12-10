@@ -25,7 +25,9 @@ from .storage import atomic_write_json
 ROUTES_VERSION = 1
 REASONS = ("route", "no_route", "unsure", "same_model", "other_provider", "error")
 TRIAL_VERSION = 1
-HOSTED_PROVIDERS = ("sagemaker",)  # a route to a model you host applies on whichever provider the call arrived on
+# A route to a model you host applies on whichever provider the call arrived on: "endpoint" is any endpoint in
+# the registry (switchit.endpoints, `endpoint:NAME`); "sagemaker" is kept for routes written before it.
+HOSTED_PROVIDERS = ("endpoint", "sagemaker")
 _BAR_NUMBERS = ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases")
 
 
@@ -62,6 +64,16 @@ def _kept(original_model, reason: str, route=None) -> dict:
     return {"model": original_model, "reason": reason, "routed": False, "route": route}
 
 
+def is_hosted(provider) -> bool:
+    """True for a route to a model you host, which Perch answers itself instead of renaming the model."""
+    return provider in HOSTED_PROVIDERS
+
+
+def hosted_target(route_provider: str, model: str) -> str:
+    """What Perch's hosted builder is given: `endpoint:NAME`, or a bare SageMaker name for an older route."""
+    return f"endpoint:{model}" if route_provider == "endpoint" else model
+
+
 def choose(category, original_model: str, routes: dict, provider: str = None) -> dict:
     """The model to use for a category and why; the first of five rules that applies.
 
@@ -74,7 +86,7 @@ def choose(category, original_model: str, routes: dict, provider: str = None) ->
     if not isinstance(route, dict) or not isinstance(route.get("model"), str) or not route["model"]:
         return _kept(original_model, "no_route")
     if (provider is not None and route.get("provider") is not None and route["provider"] != provider
-            and route["provider"] not in HOSTED_PROVIDERS):
+            and not is_hosted(route["provider"])):
         return _kept(original_model, "other_provider", route)
     if route["model"] == original_model:
         return _kept(original_model, "same_model", route)
@@ -245,8 +257,9 @@ class Router:
                     "send_model": model if self.mode == "live" else original_model,
                     "reason": chosen["reason"], "detail": found.get("reason")}
         hosted = (chosen.get("route") or {}).get("provider")
-        if chosen["reason"] == "route" and hosted in HOSTED_PROVIDERS:
+        if chosen["reason"] == "route" and is_hosted(hosted):
             decision["hosted"] = hosted  # Perch calls this endpoint itself instead of changing the model name
+            decision["hosted_target"] = hosted_target(hosted, model)
         return decision
 
     def note_fallback(self, decision: dict, provider, trace_id, detail: str) -> None:

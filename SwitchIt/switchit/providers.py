@@ -10,6 +10,9 @@ Adapter kinds:
 - ``openai``     — live OpenAI-compatible HTTP adapter (also local vLLM).
 - ``anthropic``  — live Anthropic Messages adapter.
 - ``bedrock``    — live Amazon Bedrock Converse adapter (requires boto3).
+- ``endpoint``   — a model you serve anywhere, registered by name
+  (``switchit.endpoints``; ``endpoint:NAME``): an OpenAI-chat-compatible URL
+  with its key read from a named environment variable, or a SageMaker endpoint.
 - ``sagemaker``  — live adapter for a model you host on your own SageMaker
   endpoint (``switchit.sagemaker_adapter``; SigV4 in the standard library).
 
@@ -857,7 +860,7 @@ ADAPTER_KINDS = {
     "bedrock": BedrockConverseAdapter,
 }
 
-LIVE_ADAPTERS = ("openai", "anthropic", "bedrock", "sagemaker")
+LIVE_ADAPTERS = ("openai", "anthropic", "bedrock", "sagemaker", "endpoint")
 
 # ---------------------------------------------------------------------------
 # Provider presets — OpenAI-compatible endpoints with the details filled in,
@@ -991,6 +994,11 @@ def build_adapter(kind: str, config: dict | None = None, remote: bool = False) -
         kind = "openai"
         config = {**resolved, **{k: v for k, v in config.items() if v is not None}}
         config["kind"] = "openai"
+    if kind == "endpoint":
+        from switchit import endpoints  # lazy: it imports this module
+
+        return endpoints.build(config.get("endpoint") or config.get("model") or "", remote=remote,
+                               state_dir=config.get("state_dir"), timeout=config.get("timeout"))
     if kind == "sagemaker":
         from switchit.sagemaker_adapter import SageMakerAdapter  # lazy: it imports this module
 
@@ -1007,7 +1015,7 @@ def build_adapter(kind: str, config: dict | None = None, remote: bool = False) -
         )
     if kind not in ADAPTER_KINDS:
         raise ProviderError(
-            f"Unknown adapter or preset {kind!r}; known kinds: {', '.join(sorted([*ADAPTER_KINDS, 'sagemaker']))}; "
+            f"Unknown adapter or preset {kind!r}; known kinds: {', '.join(sorted([*ADAPTER_KINDS, 'sagemaker', 'endpoint']))}; "
             f"known presets: {', '.join(sorted(PROVIDER_PRESETS))}"
         )
     if kind == "recorded":
@@ -1058,6 +1066,11 @@ def adapter_spec(kind: str, config: dict | None = None) -> dict:
             value = config.get(key) if config.get(key) is not None else resolved.get(key)
             if value is not None:
                 spec[key] = value
+        return spec
+    if kind == "endpoint":  # the registry holds the address; only its name and a timeout belong here
+        spec = {"kind": "endpoint", "endpoint": config.get("endpoint") or config.get("model")}
+        if config.get("timeout") is not None:
+            spec["timeout"] = config["timeout"]
         return spec
     safe_keys = ("model", "mock_mode", "mock_text", "base_url", "region", "profile", "timeout")
     return {"kind": kind, **{key: config.get(key) for key in safe_keys if config.get(key) is not None}}

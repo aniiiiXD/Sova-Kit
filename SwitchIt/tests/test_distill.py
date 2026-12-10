@@ -241,19 +241,20 @@ class PlanAndCommandTests(unittest.TestCase):
 
     def test_plan_with_teacher_data_is_the_sft_plan_on_that_folder(self):
         distill.build(self.state, CLAN, teacher(Scripted()), max_tokens=1024)
-        plan = forge.build_plan(self.state, CLAN, "distill")
+        plan = forge.build_plan(self.state, CLAN, "distill", runner="sagemaker")
         folder = (clan_folder(self.state) / "dataset").resolve()
         self.assertTrue(plan["runnable"])
         self.assertEqual(plan["method"], "distill")
         self.assertEqual(plan["training_method"], "forge-sft")
-        self.assertIn(f"--forge {folder}", plan["command"])
+        self.assertIn(f"--forge {folder}", plan["runner"]["command"])
         self.assertEqual(plan["teacher"], "fake:teacher-1")
         self.assertEqual(plan["data_spend_usd"], 0.0)
         self.assertFalse(plan["launched"])
-        sft = forge.build_plan(self.state, CLAN, "sft", dataset_dir=folder)
-        for key in ("instance", "rate_usd_per_hour", "runtime_cap_seconds", "expected_cost_usd", "gate",
-                    "estimate_seconds"):
+        sft = forge.build_plan(self.state, CLAN, "sft", dataset_dir=folder, runner="sagemaker")
+        for key in ("runtime_cap_seconds", "gate", "estimate_seconds"):
             self.assertEqual(plan[key], sft[key], key)
+        for key in ("instance", "rate_usd_per_hour", "expected_cost_usd"):
+            self.assertEqual(plan["runner"][key], sft["runner"][key], key)
 
     def test_plain_dataset_is_not_teacher_data(self):
         forge.build_dataset(self.state, CLAN)
@@ -277,7 +278,10 @@ class PlanAndCommandTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(["forge", "plan", *base, "--method", "distill"]), 0)
         self.assertIn("runnable now: yes", out.getvalue())
-        self.assertIn(str(clan_folder(self.state).resolve()), out.getvalue())
+        self.assertIn("spec-distill.json", out.getvalue())
+        spec = json.loads((clan_folder(self.state).parent / "spec-distill.json").read_text())
+        self.assertEqual(spec["dataset"]["path"], str((clan_folder(self.state) / "dataset").resolve()))
+        self.assertEqual(spec["teacher"], "mock:canned")
 
     def test_cli_refuses_a_live_teacher_without_remote(self):
         base = ["--state-dir", str(self.state), "--clan", CLAN, "--teacher", "openai:gpt-example"]

@@ -160,6 +160,14 @@ def _live_key(target: str):
 TARGET_CHOICES = ["mock", "openai", "anthropic", "bedrock"] + sorted(pv.PROVIDER_PRESETS)
 
 
+def _target(value: str) -> str:
+    """A --target: one of TARGET_CHOICES, or endpoint:NAME for a registered endpoint."""
+    if value in TARGET_CHOICES or (value.startswith("endpoint:") and len(value) > len("endpoint:")):
+        return value
+    raise argparse.ArgumentTypeError(f"invalid choice: {value!r} (choose from {', '.join(TARGET_CHOICES)}, "
+                                     "or endpoint:NAME)")
+
+
 def _build_adapters(args):
     remote = bool(args.remote)
     target = args.target
@@ -170,6 +178,9 @@ def _build_adapters(args):
             "enable data transfer. Offline target: --target mock."
         )
     target_config = _target_config(args)
+    if target.startswith("endpoint:"):  # the registry holds its address, model and key name
+        target, target_config = "endpoint", {"endpoint": target[len("endpoint:"):], "timeout": args.timeout,
+                                             "state_dir": _state_dir(args)}
     target_adapter = pv.build_adapter(target, target_config, remote=remote)
     baseline_adapter = pv.build_adapter(args.baseline, {}, remote=False)
     baseline_spec = pv.adapter_spec(args.baseline, {})
@@ -438,7 +449,12 @@ def cmd_report(args) -> int:
     baseline_kind = (results_doc.get("baseline_spec") or {}).get("kind", "recorded")
     target_kind = (results_doc.get("target_spec") or {}).get("kind", "mock")
     capabilities_baseline = pv.build_adapter(baseline_kind, {}, remote=False).capabilities()
-    capabilities_target = pv.build_adapter(target_kind, (results_doc.get("target_spec") or {}), remote=False).capabilities()
+    if target_kind == "endpoint":  # described by its registry entry, which may have changed since the replay
+        from switchit.endpoints import CAPABILITIES
+        capabilities_target = dict(CAPABILITIES)
+    else:
+        capabilities_target = pv.build_adapter(target_kind, (results_doc.get("target_spec") or {}),
+                                               remote=False).capabilities()
     summary = aggregation.aggregate(results_doc, cases_doc, capabilities_baseline, capabilities_target)
     report = reporting.build_report(
         results_doc,
@@ -652,11 +668,23 @@ def cmd_glide_accept(args) -> int:
     results_path = trial.trial_dir(_state_dir(args), args.category) / trial.RESULTS_FILE
     if not results_path.is_file():
         sys.exit(f"No duel results for {args.category!r} at {results_path}. Run 'duel' (fledge) first.")
-    entry = router.route_accept(_routes_path(args), results_path, bar, candidate=args.candidate)
+    candidate = args.candidate
+    if args.endpoint:
+        from switchit import endpoints
+        if candidate and candidate != f"endpoint:{args.endpoint}":
+            sys.exit("Give --endpoint or --student, not both.")
+        if not endpoints.exists(endpoints.check_name(args.endpoint), _state_dir(args)):
+            sys.exit(f"No endpoint named {args.endpoint!r} in {endpoints.registry_path(_state_dir(args))}. "
+                     "Add it with 'sova endpoint add', duel it as endpoint:NAME, then promote.")
+        candidate = f"endpoint:{args.endpoint}"
+    entry = router.route_accept(_routes_path(args), results_path, bar, candidate=candidate)
     evidence = entry["evidence"]
     print(f"Promoted: {args.category} -> {entry['model']} (provider {entry['provider']},"
           f" student {entry['candidate']})")
     print(f"  seal: {evidence['results']}  score {evidence['score']} on {evidence['cases']} cases")
+    if router.is_hosted(entry["provider"]):
+        print(f"  Hosted: under --strike Perch answers this clan's OpenAI chat calls from "
+              f"{router.hosted_target(entry['provider'], entry['model'])}; any failure goes to the client's model.")
     print("  Perch sends it only with --strike; with --shadow the mission log shows what it would do.")
     return 0
 
@@ -765,6 +793,8 @@ def _register_glide(subparsers, add_state_args) -> None:
     sub.add_argument("--clan", "--category", dest="category", required=True, help="The clan (category) to route")
     sub.add_argument("--student", "--candidate", dest="candidate", default=None,
                      help="A student that passed (default: the duel's pick)")
+    sub.add_argument("--endpoint", default=None, metavar="NAME",
+                     help="Route to the registered endpoint NAME (it must have passed the duel as endpoint:NAME)")
     sub.set_defaults(func=cmd_glide_accept)
     sub = actions.add_parser("demote", aliases=["rollback"], help="Put back the route a clan had before (or none)")
     add_state_args(sub)
@@ -798,6 +828,7 @@ def _register_switchup_v1(subparsers, add_state_args) -> None:
     __import__("switchit.recheck", fromlist=["register"]).register(subparsers, add_state_args)
     __import__("switchit.bestofn", fromlist=["register"]).register(subparsers, add_state_args)
     __import__("switchit.rounds", fromlist=["register"]).register(subparsers, add_state_args)
+    __import__("switchit.endpoints", fromlist=["register"]).register(subparsers, add_state_args)  # endpoints
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -869,9 +900,10 @@ def build_parser() -> argparse.ArgumentParser:
     common_replay = argparse.ArgumentParser(add_help=False)
     common_replay.add_argument("--baseline", default="recorded", choices=["recorded"],
                                help="Baseline adapter for reference behavior (default: recorded history)")
-    common_replay.add_argument("--target", default="mock", choices=TARGET_CHOICES,
-                               help="Target adapter: mock (offline), openai, anthropic, bedrock, or a preset "
-                                    "(grok, groq, deepseek, mistral, openrouter, together, fireworks, ollama, vllm)")
+    common_replay.add_argument("--target", default="mock", type=_target,
+                               help="Target adapter: mock (offline), openai, anthropic, bedrock, a preset "
+                                    "(grok, groq, deepseek, mistral, openrouter, together, fireworks, ollama, vllm), "
+                                    "or endpoint:NAME (see 'sova endpoint add')")
     common_replay.add_argument("--target-model", default=None, help="Model id for the target adapter")
     common_replay.add_argument("--base-url", default=None, help="Override the target endpoint (e.g. a local vLLM URL)")
     common_replay.add_argument("--mock-mode", default="mirror", choices=pv.MockAdapter.MODES,
@@ -913,6 +945,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    from switchit import endpoints
+    endpoints.use_state_dir(getattr(args, "state_dir", None))  # where endpoint:NAME is looked up
     try:
         return args.func(args)
     except ImportError as error:  # e.g. parquet without pyarrow

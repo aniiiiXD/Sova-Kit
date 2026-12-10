@@ -1,4 +1,8 @@
-"""Prepare a local SageMaker bundle for the supervised pilot, a Deep Dream or a Forge disciple (SFT or DPO)."""
+"""Prepare a local SageMaker bundle for the supervised pilot, a Deep Dream or a Forge disciple (SFT or DPO).
+
+This is the kit's reference runner for a training spec (SwitchIt/docs/training-spec.md): `--forge SPEC.json`
+stages exactly what the spec says (its dataset, checked against the spec's digests, its method and settings) for
+one SageMaker training job. `--forge DATASET_DIR` still works and uses the same settings."""
 from argparse import ArgumentParser
 from itertools import product
 from pathlib import Path
@@ -141,11 +145,29 @@ def main():
     parser.add_argument('--state-dir', type=Path, default=workspace_dir() / 'platform' / 'switchup',
                         help='SwitchUp workspace directory for Deep Dream')
     parser.add_argument('--parent-artifact', type=Path, help='Extracted artifacts from a Deep Dream that passed replay')
-    parser.add_argument('--forge', type=Path, metavar='DATASET_DIR',
-                        help="Train a clan's disciple on a 'sova forge dataset' folder, gated on its shuriken drills")
-    parser.add_argument('--method', choices=('sft', 'dpo'), default='sft',
-                        help="With --forge: 'sft' learns the examples, 'dpo' the preference pairs (default: sft)")
+    parser.add_argument('--forge', type=Path, metavar='SPEC_OR_DATASET_DIR',
+                        help="Train a clan's disciple from a training spec ('sova forge plan' writes spec-METHOD.json) "
+                             "or a 'sova forge dataset' folder, gated on its shuriken drills")
+    parser.add_argument('--method', choices=('sft', 'dpo'), default=None,
+                        help="With --forge: 'sft' learns the examples, 'dpo' the preference pairs (default: the "
+                             "spec's method, else sft)")
     args = parser.parse_args()
+    spec = None
+    if args.forge and args.forge.is_file():
+        from switchit import forge
+        try:
+            spec = forge.load_spec(args.forge)
+        except ValueError as error:
+            parser.error(str(error))
+        wanted = 'dpo' if spec['method'] == 'dpo' else 'sft'
+        if args.method and args.method != wanted:
+            parser.error(f"--method {args.method} disagrees with the spec's method ({spec['method']})")
+        if (spec['base_model']['name'], spec['base_model']['revision']) != (MODEL, REVISION):
+            parser.error(f'this reference runner trains only the pinned {MODEL} at {REVISION}; '
+                         'run the spec on another runner for another base model')
+        args.method = wanted
+        args.forge = Path(spec['dataset']['path'])
+    args.method = args.method or 'sft'
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,61}[a-z0-9]', args.job_name):
         parser.error('job name must be lowercase alphanumeric with internal hyphens')
     if not re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]', args.bucket):
@@ -186,13 +208,20 @@ def main():
         config.update(max_context_tokens=dataset['settings']['max_tokens'], replay_tokens=forge.REPLAY_TOKENS,
                       replay_context_tokens=forge.REPLAY_CONTEXT_TOKENS, min_gate_cases=10,
                       clan=dataset['clan'], dataset_digest=dataset['dataset_digest'], drills_digest=drills['digest'])
+        config.update(seed=forge.SEED, rank=forge.LORA['rank'], alpha=forge.LORA['alpha'])
+        if spec is not None:
+            require(spec['dataset']['digest'] == dataset['dataset_digest'], 'the dataset differs from the spec')
+            config.update(seed=spec['seed'], rank=spec['lora']['rank'], alpha=spec['lora']['alpha'],
+                          min_gate_cases=spec['evaluation']['gate']['min_cases'])
+        settings = (spec or {}).get('training') or (forge.DPO_SETTINGS if args.method == 'dpo' else forge.SFT_SETTINGS)
         if args.method == 'dpo':
-            config.update(training_method='forge-dpo', beta=0.1, epochs=forge.DPO_EPOCHS, batch_size=1,
-                          learning_rate=0.00005)
+            config.update(training_method='forge-dpo', beta=settings['beta'], epochs=settings['epochs'],
+                          batch_size=settings['batch_size'], learning_rate=settings['learning_rate'])
             copies = {'forge-pairs.jsonl': args.forge / 'pairs.jsonl',
                       'forge-dataset.json': args.forge / 'manifest.json'}
         else:
-            config.update(training_method='forge-sft', epochs=forge.SFT_EPOCHS, batch_size=8, learning_rate=0.0002)
+            config.update(training_method='forge-sft', epochs=settings['epochs'], batch_size=settings['batch_size'],
+                          learning_rate=settings['learning_rate'])
             copies = {'forge-train.jsonl': args.forge / 'train.jsonl',
                       'forge-validation.jsonl': args.forge / 'validation.jsonl',
                       'forge-dataset.json': args.forge / 'manifest.json'}

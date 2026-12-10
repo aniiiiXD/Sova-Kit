@@ -1,4 +1,7 @@
-"""Hideout: host a model on your own SageMaker, then route to it.
+"""Hideout: one way to host: Amazon SageMaker. Plan an endpoint there, then use it like any other endpoint.
+
+Your own model can run anywhere that serves OpenAI chat completions (see `switchit.endpoints` and
+docs/training-spec.md); this module is the Amazon option.
 
 `hideout plan` writes a reviewable bundle and contacts nothing: no AWS call, no credentials read. The bundle
 holds the request JSON for a Model, an EndpointConfig and an Endpoint for an OpenAI-chat-compatible LMI or
@@ -7,8 +10,9 @@ estimate and a README. You read it, approve the exact commands and cost, and run
 
 `hideout status` only prints the `aws` command that would ask for the endpoint's state.
 
-Once the endpoint is up, `sagemaker:NAME` is a duel student (`switchit.sagemaker_adapter`) and, after it
-earns its belt, a katana route that Perch `--strike` answers from your endpoint.
+Once the endpoint is up, `hideout status --name NAME --register` records it in the endpoint registry (no AWS
+call), so `endpoint:NAME` is a duel student and, after it earns its belt, a katana route that Perch `--strike`
+answers from your endpoint. `sagemaker:NAME` still works as a student too.
 
 Nothing here guesses a container image, reads a secret, or starts anything that bills.
 """
@@ -208,8 +212,8 @@ def deploy_script(name, region, profile, role_arn, adapter, cost: dict) -> str:
             cli("create-inference-component", "--cli-input-json", "file://inference-component-adapter.json"),
             f'wait_component "{name}-adapter"',
         ]
-    target = f"sagemaker:{name}" if adapter is None else f"sagemaker:{name}/{name}-adapter"
-    lines.append(f'echo "{name} is up. Try it: sova duel --student {target} --remote ..."')
+    lines.append(f'echo "{name} is up. Register it: sova hideout status --name {name} --register; '
+                 f'then try it: sova duel --student endpoint:{name} --remote ..."')
     return "\n".join(lines) + "\n"
 
 
@@ -270,7 +274,9 @@ def _readme(manifest: dict) -> str:
     text += ["## Use it", "",
              f"Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) and "
              f"`AWS_REGION={manifest['region']}` in the environment, never from files in this folder.", "",
-             "```sh", f"sova duel --student {target} --sensei KIND:MODEL --prices prices.json --remote",
+             "```sh", f"sova hideout status --name {name} --register   # records it as endpoint:{name}; no AWS call",
+             f"sova duel --student endpoint:{name} --sensei KIND:MODEL --prices prices.json --remote"
+             f"   # or --student {target}",
              "sova katana promote --clan CLAN      # only if the student earned the belt",
              "sova perch --strike                  # calls in that clan are answered by your endpoint", "```", "",
              "If the endpoint fails, Perch sends the call to the model the client asked for and says so in the "
@@ -393,18 +399,50 @@ def cmd_plan(args) -> int:
         print("  The LoRA adapter serving is unverified against live AWS; see README.md.")
     print(f"  Review it, then (after you approve the commands and cost): {APPROVAL_VARIABLE}=yes bash {manifest['bundle']}/deploy.sh")
     print(f"  Then try it as a student: sova duel --student {manifest['student']} --remote ...")
+    print(f"  Or register it after deploy (no AWS call): sova hideout status --name {manifest['name']} --register, "
+          f"then use endpoint:{manifest['name']}")
     return 0
+
+
+def register_endpoint(name, region=None, root=None, state_dir=None, replace=False) -> dict:
+    """Record a deployed Hideout endpoint in the endpoint registry as a sagemaker-kind endpoint named `name`.
+
+    Reads the planned bundle (its region, and the inference component if it serves an adapter) when there is
+    one. Makes no AWS call and reads no credential: whether the endpoint is up is for `status` to show."""
+    from switchit import endpoints
+    _check_name(name)
+    manifest_path = bundle_root(root) / name / "hideout.json"
+    planned = None
+    if manifest_path.is_file():
+        try:
+            planned = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            planned = None
+    target = ((planned or {}).get("student") or f"sagemaker:{name}").split(":", 1)[1]
+    region = region or (planned or {}).get("region")
+    record = endpoints.make_record(name, kind="sagemaker", sagemaker_endpoint=target, region=region)
+    path = endpoints.add(record, state_dir, replace=replace)
+    return {"record": record, "registry": str(path), "planned": planned is not None}
 
 
 def cmd_status(args) -> int:
     found = status(args.name, region=args.region, profile=args.profile, root=args.out)
     print(found["command"])
     print("(printed, not run: this command talks to AWS with your credentials)")
+    if args.register:
+        made = register_endpoint(args.name, region=args.region or found["region"], root=args.out,
+                                 state_dir=args.state_dir, replace=args.replace)
+        print(f"Registered endpoint:{args.name} (SageMaker {made['record']['sagemaker']['endpoint']} in "
+              f"{made['record']['sagemaker']['region'] or 'the AWS_REGION region'}) in {made['registry']}; "
+              "no AWS call was made.")
+        print(f"  Try it: sova endpoint check --name {args.name} --remote, then "
+              f"sova duel --student endpoint:{args.name} --remote ...")
     return 0
 
 
 def register(subparsers) -> None:
-    hideout = subparsers.add_parser("hideout", help="Hideout: host a model on your own SageMaker, then route to it")
+    hideout = subparsers.add_parser("hideout", help="Hideout: one way to host: Amazon SageMaker (plan an endpoint, "
+                                                    "then register it as endpoint:NAME)")
     actions = hideout.add_subparsers(dest="hideout_command", required=True)
     sub = actions.add_parser("plan", help="Write the endpoint bundle and cost estimate; contacts nothing")
     sub.add_argument("--model", required=True, help="Hugging Face model id to host")
@@ -422,9 +460,14 @@ def register(subparsers) -> None:
     sub.add_argument("--profile", default=None, help="AWS CLI profile for the generated commands")
     sub.add_argument("--out", default=None, help="Folder to hold bundles (default: Sova-Kit-data/runs/hideout)")
     sub.set_defaults(func=cmd_plan)
-    sub = actions.add_parser("status", help="Print the aws command that shows an endpoint's state; does not run it")
+    sub = actions.add_parser("status", help="Print the aws command that shows an endpoint's state; does not run it. "
+                                            "--register records it as endpoint:NAME")
     sub.add_argument("--name", required=True)
     sub.add_argument("--region", default=None)
     sub.add_argument("--profile", default=None)
     sub.add_argument("--out", default=None, help="Folder that holds bundles")
+    sub.add_argument("--register", action="store_true",
+                     help="After deploy: record it in the endpoint registry as endpoint:NAME (no AWS call)")
+    sub.add_argument("--replace", action="store_true", help="With --register: overwrite an endpoint of that name")
+    sub.add_argument("--state-dir", default=None, help="Where endpoints.json is (default: the workspace)")
     sub.set_defaults(func=cmd_status)

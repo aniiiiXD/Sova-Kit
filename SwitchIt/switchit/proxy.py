@@ -504,15 +504,27 @@ def hosted_chat_reply(answer, body):
     return "text/event-stream", text.encode("utf-8")
 
 
-def default_hosted(timeout=60):
-    """How Perch reaches a model you host: a SageMaker adapter per endpoint, credentials from the environment.
+def default_hosted(timeout=None, state_dir=None):
+    """How Perch reaches a model you host: built per call from the endpoint registry (`switchit.endpoints`).
+
+    `endpoint:NAME` builds that endpoint's adapter: OpenAI-compatible, its key read from its env var at call
+    time, or SageMaker for `--kind sagemaker`. A bare name is a route written before the registry: a SageMaker
+    endpoint, with its registered region when one is registered, credentials from the environment.
 
     Built only for `--strike`. `remote=True` is the user's own explicit act here: they promoted a route to
-    this endpoint and started Perch in strike mode. A missing credential fails the call, and the call then
-    goes to the model the client asked for."""
-    def build(model):
+    this endpoint and started Perch in strike mode. A missing key or endpoint fails the call, and the call then
+    goes to the model the client asked for. The client's own key is never given to the builder."""
+    def build(target):
+        from switchit import endpoints
+        name = endpoints.split_spec(target)
+        if name is not None:
+            return endpoints.build(name, remote=True, state_dir=state_dir, timeout=timeout)
+        bare = target[len("sagemaker:"):] if target.startswith("sagemaker:") else target
+        record = endpoints.find_sagemaker(bare, state_dir)
+        if record is not None:
+            return endpoints.build(record["name"], remote=True, state_dir=state_dir, timeout=timeout)
         from switchit.sagemaker_adapter import SageMakerAdapter
-        return SageMakerAdapter(model=model, timeout=timeout, remote=True)
+        return SageMakerAdapter(model=bare, timeout=timeout or 60, remote=True)
     return build
 
 
@@ -543,7 +555,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
 
         def _forward(self):
             self.glide = None
-            self.hosted_target = None
+            self.hosted_target = self.hosted_spec = None
             route = resolve_route(self.path, routes)
             if route is None:
                 return self._reply(404, {"error": {"message": f"no route for {self.path}"}})
@@ -642,6 +654,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                 send = self.glide.get("send_model")
                 if self.glide.get("hosted") and self.glide.get("mode") == "live" and hosted is not None and send:
                     self.hosted_target = send  # answered in _hosted; the client's bytes stay as sent, for a fallback
+                    self.hosted_spec = self.glide.get("hosted_target") or send
                     return body, raw_body
                 if self.glide.get("mode") != "live" or not isinstance(send, str) or not send or send == body["model"]:
                     return body, raw_body
@@ -666,7 +679,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                 if kind != "chat":
                     raise LookupError(f"a {kind} call cannot be answered by a hosted chat endpoint")
                 payload = {key: value for key, value in body.items() if key not in ("model", "stream", "stream_options")}
-                reply = hosted(self.hosted_target).invoke_chat(payload)
+                reply = hosted(self.hosted_spec).invoke_chat(payload)  # its own key, never the client's
                 content_type, data = hosted_chat_reply(reply, {**body, "model": reply.get("model") or self.hosted_target})
             except Exception as failure:  # an endpoint that fails must never fail the agent's call
                 reason = type(failure).__name__
@@ -803,12 +816,14 @@ def serve(host="127.0.0.1", port=DEFAULT_PORT, routes=None, out_dir=None, quiet=
     With a Glide `router` (a `switchit.router.Router`) every captured model call is sorted and
     the choice logged; in its live mode the chosen model is sent. Without one, calls pass as sent.
 
-    `hosted` is a function from a hosted model's name to an adapter with `invoke_chat(body)`; in live mode
-    it defaults to `default_hosted()`, which reaches your own SageMaker endpoints."""
+    `hosted` is a function from a hosted target (`endpoint:NAME`, or a bare SageMaker name for an older
+    route) to an adapter with `invoke_chat(body)`; in live mode it defaults to `default_hosted()`, which
+    reads the endpoint registry beside the router's routes.json."""
     all_routes = {**DEFAULT_UPSTREAMS, **(routes or {})}
     writer = TraceWriter(out_dir or default_out_dir())
     if hosted is None and router is not None and getattr(router, "mode", None) == "live":
-        hosted = default_hosted()
+        routes_path = getattr(router, "routes_path", None)
+        hosted = default_hosted(state_dir=Path(routes_path).parent if routes_path else None)
     handler = make_handler(all_routes, writer, quiet=quiet, dump_dir=dump_dir, router=router, hosted=hosted)
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
@@ -901,8 +916,8 @@ def _router_from_args(args):
 def _print_glide(router):
     if router.mode == "live":
         print(f"  Glide: live, calls in a routed category go to the accepted model (routes: {router.routes_path})")
-        print("         a route to sagemaker:ENDPOINT is answered by your own endpoint (AWS keys from the environment); "
-              "if it fails the call goes to the model the client asked for")
+        print("         a route to endpoint:NAME is answered by that endpoint (its key from its env var, never the "
+              "client's); if it fails the call goes to the model the client asked for")
     else:
         print("  Glide: watch only, every call still goes to the model the client asked for")
     print(f"  Glide log: {router.log.out_dir}/<date>.jsonl  (summary: sova katana log)")

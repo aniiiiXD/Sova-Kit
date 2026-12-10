@@ -34,7 +34,8 @@ from switchit.contracts import ContractError, require, version
 from switchit.storage import atomic_write_json
 
 TRIAL_VERSION = 1
-LIVE_KINDS = ("openai", "anthropic", "bedrock", "sagemaker")
+LIVE_KINDS = ("openai", "anthropic", "bedrock", "sagemaker", "endpoint")
+SELF_KEYED = ("mock", "bedrock", "sagemaker", "endpoint")  # adapters that read their own credentials
 DEFAULT_MOCK_MODE = "mirror"
 TEXT_LIMIT = 600
 ERROR_LIMIT = 300
@@ -76,6 +77,11 @@ def parse_candidate(spec: str) -> dict:
     kind, _, model = spec.partition(":")
     if kind == "mock":
         return _mock_candidate(spec, model)
+    if kind == "endpoint":
+        require(model, f"candidate {spec!r}: name a registered endpoint, written endpoint:NAME")
+        from switchit import endpoints
+        endpoints.check_name(model)
+        return {"id": spec, "provider": kind, "model": model, "config": {"model": model}}
     if kind in LIVE_KINDS:
         require(model, f"candidate {spec!r}: {kind} needs a model, written {kind}:MODEL")
         return {"id": spec, "provider": kind, "model": model, "config": {"model": model}}
@@ -96,11 +102,13 @@ def _env_key(kind: str):
 
 
 def build_candidate(spec: str, remote: bool = False, timeout: int = None, base_url: str = None,
-                    reference: bool = False) -> dict:
+                    reference: bool = False, state_dir=None) -> dict:
     """A runnable candidate: the parsed spec plus its adapter and a key-free description of it.
 
     A live kind without `remote` raises `providers.ProviderError` before any adapter exists. The key
-    is passed to the adapter only; the returned `spec` is `providers.adapter_spec`, which holds none."""
+    is passed to the adapter only; the returned `spec` is `providers.adapter_spec`, which holds none.
+    `endpoint:NAME` is looked up in `state_dir`'s endpoints.json (default: the CLI's --state-dir); its
+    address comes from there, so `base_url` does not apply to it."""
     parsed = parse_candidate(spec)
     kind = parsed["provider"]
     if kind != "mock" and not remote:
@@ -111,10 +119,12 @@ def build_candidate(spec: str, remote: bool = False, timeout: int = None, base_u
     config = dict(parsed["config"])
     if timeout is not None:
         config["timeout"] = timeout
-    if base_url and kind != "mock":
+    if base_url and kind not in ("mock", "endpoint"):
         config["base_url"] = base_url
     secret = {}
-    if kind not in ("mock", "bedrock", "sagemaker"):  # these read their own credentials
+    if kind == "endpoint" and state_dir is not None:
+        secret["state_dir"] = state_dir
+    if kind not in SELF_KEYED:
         secret["api_key"] = _env_key(kind)
     if kind in providers.PROVIDER_PRESETS and not providers.PROVIDER_PRESETS[kind]["key_envs"]:
         secret["api_key_required"] = False

@@ -226,15 +226,17 @@ class PlanAndBundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             state = make_state(folder)
             forge.build_dataset(state, CLAN)
-            plan = forge.build_plan(state, CLAN, "sft")
+            plan = forge.build_plan(state, CLAN, "sft", runner="sagemaker")
             self.assertTrue(plan["runnable"])
             self.assertFalse(plan["launched"])
-            self.assertEqual((plan["instance"], plan["rate_usd_per_hour"]), ("ml.g5.xlarge", 1.408))
-            self.assertIn(f"{PREPARE} --forge ", plan["command"])
-            self.assertIn('--bucket "$SAGEMAKER_BUCKET"', plan["command"])
+            runner = plan["runner"]  # the Amazon launch is one optional runner section
+            self.assertEqual((runner["name"], runner["instance"], runner["rate_usd_per_hour"]),
+                             ("sagemaker", "ml.g5.xlarge", 1.408))
+            self.assertIn(f"{PREPARE} --forge ", runner["command"])
+            self.assertIn('--bucket "$SAGEMAKER_BUCKET"', runner["command"])
             self.assertGreaterEqual(plan["runtime_cap_seconds"], 2700)
-            self.assertEqual(plan["cost_at_cap_usd"], round(1.408 * plan["runtime_cap_seconds"] / 3600, 3))
-            self.assertLess(plan["expected_cost_usd"], plan["cost_at_cap_usd"])
+            self.assertEqual(runner["cost_at_cap_usd"], round(1.408 * plan["runtime_cap_seconds"] / 3600, 3))
+            self.assertLess(runner["expected_cost_usd"], runner["cost_at_cap_usd"])
             self.assertEqual(plan["dataset"]["drill_cases"], len(forge.resolve_clan(state, CLAN)[2]["cases"]))
             self.assertEqual(plan["estimate_seconds"]["total"], sum(v for k, v in plan["estimate_seconds"].items()
                                                                     if k != "total"))
@@ -247,9 +249,9 @@ class PlanAndBundleTests(unittest.TestCase):
             distill = forge.build_plan(state, CLAN, "distill")
             self.assertFalse(distill["runnable"])
             self.assertEqual(distill["requires"], ["run 'sova forge distill' first"])
-            dream = forge.build_plan(state, CLAN, "deepdream")
+            dream = forge.build_plan(state, CLAN, "deepdream", runner="sagemaker")
             self.assertFalse(dream["runnable"])
-            self.assertIn('--dream "$SWITCHUP_PROJECT" --round "$SWITCHUP_ROUND"', dream["command"])
+            self.assertIn('--dream "$SWITCHUP_PROJECT" --round "$SWITCHUP_ROUND"', dream["runner"]["command"])
             self.assertEqual(dream["runtime_cap_seconds"], 2700)
 
     def test_plan_refuses_when_drills_were_rebuilt(self):

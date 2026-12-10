@@ -94,6 +94,9 @@ class RoundTestCase(unittest.TestCase):
         self.addCleanup(popen.stop)
 
     def new(self, method="sft", **options):
+        # The Amazon runner, so these tests can check its cost bookkeeping; the portable default (no runner)
+        # is checked in tests/test_endpoints.py (SpecTests).
+        options.setdefault("runner", "sagemaker")
         return rounds.new_round(self.state, CLAN, method, **options)
 
     def record(self, round_id, base=None, candidate=None, **options):
@@ -111,7 +114,8 @@ class NewRoundTests(RoundTestCase):
         for method in ("sft", "distill", "bestofn"):
             made = self.new(method)
             folder, document, plan = made["folder"], made["round"], made["plan"]
-            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["manifest.json", "plan.json", "round.json"])
+            self.assertEqual(sorted(p.name for p in folder.iterdir()),
+                             ["manifest.json", "plan.json", "round.json", "spec.json"])
             self.assertIs(plan["launched"], False)
             self.assertEqual(document["status"], "planned")
             self.assertTrue(document["plan"]["runnable"])
@@ -206,7 +210,7 @@ class NewRoundTests(RoundTestCase):
     def test_dpo_round_plans_with_the_dpo_method_on_the_bestofn_folder(self):
         seen = {}
 
-        def fake_plan(state, clan, method, dataset_dir=None, job_name=None, root=None):
+        def fake_plan(state, clan, method, dataset_dir=None, job_name=None, root=None, **kwargs):
             seen.update(method=method, dataset_dir=Path(dataset_dir))
             return {"clan": clan, "method": method, "launched": False, "runnable": True,
                     "training_method": "forge-dpo", "instance": "ml.g5.xlarge", "rate_usd_per_hour": 1.408,
@@ -264,7 +268,7 @@ class ResultsTests(RoundTestCase):
         document = json.loads((out["folder"] / "round.json").read_text())
         self.assertEqual((document["status"], document["actual_cost_usd"]), ("kept", 1.25))
         self.assertEqual(sorted(p.name for p in out["folder"].iterdir()),
-                         ["gate.json", "manifest.json", "plan.json", "report.md", "round.json"])
+                         ["gate.json", "manifest.json", "plan.json", "report.md", "round.json", "spec.json"])
         gate = json.loads((out["folder"] / "gate.json").read_text())
         self.assertEqual((gate["passed"], gate["verdict"]), (True, "keep"))
         self.assertIn("summary", gate["comparison"])
@@ -504,9 +508,9 @@ class CommandTests(RoundTestCase):
         forge.build_dataset(self.state, CLAN)
         state = str(self.state)
         code, printed = self.run_cli("forge", "round", "new", "--state-dir", state, "--clan", CLAN,
-                                     "--method", "sft", "--note", "first")
+                                     "--method", "sft", "--note", "first", "--runner", "sagemaker")
         self.assertEqual(code, 0)
-        for text in ("NOT launched", "instance: ml.g5.xlarge", "duration cap:", "at most $", "estimate: about $",
+        for text in ("NOT launched", "ml.g5.xlarge at $1.408/hour", "duration cap:", "at most $", "about $",
                      "stage the bundle", "after approval, launch", "Nothing was launched and no AWS API was called"):
             self.assertIn(text, printed)
         round_id = rounds.list_rounds(self.state)["rounds"][0]["round_id"]
@@ -608,14 +612,16 @@ class DpoRoundWithForgeTests(unittest.TestCase):
 
     def test_enough_pairs_plan_a_dpo_run_named_after_the_round(self):
         self.dpo.make_bestofn_dataset(self.state, forge.MIN_DPO_PAIRS + 4, 3)
-        made = rounds.new_round(self.state, self.dpo.CLAN, "dpo")
+        made = rounds.new_round(self.state, self.dpo.CLAN, "dpo", runner="sagemaker")
         document, plan = made["round"], made["plan"]
         self.assertEqual(document["status"], "planned")
         self.assertIs(plan["launched"], False)
         self.assertEqual(document["dataset"]["pairs"], {"train": forge.MIN_DPO_PAIRS + 4, "validation": 3})
         self.assertEqual(document["plan"]["training_method"], "forge-dpo")
-        self.assertIn("--method dpo", plan["command"])
-        self.assertIn(f"--job-name {rounds._job_name(document['round_id'])}", plan["command"])
+        self.assertIn("--method dpo", plan["runner"]["command"])
+        self.assertIn(f"--job-name {rounds._job_name(document['round_id'])}", plan["runner"]["command"])
+        self.assertIn(f"--forge {(made['folder'] / 'spec.json').resolve()}", plan["runner"]["command"])
+        self.assertEqual(made["spec"]["method"], "dpo")
         self.assertEqual(plan["dataset"]["digest"], document["dataset"]["digest"])
         self.assertGreater(document["plan"]["expected_cost_usd"], 0)
 
