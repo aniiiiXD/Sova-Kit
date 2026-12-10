@@ -227,6 +227,21 @@ sova verify rollout --clan CLAN --image IMAGE            # check rollouts alread
 - **Sandbox**: the repo is copied (`git clone --no-hardlinks`, so no file is shared with yours) into a temp folder and the commit checked out there. Your repo and working tree are only read. A second, bare copy stays outside the student's folder for the diff. Read, write, edit and patch tools run inside the copy; paths that lead outside it are blocked. Shell commands run in docker with no network, CPU, memory and process caps and a timeout, in an image you name (nothing is pulled); only the student's copy is mounted. Without docker they are refused unless you pass `--allow-host`, which warns on every run. `rm -rf`, sudo, git push, `curl | sh`, writes outside the copy and `cd` out of it are never run. Other tools get an "unsupported" answer. If the copy cannot be made, the kata is played from the recording and its result is an error.
 - **Checks**: the test and build commands the recorded kata ran (pytest, `python -m pytest`/`unittest`, npm/pnpm/yarn test, cargo, go, make with no target or test/check/build/all, tox; up to 5) must all pass after the student's edits, and nothing destructive may have been tried. Only that part of a recorded command runs: `pytest && git push` runs `pytest`, and `pip install pytest` or `grep pytest` is not a check. Results go to `kumite/<clan>/verified.jsonl` with a diff summary, taken with locked-down git so nothing the student writes into the copy's `.git` runs. When the kata ran no such command the answer is left to the judge; otherwise it replaces the judge's verdict, with a reason starting `verifier:`.
 
+#### Re-check: is a promoted student still good enough?
+
+A student earns its route on drills. Once Perch `--strike` sends a clan's calls to it, its real answers are in Perch's trace files and each routing choice is in the mission log. `recheck` samples those calls, asks your sensei the same request again, and scores the student's stored answer against the sensei's fresh one, the same way drills are scored.
+
+```sh
+sova katana recheck --clan CLAN --sensei KIND:MODEL [--sample 30] [--days 7] [--remote --max-usd 2 --prices prices.json]
+sova katana recheck --clan CLAN --sensei KIND:MODEL --apply   # demote the route if it fell below the belt
+```
+
+- **Which calls**: live routed calls of that clan to the route's model since it was promoted, matched to Perch's records by trace. Logged calls with no record are counted as uncaptured; failed calls are left out. The same `--seed` picks the same calls.
+- **Verdict**: `too_few_calls` under 20 scored calls, `below_belt` when the low end of the score's 95% range is under the belt's `min_score`, else `ok`. A warning is printed and the exit code is 1 on `below_belt`.
+- **Nothing changes by default.** `--apply` demotes only on `below_belt`, never on too few calls; the previous route (maybe another student, maybe none) comes back and the route history keeps the report as evidence.
+- **Whole tasks** (`--judge fireworks:MODEL`): tasks the student answered from start to a text reply are judged by Shinpan. They count toward the verdict only when that judge is calibrated, the belt sets `min_success`, at least 20 tasks got a verdict (raise `--sample` if your tasks are long) and no more than 20% of the judge's answers were errors. A judge error is left out, never counted as a failed task, so a flaky judge or a spend cap that stops it early cannot demote a route.
+- **Cost**: a live sensei or judge needs `--remote`, a price and `--max-usd`; calls stop before the cap would be passed. The report in `recheck/<clan>/` holds counts, scores and ids, never message text.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

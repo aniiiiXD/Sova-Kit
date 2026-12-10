@@ -164,10 +164,15 @@ def route_accept(routes_path, results_path, bar: dict, candidate: str = None, no
     return copy.deepcopy(entry)
 
 
-def rollback(routes_path, category: str, now: str = None) -> dict | None:
+def rollback(routes_path, category: str, now: str = None, evidence: dict = None,
+             action: str = "rollback") -> dict | None:
     """Put back the route a category had before its current one; remove the route when there was none.
 
-    Returns the restored entry, or None when the category now uses the model the client asked for."""
+    `evidence` (what showed the route should go, e.g. a live re-check report) and `action` (e.g.
+    "demote") are kept in the history line. Returns the restored entry, or None when the category now
+    uses the model the client asked for."""
+    require(isinstance(action, str) and action, "action must be a non-empty string")
+    require(evidence is None or isinstance(evidence, dict), "evidence must be an object")
     routes = load_routes(routes_path)
     current = routes["routes"].get(category)
     require(isinstance(current, dict), f"there is no route for {category!r} to roll back")
@@ -176,8 +181,11 @@ def rollback(routes_path, category: str, now: str = None) -> dict | None:
         del routes["routes"][category]
     else:
         routes["routes"][category] = restored
-    routes["history"].append({"time": now or utc_now_iso(), "action": "rollback", "category": category,
-                              "model": restored.get("model") if restored else None})
+    line = {"time": now or utc_now_iso(), "action": action, "category": category,
+            "model": restored.get("model") if restored else None, "removed": current.get("model")}
+    if evidence is not None:
+        line["evidence"] = copy.deepcopy(evidence)
+    routes["history"].append(line)
     save_routes(routes, routes_path)
     return copy.deepcopy(restored)
 
