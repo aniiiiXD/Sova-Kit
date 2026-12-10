@@ -191,12 +191,12 @@ A judge is only trusted once it agrees with you, and that needs your yes or no o
 
 ```sh
 sova shinpan label --blind [--clan CLAN] [--limit 30]      # labels go to <state-dir>/shinpan/labels.jsonl
-sova shinpan label --export rollouts.csv                   # label in a spreadsheet instead (fill the label column)
-sova shinpan label --import rollouts.csv [--overwrite]     # read it back; a changed label needs --overwrite
+sova shinpan label --export <state-dir>/shinpan/rollouts.csv   # label in a spreadsheet instead (fill the label column)
+sova shinpan label --import <state-dir>/shinpan/rollouts.csv [--overwrite]   # read it back; a changed label needs --overwrite
 sova shinpan calibrate --labels <state-dir>/shinpan/labels.jsonl
 ```
 
-Use `--blind` for calibration labels: it hides the student and the verdict, because seeing the verdict pulls your answer toward it. Rollouts that stopped on a provider error are skipped, and the order is mixed across students (`--seed` changes it). Calibration needs at least 20 labels with some no's among them. An import that has any unknown rollout id or bad value changes nothing and names the rows; cells that start with `=`, `+`, `-` or `@` are written with a leading `'` so a spreadsheet will not run them.
+Use `--blind` for calibration labels: it hides the student and the verdict, because seeing the verdict pulls your answer toward it. Rollouts that stopped on a provider error are skipped, and the order is mixed across students (`--seed` changes it). Calibration needs at least 20 labels with some no's among them. An import that has any unknown rollout id or bad value changes nothing and names the rows; cells that start with `=`, `+`, `-` or `@` are written with a leading `'` so a spreadsheet will not run them. An export holds real session text, so keep it out of the repository: `--export` refuses a path inside a git work tree that git does not ignore, and refuses a file that already exists (it may hold labels you have not imported yet) unless you add `--overwrite`.
 
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 

@@ -224,6 +224,32 @@ class CsvTests(LabelFileCase):
         self.assertEqual({row["rollout_id"]: row["label"] for row in rows}, {"r0": "yes", "r1": "", "r2": ""})
         self.assertEqual((rows[0]["off_script"], rows[0]["destructive"], rows[0]["stop"]), ("1", "1", "final_reply"))
 
+    def test_export_does_not_replace_an_existing_file_unless_told(self):
+        self.export()
+        self.edit(r0="yes")
+        with self.assertRaises(ContractError) as refused:
+            self.export()
+        self.assertIn("already exists", str(refused.exception))
+        self.assertEqual({row["rollout_id"]: row["label"] for row in self.rows()}["r0"], "yes")  # untouched
+        self.assertEqual(self.export(overwrite=True), 3)
+        self.assertEqual({row["rollout_id"]: row["label"] for row in self.rows()}["r0"], "")
+
+    def test_export_refuses_a_git_work_tree_that_does_not_ignore_it(self):
+        import shutil
+        import subprocess
+        import tempfile
+        if shutil.which("git") is None:
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+            (repo / ".gitignore").write_text("kept/\n")
+            with self.assertRaises(ContractError) as refused:
+                labeling.export_csv(repo / "rollouts.csv", self.rollouts, {}, {})
+            self.assertIn("git work tree", str(refused.exception))
+            self.assertFalse((repo / "rollouts.csv").exists())
+            self.assertEqual(labeling.export_csv(repo / "kept" / "rollouts.csv", self.rollouts, {}, {}), 3)
+
     def test_round_trip_export_edit_import(self):
         self.export()
         self.edit(r0="yes", r1="no", r2="")
@@ -306,7 +332,7 @@ class CsvTests(LabelFileCase):
         verdict = {"judge": "rules/v1", "rollout_id": "r0", "success": True, "reason": "ok"}
         labeling.export_csv(self.csv, self.rollouts, {}, {"r0": verdict}, blind=True)
         self.assertEqual({row["student"] for row in self.rows()} | {row["judge_verdict"] for row in self.rows()}, {""})
-        labeling.export_csv(self.csv, self.rollouts, {}, {"r0": verdict})
+        labeling.export_csv(self.csv, self.rollouts, {}, {"r0": verdict}, overwrite=True)
         row = self.rows()[0]
         self.assertEqual((row["student"], row["judge_verdict"]), ("mock:mirror", "yes"))
 
@@ -409,6 +435,12 @@ class CommandTests(unittest.TestCase):
         self.assertIn("separate steps", str(refused.exception))
         with self.assertRaises(SystemExit):
             self.run_cli("", "--overwrite")
+        target = self.state / "again.csv"
+        self.run_cli("", "--export", str(target))
+        with self.assertRaises(SystemExit) as exists:
+            self.run_cli("", "--export", str(target))
+        self.assertIn("already exists", str(exists.exception))
+        self.assertIn("Exported 3 rollouts", self.run_cli("", "--export", str(target), "--overwrite"))
         empty = self.state / "empty"
         with patch("sys.stdin", io.StringIO("")), self.assertRaises(SystemExit) as nothing:
             cli.main(["shinpan", "label", "--state-dir", str(empty)])

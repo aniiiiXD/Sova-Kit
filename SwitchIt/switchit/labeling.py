@@ -9,7 +9,9 @@ The judge's verdict, if you want to see it, is only read from the stored verdict
 never runs or contacts a judge or a student. Use `--blind` for calibration labels: seeing the verdict
 anchors your answer.
 
-`--export` writes the same rollouts to a CSV to label in a spreadsheet; `--import` reads it back.
+`--export` writes the same rollouts to a CSV to label in a spreadsheet; `--import` reads it back. An export
+holds real session text, so it refuses a path git would pick up and a file that already exists (unless
+`--overwrite`), which may hold labels not yet imported.
 """
 
 from __future__ import annotations
@@ -283,8 +285,32 @@ def export_rows(rollouts: list, labels: dict, verdicts: dict, blind: bool = Fals
     return rows
 
 
-def export_csv(path, rollouts: list, labels: dict, verdicts: dict, blind: bool = False) -> int:
+def _unignored_in_git_tree(path: Path) -> bool:
+    """True when `path` would land inside a git work tree and git would not ignore it there."""
+    import subprocess
+    folder = path.resolve().parent
+    for parent in (folder, *folder.parents):
+        if (parent / ".git").exists():
+            try:
+                ignored = subprocess.run(["git", "-C", str(parent), "check-ignore", "-q", "--", str(path.resolve())],
+                                         capture_output=True, timeout=10).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return True
+            return not ignored
+    return False
+
+
+def export_csv(path, rollouts: list, labels: dict, verdicts: dict, blind: bool = False,
+               overwrite: bool = False) -> int:
+    """Write the rollouts to a CSV. They hold real session text, so it refuses a path that git would pick
+    up, and (without `overwrite`) a path that already exists, which may hold labels not yet imported."""
     path = Path(path)
+    require(not _unignored_in_git_tree(path),
+            f"{path} is inside a git work tree and not ignored; the export holds real session text. "
+            f"Write it outside the repository, e.g. under <state-dir>/shinpan/.")
+    require(overwrite or not path.exists(),
+            f"{path} already exists and may hold labels you have not imported. Import it first "
+            f"('sova shinpan label --import {path}'), pick another name, or add --overwrite to replace it.")
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = export_rows(rollouts, labels, verdicts, blind)
     with path.open("w", encoding="utf-8", newline="") as stream:
@@ -381,7 +407,7 @@ def _gather(args, state: Path):
 def cmd_shinpan_label(args) -> int:
     """Label stored rollouts yes or no, or export them to CSV and import the edited CSV."""
     require(not (args.export and args.import_csv), "--export and --import are separate steps; give one.")
-    require(not args.overwrite or args.import_csv, "--overwrite goes with --import.")
+    require(not args.overwrite or args.import_csv or args.export, "--overwrite goes with --import or --export.")
     require(args.limit is None or args.limit > 0, "--limit must be a positive number.")
     state = _state(args)
     labels_path = Path(args.labels) if args.labels else state / "shinpan" / LABELS_NAME
@@ -389,7 +415,8 @@ def cmd_shinpan_label(args) -> int:
     if not rollouts:
         sys.exit("No stored rollouts to label. Run 'kumite' first (rollouts that stopped on a provider error are skipped).")
     if args.export:
-        count = export_csv(args.export, rollouts[:args.limit], read_existing(labels_path), verdicts, args.blind)
+        count = export_csv(args.export, rollouts[:args.limit], read_existing(labels_path), verdicts, args.blind,
+                           overwrite=args.overwrite)
         print(f"Exported {count} rollouts to {args.export}. Fill the label column with yes or no, "
               f"then run 'sova shinpan label --import {args.export}'.")
         return 0
@@ -430,5 +457,6 @@ def register(subparsers, add_state_args) -> None:
     sub.add_argument("--export", metavar="CSV", help="Write the rollouts (with any labels) to a CSV and stop")
     sub.add_argument("--import", dest="import_csv", metavar="CSV", help="Read labels from an edited CSV and stop")
     sub.add_argument("--overwrite", action="store_true",
-                     help="With --import: let the CSV change a label you already gave")
+                     help="With --import: let the CSV change a label you already gave. "
+                          "With --export: replace a CSV that already exists")
     sub.set_defaults(func=cmd_shinpan_label)
