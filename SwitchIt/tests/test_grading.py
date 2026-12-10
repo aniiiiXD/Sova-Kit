@@ -9,7 +9,8 @@ import tempfile
 import unittest
 
 from switchit import cli, grading, storage
-from switchit.trajectories import build_trajectories
+from switchit import trajectories as trajectories_module
+from switchit.trajectories import build_trajectories, segregate
 
 
 class MetricTests(unittest.TestCase):
@@ -151,12 +152,66 @@ class SplitLeakTests(unittest.TestCase):
         found = grading.split_leaks(trajectories)
         self.assertEqual((found["near_duplicate_pairs"], found["near_duplicate_pairs_across"]), (3, 2))
 
+    def test_grading_uses_the_split_detector(self):
+        self.assertIs(grading.near_duplicate_pairs, trajectories_module.near_duplicate_pairs)
+        self.assertEqual(grading.NEAR_DUPLICATE, trajectories_module.NEAR_DUPLICATE)
+        self.assertEqual(grading.NEAR_DUPLICATE, 0.8)
+
     def test_digest_leakage(self):
         train = [grading.digest("Fix the   parser"), grading.digest("Write docs")]
         evaluation = [grading.digest("fix the parser"), grading.digest("Deploy it")]
         self.assertEqual(grading.digest_leakage(train, evaluation)["shared"], 1)  # case and spacing do not hide a copy
         self.assertEqual(grading.digest_leakage(train, [grading.digest("Other")])["shared"], 0)
         self.assertEqual(grading.digest({"a": 1, "b": 2}), grading.digest({"b": 2, "a": 1}))
+
+
+class NearDuplicateSplitTests(unittest.TestCase):
+    """The split on planted corpora: every seed 0..11 at every size the grading tests use."""
+
+    SIZES = (6, 8, 10, 12, 16, 22, 30)
+
+    def test_planted_near_retries_never_cross_the_split(self):
+        below_rule = []
+        for per_kind in self.SIZES:
+            for seed in range(12):
+                corpus = grading.planted_corpus(seed, per_kind)
+                built = build_trajectories(storage.build_store(corpus["calls"]))
+                result = segregate(built, holdout_fraction=0.2, seed=f"planted-{seed}", categories=corpus["truth"])
+                usable = result["usable"]
+                leaks = grading.split_leaks(usable)
+                where = (per_kind, seed)
+                self.assertEqual((leaks["session_id"], leaks["split_group"], leaks["first_request"]), (0, 0, 0), where)
+                self.assertEqual(leaks["near_duplicate_pairs_across"], 0, where)
+                planted = corpus["retry_pairs"]["near"]
+                if planted:
+                    self.assertGreater(leaks["near_duplicate_pairs"], 0, where)
+                group = {t["trajectory_id"]: t["split_group"] for t in usable}
+                tokens = {t["trajectory_id"]: grading.opening_tokens(t) for t in usable}
+                for a, b in planted + corpus["retry_pairs"]["exact"]:
+                    overlap = len(tokens[a] & tokens[b]) / len(tokens[a] | tokens[b])
+                    if (a, b) in planted and overlap < grading.NEAR_DUPLICATE:
+                        below_rule.append((where, round(overlap, 2), len(tokens[a])))
+                        continue
+                    self.assertEqual(group[a], group[b], (where, a, b))
+                summary = result["summary"]["near_duplicates"]
+                self.assertEqual(summary["pairs"], leaks["near_duplicate_pairs"], where)
+                self.assertGreaterEqual(summary["largest_group"], 2 if planted else 1, where)
+                held = result["summary"]["by_category"]
+                self.assertTrue(all(row["holdout"] > 0 and row["train"] > 0 for row in held.values()), where)
+        # A three-word request plus "Thanks." overlaps 3 of 4 words, under the rule: 4 of the 337 planted near
+        # retries over these 84 corpora. The methodology names this limit; nothing else may fall under it.
+        self.assertEqual([where for where, _, _ in below_rule], [(12, 3), (12, 9), (22, 2), (22, 4)])
+        self.assertTrue(all((overlap, words) == (0.75, 3) for _, overlap, words in below_rule))
+
+    def test_clans_planted_reports_no_near_duplicate_leak(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["grading", "clans", "--planted", "--seeds", "1", "--resamples", "1", "--json"])
+        self.assertEqual(code, 0)
+        split = json.loads(out.getvalue())["split"]
+        self.assertGreater(split["leaks"]["near_duplicate_pairs"], 0)
+        self.assertEqual(split["leaks"]["near_duplicate_pairs_across"], 0)
+        self.assertEqual(split["planted_retries_across"], {"exact": 0, "near": 0})
 
 
 class ClanRecoveryTests(unittest.TestCase):
@@ -213,9 +268,8 @@ class ClanRecoveryTests(unittest.TestCase):
             self.assertEqual(report["split"]["planted_retries_across"]["exact"], 0, seed)  # case and spacing retries stay together
 
     def test_near_duplicate_retries_are_found_and_reported(self):
-        # The split joins exact repeats (case, spacing). A retry with a changed ending is not joined, so it can
-        # land on the other side: the detector has to find the planted pairs and the report has to count the ones
-        # that crossed. This asserts the measurement, not that the split solves it (see the methodology).
+        # The split joins exact repeats (case, spacing) and, with the same detector grading counts with, retries
+        # whose opening shares at least 80% of its words. So the planted near retries are found and none crosses.
         corpus = grading.planted_corpus(0, 30)
         trajectories = build_trajectories(storage.build_store(corpus["calls"]))
         found = set(grading.near_duplicate_pairs(trajectories))
@@ -224,7 +278,9 @@ class ClanRecoveryTests(unittest.TestCase):
         self.assertTrue(planted <= {tuple(sorted(pair)) for pair in found})
         report = self.reports[0]["split"]
         self.assertEqual(report["planted_retries"]["near"], len(planted))
-        self.assertLessEqual(report["planted_retries_across"]["near"], len(planted))
+        for seed, each in self.reports.items():
+            self.assertEqual(each["split"]["planted_retries_across"]["near"], 0, seed)
+            self.assertEqual(each["split"]["leaks"]["near_duplicate_pairs_across"], 0, seed)
 
     def test_classifier_on_held_back_sessions(self):
         # The classifier is built from the train side only, so it inherits Roost's choice of k there. Near a

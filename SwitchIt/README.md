@@ -185,6 +185,10 @@ sova forge plan --clan CLAN --method sft         # exact command, machine, durat
 
 `forge plan --method sft` gives the command that stages the run through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`). It trains a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct on one `ml.g5.xlarge`, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. `distill` and `deepdream` plans say what they still need. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
 
+#### Near-duplicate retries stay on one side
+
+The split now also keeps together sessions whose opening requests share at least 80% of their words, so a retry with an added "Thanks." cannot be trained on and then graded on. Requests under three words are ignored. `trajectories/summary.json` reports how many near-duplicate pairs were found, how many groups they joined and the largest group. This changes the split of an existing store: run `trajectories`, then `shuriken`, then `forge dataset` again with the same seed. Details and limits: [docs/testing-methodology.md](docs/testing-methodology.md).
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

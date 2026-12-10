@@ -22,6 +22,7 @@ THEMES = {
 
 def trajectory(theme, index, agent="codex"):
     request, tool, argument = THEMES[theme]
+    request = f"{request} {theme}{index:02d}"  # a word of its own, or ten copies would be one near-duplicate ask
     return {
         "trajectory_id": f"{agent}:{theme}-{index:02d}", "agent": agent, "session_id": f"{theme}-{index:02d}",
         "first_request": f"{request} #{index}",
@@ -374,7 +375,7 @@ class CommandTests(unittest.TestCase):
         calls = []
         for theme, (request, tool, _argument) in THEMES.items():
             for index in range(10):
-                calls += logged(f"codex:{theme}-{index:02d}", f"{request} #{index}", tool)
+                calls += logged(f"codex:{theme}-{index:02d}", f"{request} {theme}{index:02d} #{index}", tool)
         with tempfile.TemporaryDirectory() as folder:
             storage.save_store(storage.build_store(calls), Path(folder) / "store.db")
             with contextlib.redirect_stdout(io.StringIO()) as printed:

@@ -9,6 +9,8 @@ both end up as the same steps, without repeats.
 The split keeps related work on one side. Traces of one session (a fork or a
 subagent shares its root's session) form one group, and so do sessions that
 open with the same request, so a retried task cannot be in train and holdout.
+Sessions whose opening requests share most of their words (`NEAR_DUPLICATE`, a
+retry with a changed ending) join one group too, by single linkage.
 Given categories (from Roost, the taxonomy found in the data), each category
 gives holdout its share of groups, so both sides hold the same mix of work.
 """
@@ -23,8 +25,13 @@ from pathlib import Path
 from switchit import roost, storage
 from switchit.contracts import fingerprint
 from switchit.hierarchy import agent_of
+from switchit.workflow_discovery import tokenize
 
-TRAJECTORIES_VERSION = 1
+TRAJECTORIES_VERSION = 2  # 2: near-duplicate opening requests share a group
+NEAR_DUPLICATE = 0.8  # token overlap (Jaccard) of opening requests above which two are the same ask
+NEAR_MIN_WORDS = 3  # shorter openings ("continue", "go on") say too little to join anything
+NEAR_RARE_WORDS = 3  # candidates come from each opening's rarest words ...
+NEAR_CANDIDATES = 300  # ... and at most this many openings per word
 SPLITS = ("train", "holdout")
 TOOL_CALL_MARKERS = ("tool-call", "custom-tool-call")
 SYNTHETIC_MODELS = ("<synthetic>",)
@@ -168,8 +175,59 @@ def unusable_reason(trajectory: dict):
     return None
 
 
-def _groups(trajectories: list) -> dict:
-    """Map each trajectory to its group: same session, or same opening request."""
+def opening_tokens(trajectory: dict) -> frozenset:
+    """The words of a trajectory's opening request; reads only `first_request`, so summaries without steps work."""
+    return frozenset(tokenize(trajectory.get("first_request") or ""))
+
+
+def _near_duplicate_sets(trajectories: list, threshold: float = NEAR_DUPLICATE) -> tuple:
+    """(members, links): the ids sharing each distinct opening (sorted, at least `NEAR_MIN_WORDS` words), and
+    the index pairs of openings that overlap by at least `threshold`.
+
+    Identical openings collapse to one representative before pairing, and everything is ordered by id,
+    so the answer does not depend on the order trajectories come in."""
+    by_words = defaultdict(list)
+    tokens = {t["trajectory_id"]: opening_tokens(t) for t in trajectories}
+    for tid in sorted(tokens):
+        if len(tokens[tid]) >= NEAR_MIN_WORDS:
+            by_words[tokens[tid]].append(tid)
+    openings = sorted(by_words, key=lambda words: by_words[words][0])
+    members = [by_words[words] for words in openings]
+    postings = defaultdict(list)
+    for index, words in enumerate(openings):
+        for word in words:
+            postings[word].append(index)
+    links, seen = set(), set()
+    for index, words in enumerate(openings):
+        rare = sorted(words, key=lambda w: (len(postings[w]), w))[:NEAR_RARE_WORDS]
+        for word in rare:
+            for other in postings[word][:NEAR_CANDIDATES]:
+                pair = (min(index, other), max(index, other))
+                if other == index or pair in seen:
+                    continue
+                seen.add(pair)
+                if len(words & openings[other]) / len(words | openings[other]) >= threshold:
+                    links.add(pair)
+    return members, sorted(links)
+
+
+def near_duplicate_pairs(trajectories: list, threshold: float = NEAR_DUPLICATE) -> list:
+    """Sorted pairs (a, b), a < b, of trajectories whose opening requests share at least `threshold` of their words.
+
+    Candidates come from each request's rarest words, at most `NEAR_CANDIDATES` per word, so a large store
+    costs far less than all pairs. Requests under `NEAR_MIN_WORDS` words are never paired."""
+    members, links = _near_duplicate_sets(trajectories, threshold)
+    pairs = set()
+    for ids in members:
+        pairs.update((a, b) for i, a in enumerate(ids) for b in ids[i + 1:])
+    for left, right in links:
+        pairs.update((min(a, b), max(a, b)) for a in members[left] for b in members[right])
+    return sorted(pairs)
+
+
+def _grouping(trajectories: list) -> tuple:
+    """Each trajectory's group (same session, same opening request, or a near-duplicate opening) and what the
+    near-duplicate rule changed: counts only."""
     parent = {}
 
     def find(node):
@@ -192,8 +250,29 @@ def _groups(trajectories: list) -> dict:
         opening = " ".join(trajectory["first_request"].casefold().split())
         if opening:
             union(node, ("request", fingerprint(opening)))
-    return {t["trajectory_id"]: fingerprint(list(find(("trajectory", t["trajectory_id"]))))[:16]
-            for t in trajectories}
+    before = {t["trajectory_id"]: find(("trajectory", t["trajectory_id"])) for t in trajectories}
+    members, links = _near_duplicate_sets(trajectories)
+    pairs = sum(len(ids) * (len(ids) - 1) // 2 for ids in members)
+    pairs += sum(len(members[left]) * len(members[right]) for left, right in links)
+    for ids in members:
+        for tid in ids[1:]:
+            union(("trajectory", ids[0]), ("trajectory", tid))
+    for left, right in links:
+        union(("trajectory", members[left][0]), ("trajectory", members[right][0]))
+    group_of = {t["trajectory_id"]: fingerprint(list(find(("trajectory", t["trajectory_id"]))))[:16]
+                for t in trajectories}
+    earlier = defaultdict(set)
+    for tid, group in group_of.items():
+        earlier[group].add(before[tid])
+    sizes = Counter(group_of.values())
+    near = {"pairs": pairs, "joined_groups": sum(len(found) > 1 for found in earlier.values()),
+            "largest_group": max(sizes.values(), default=0)}
+    return group_of, near
+
+
+def _groups(trajectories: list) -> dict:
+    """Map each trajectory to its group: same session, same opening request, or a near-duplicate opening."""
+    return _grouping(trajectories)[0]
 
 
 def _stratified_holdout(ranks: dict, category_of_group: dict, holdout_fraction: float) -> set:
@@ -228,7 +307,7 @@ def segregate(trajectories: list, holdout_fraction: float = 0.2, seed: str = "sw
                               "reason": reason})
         else:
             usable.append(trajectory)
-    group_of = _groups(usable)
+    group_of, near = _grouping(usable)
     ranks = {group: int(fingerprint([seed, group])[:12], 16) / 16 ** 12 for group in set(group_of.values())}
     if categories is not None:
         for trajectory in usable:
@@ -251,11 +330,12 @@ def segregate(trajectories: list, holdout_fraction: float = 0.2, seed: str = "sw
         trajectory["split_group"] = group
         trajectory["split"] = "holdout" if group in holdout else "train"
     check_separation(usable)
-    return {"usable": usable, "set_aside": set_aside, "summary": summarize(usable, set_aside, holdout_fraction, seed)}
+    return {"usable": usable, "set_aside": set_aside,
+            "summary": summarize(usable, set_aside, holdout_fraction, seed, near=near)}
 
 
 def check_separation(trajectories: list) -> None:
-    """Refuse a split where a group, a session or an opening request is on both sides."""
+    """Refuse a split where a group, a session, an opening request or a near-duplicate opening is on both sides."""
     for field in ("split_group", "session_id", "first_request"):
         sides = defaultdict(set)
         for trajectory in trajectories:
@@ -266,9 +346,17 @@ def check_separation(trajectories: list) -> None:
                 sides[value].add(trajectory["split"])
         if any(len(found) > 1 for found in sides.values()):
             raise ValueError(f"split leaks: one {field} is in both train and holdout")
+    side = {t["trajectory_id"]: t["split"] for t in trajectories}
+    members, links = _near_duplicate_sets(trajectories)
+    for ids in members:
+        if len({side[tid] for tid in ids}) > 1:
+            raise ValueError("split leaks: near-duplicate opening requests are in both train and holdout")
+    for left, right in links:
+        if side[members[left][0]] != side[members[right][0]]:
+            raise ValueError("split leaks: near-duplicate opening requests are in both train and holdout")
 
 
-def summarize(usable: list, set_aside: list, holdout_fraction: float, seed: str) -> dict:
+def summarize(usable: list, set_aside: list, holdout_fraction: float, seed: str, near: dict = None) -> dict:
     by_agent = defaultdict(lambda: {"train": 0, "holdout": 0, "set_aside": 0, "replies": 0})
     for trajectory in usable:
         by_agent[trajectory["agent"]][trajectory["split"]] += 1
@@ -282,6 +370,7 @@ def summarize(usable: list, set_aside: list, holdout_fraction: float, seed: str)
         "trajectories": {split: sum(t["split"] == split for t in usable) for split in SPLITS},
         "groups": {split: len({t["split_group"] for t in usable if t["split"] == split}) for split in SPLITS},
         "set_aside": dict(Counter(entry["reason"] for entry in set_aside)),
+        "near_duplicates": near if near is not None else _grouping(usable)[1],
         "by_agent": {agent: by_agent[agent] for agent in sorted(by_agent)},
         **({"by_category": _by_category(usable)} if any("category" in t for t in usable) else {}),
     }

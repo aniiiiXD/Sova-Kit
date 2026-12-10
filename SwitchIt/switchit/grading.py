@@ -30,12 +30,11 @@ import sys
 from switchit import roost, storage
 from switchit.contracts import fingerprint
 from switchit.normalization import make_call
-from switchit.trajectories import build_trajectories, build_trajectory, segregate, unusable_reason
-from switchit.workflow_discovery import tokenize
+from switchit.trajectories import (NEAR_DUPLICATE, build_trajectories, build_trajectory, near_duplicate_pairs,
+                                   opening_tokens, segregate, unusable_reason)
 
 GRADING_VERSION = 1
 MIN_HELD_BACK = 30  # fewer held-back requests than this say little about a classifier
-NEAR_DUPLICATE = 0.8  # token overlap (Jaccard) of opening requests above which two are the same ask
 
 # --- The planted corpus --------------------------------------------------------------------------
 
@@ -399,33 +398,8 @@ def check_against_key(trajectories: list, planted: dict) -> dict:
 
 # --- The split --------------------------------------------------------------------------------------
 
-def _opening_tokens(trajectory: dict) -> frozenset:
-    return frozenset(tokenize(trajectory.get("first_request") or ""))
-
-
-def near_duplicate_pairs(trajectories: list, threshold: float = NEAR_DUPLICATE) -> list:
-    """Pairs of trajectories whose opening requests share at least `threshold` of their words.
-
-    Candidates come from each request's rarest words, so a large store costs far less than all pairs."""
-    tokens = {t["trajectory_id"]: _opening_tokens(t) for t in trajectories}
-    postings = defaultdict(list)
-    for tid, words in tokens.items():
-        for word in words:
-            postings[word].append(tid)
-    pairs = set()
-    for tid, words in tokens.items():
-        if len(words) < 3:
-            continue
-        rare = sorted(words, key=lambda w: (len(postings[w]), w))[:3]
-        for word in rare:
-            for other in postings[word][:300]:
-                if other == tid or (other, tid) in pairs:
-                    continue
-                shared = len(words & tokens[other])
-                if shared / len(words | tokens[other]) >= threshold:
-                    pairs.add((tid, other))
-    return sorted(pairs)
-
+# The near-duplicate detector (`near_duplicate_pairs`, `opening_tokens`, `NEAR_DUPLICATE`) is imported from
+# trajectories, so the pairs counted here are the very pairs the split joins.
 
 def split_leaks(trajectories: list) -> dict:
     """What the train/holdout split shares across its two sides; counts only (see `segregate`)."""

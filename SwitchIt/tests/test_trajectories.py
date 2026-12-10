@@ -1,12 +1,15 @@
 """Trajectories: ordered steps from calls, and a train/holdout split that does not leak."""
+import copy
 import json
 from pathlib import Path
+import random
 import tempfile
 import unittest
 
-from switchit import cli, storage
+from switchit import cli, grading, storage
 from switchit.normalization import make_call
-from switchit.trajectories import build_trajectories, check_separation, segregate, split_store_file
+from switchit.trajectories import (NEAR_DUPLICATE, build_trajectories, check_separation, near_duplicate_pairs,
+                                   opening_tokens, segregate, split_store_file)
 
 
 def agent_call(trace, index, model, request=None, response=None, session=None, usage=None):
@@ -147,6 +150,116 @@ class SplitTests(unittest.TestCase):
     def test_bad_fraction_is_refused(self):
         with self.assertRaises(ValueError):
             segregate([], holdout_fraction=1)
+
+
+def summary(name, request, session=None):
+    """A trajectory without steps, as `split_store_file` decides the split on."""
+    return {"trajectory_id": name, "agent": "codex", "session_id": session or name, "first_request": request,
+            "counts": {"user_turns": 1, "replies": 1}}
+
+
+TOPICS = ("parser", "readme", "deploy", "schema", "button", "cluster", "fixture", "tutorial", "rollback", "index",
+          "modal", "pipeline", "changelog", "pandas", "sidebar", "release", "column", "coverage", "staging", "layout")
+
+
+class NearDuplicateTests(unittest.TestCase):
+    BASE = "Debug the flaky parser fixture traceback in the module"
+
+    def test_detector_pairs_are_sorted_and_cover_identical_wordings(self):
+        rows = [summary("d", self.BASE + " Thanks."), summary("c", "Write the readme overview"),
+                summary("b", self.BASE + " Thanks!"), summary("a", self.BASE)]
+        self.assertEqual(near_duplicate_pairs(rows), [("a", "b"), ("a", "d"), ("b", "d")])
+        self.assertEqual(near_duplicate_pairs(list(reversed(rows))), [("a", "b"), ("a", "d"), ("b", "d")])
+        self.assertEqual(opening_tokens({"first_request": None}), frozenset())
+
+    def test_near_retries_share_a_group_and_the_summary_counts_them(self):
+        rows = [summary("a", self.BASE), summary("b", self.BASE + " Thanks."), summary("c", "Write the readme overview"),
+                summary("e", "Deploy the staging cluster with terraform")]
+        result = segregate(rows, holdout_fraction=0.5)
+        group = {t["trajectory_id"]: t["split_group"] for t in result["usable"]}
+        self.assertEqual(group["a"], group["b"])
+        self.assertEqual(len(set(group.values())), 3)
+        self.assertEqual(result["summary"]["near_duplicates"], {"pairs": 1, "joined_groups": 1, "largest_group": 2})
+        self.assertEqual(result["summary"]["trajectories_version"], 2)
+        self.assertNotIn("steps", result["usable"][0])  # summaries without steps are enough
+
+    def test_single_linkage_chains_and_reports_the_largest_group(self):
+        words = "alpha bravo charlie delta foxtrot hotel india juliet kilo"
+        rows = [summary("a", f"{words} lima"), summary("b", f"{words} lima mike"), summary("c", f"{words} mike oscar")]
+        rows += [summary(f"z{i}", f"Write the {topic} section again") for i, topic in enumerate(TOPICS[:6])]
+        self.assertEqual(near_duplicate_pairs(rows), [("a", "b"), ("b", "c")])  # a and c overlap 9 of 12 only
+        result = segregate(rows, holdout_fraction=0.3)
+        group = {t["trajectory_id"]: t["split_group"] for t in result["usable"]}
+        self.assertEqual(group["a"], group["c"])
+        self.assertEqual(result["summary"]["near_duplicates"], {"pairs": 2, "joined_groups": 1, "largest_group": 3})
+        self.assertEqual(result["summary"]["groups"]["holdout"] + result["summary"]["groups"]["train"], 7)
+        self.assertGreater(result["summary"]["trajectories"]["holdout"], 0)
+        self.assertGreater(result["summary"]["trajectories"]["train"], 0)
+
+    def test_requests_under_three_words_are_not_joined(self):
+        rows = [summary("a", "Fix parser"), summary("b", "Please fix parser"), summary("c", "fix parser now")]
+        self.assertEqual(near_duplicate_pairs(rows), [])
+        result = segregate(rows, holdout_fraction=0.5)
+        self.assertEqual(len({t["split_group"] for t in result["usable"]}), 3)
+        self.assertEqual(result["summary"]["near_duplicates"]["pairs"], 0)
+
+    def test_exact_duplicates_and_sessions_still_join_without_near_words(self):
+        rows = [summary("a", "Ship it", session="s"), summary("b", "Something else", session="s"),
+                summary("c", "ship   IT"), summary("d", "Go")]
+        result = segregate(rows, holdout_fraction=0.5)
+        group = {t["trajectory_id"]: t["split_group"] for t in result["usable"]}
+        self.assertEqual(group["a"], group["b"])
+        self.assertEqual(group["a"], group["c"])
+        self.assertNotEqual(group["a"], group["d"])
+        self.assertEqual(result["summary"]["near_duplicates"], {"pairs": 0, "joined_groups": 0, "largest_group": 3})
+
+    def test_a_near_pair_across_the_sides_is_refused(self):
+        rows = [dict(summary("a", self.BASE), split="train", split_group="g1"),
+                dict(summary("b", self.BASE + " Thanks."), split="holdout", split_group="g2")]
+        with self.assertRaisesRegex(ValueError, "near-duplicate"):
+            check_separation(rows)
+        rows[1]["split"] = "train"
+        check_separation(rows)
+        identical = [dict(summary("a", self.BASE + " Thanks."), split="train", split_group="g1"),
+                     dict(summary("b", self.BASE + " thanks!"), split="holdout", split_group="g2")]
+        with self.assertRaisesRegex(ValueError, "near-duplicate"):
+            check_separation(identical)
+
+    def test_shuffled_input_gives_the_same_split_and_groups(self):
+        corpus = grading.planted_corpus(3, 16)
+        built = build_trajectories(storage.build_store(corpus["calls"]))
+        rows = [{k: v for k, v in t.items() if k != "steps"} for t in built]
+        expected = segregate(copy.deepcopy(rows), holdout_fraction=0.2, seed="same", categories=corpus["truth"])
+        decided = {t["trajectory_id"]: (t["split"], t["split_group"]) for t in expected["usable"]}
+        self.assertGreater(expected["summary"]["near_duplicates"]["pairs"], 0)
+        for order in range(3):
+            shuffled = copy.deepcopy(rows)
+            random.Random(order).shuffle(shuffled)
+            self.assertEqual(near_duplicate_pairs(shuffled), near_duplicate_pairs(rows))
+            again = segregate(shuffled, holdout_fraction=0.2, seed="same", categories=corpus["truth"])
+            self.assertEqual({t["trajectory_id"]: (t["split"], t["split_group"]) for t in again["usable"]}, decided)
+            self.assertEqual(again["summary"], expected["summary"])
+
+    def test_stratified_split_still_gives_each_category_its_share(self):
+        rows, categories = [], {}
+        for theme, verb in (("tests", "Debug"), ("docs", "Rewrite"), ("deploy", "Promote")):
+            for index, topic in enumerate(TOPICS[:10]):
+                name = f"{theme}-{index:02d}"
+                rows.append(summary(name, f"{verb} the {theme} {topic} work"))
+                categories[name] = theme
+            rows.append(summary(f"{theme}-retry", f"{verb} the {theme} {TOPICS[0]} work today"))
+            categories[f"{theme}-retry"] = theme
+        result = segregate(rows, holdout_fraction=0.2, categories=categories)
+        self.assertEqual(result["summary"]["near_duplicates"]["joined_groups"], 3)
+        group = {t["trajectory_id"]: (t["split_group"], t["split"]) for t in result["usable"]}
+        for theme in ("tests", "docs", "deploy"):
+            self.assertEqual(group[f"{theme}-00"], group[f"{theme}-retry"])
+            held = {g for name, (g, side) in group.items() if name.startswith(theme) and side == "holdout"}
+            self.assertEqual(len(held), 2, theme)  # 20% of the theme's 10 groups, counted in groups
+        check_separation(result["usable"])
+
+    def test_threshold_is_the_documented_one(self):
+        self.assertEqual(NEAR_DUPLICATE, 0.8)
 
 
 class CommandTests(unittest.TestCase):

@@ -37,7 +37,7 @@ def agent_call(trace, index, model, request=None, response=None, usage=None):
 def session(theme, index):
     """A user turn, a model step with a tool call, the tool's result and a final reply."""
     request, tool, arguments = THEMES[theme]
-    trace, text = f"codex:{theme}-{index:02d}", f"{request} #{index}"
+    trace, text = f"codex:{theme}-{index:02d}", f"{request} {theme}{index:02d} #{index}"
     return [
         agent_call(trace, 0, "user-turn", {"messages": [{"role": "user", "content": text}]}),
         agent_call(trace, 1, "big-model", {"messages": [{"role": "user", "content": text}]},
