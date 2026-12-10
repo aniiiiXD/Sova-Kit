@@ -131,6 +131,19 @@ A student earns its belt only when the low end of its score (a 95% range, not th
 
 Nothing routes by itself: it takes a belt you approved, a duel that passed it and an explicit `katana promote`. Perch changes models only with `--strike`, and only within the provider the call arrived on.
 
+#### Forge: raise your own disciple
+
+When no cheaper API model earns a clan's belt, you can train your own: a **disciple**, a small open model with a LoRA adapter trained on that clan's train kata.
+
+```sh
+sova forge dataset --clan CLAN --finished-only   # chat examples from the clan's train kata, checked against the sealed kata
+sova forge plan --clan CLAN --method sft         # exact command, machine, duration cap and cost; launches nothing
+```
+
+`forge dataset` keeps whole conversations, with tool calls and results, in the same shape as a drill. It marks the assistant turns to learn, learns each repeated decision once, cuts examples to `--max-tokens`, and keeps whole sessions apart for validation. It writes nothing if any example shares a session, an opening request or a decision point with the sealed kata or the clan's shuriken drills. The manifest records a digest of every source kata.
+
+`forge plan --method sft` gives the command that stages the run through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`). It trains a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct on one `ml.g5.xlarge`, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. `distill` and `deepdream` plans say what they still need. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

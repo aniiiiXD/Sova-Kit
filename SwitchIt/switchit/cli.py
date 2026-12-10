@@ -787,6 +787,7 @@ def _register_switchup_v1(subparsers, add_state_args) -> None:
     _register_talon_and_bar(subparsers, add_state_args)
     _register_fledge(subparsers, add_state_args)
     _register_glide(subparsers, add_state_args)
+    __import__("switchit.forge", fromlist=["register"]).register(subparsers, add_state_args)  # Forge
 
 
 def build_parser() -> argparse.ArgumentParser:

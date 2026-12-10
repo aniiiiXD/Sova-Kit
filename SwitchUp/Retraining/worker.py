@@ -245,6 +245,9 @@ def verify_inputs(config, source):
 
 def run(model, tokenizer, config, source, output):
     """Train the adapter, replay it against the cycle-start weights and write the artifacts."""
+    if config.get('training_method') == 'forge-sft':
+        from forge_sft import run as forge
+        return forge(model, tokenizer, config, source, output, sys.modules[__name__])
     output.mkdir(parents=True, exist_ok=True)
     adapters = install_adapters(model, config['rank'], config['alpha'])
     frozen_versions = {name: p._version for name, p in model.named_parameters() if not p.requires_grad}

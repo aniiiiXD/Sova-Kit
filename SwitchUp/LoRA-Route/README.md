@@ -24,6 +24,10 @@ Daydream before asking for compute. A Daydream is a laptop rehearsal of Deep Dre
 
 Deep Dream outputs also include `practice.json`, which links each generated scenario back to its evidence. The worker replays model steps and tool proposals through the same fixture-backed runner SwitchUp uses for instruction edits. The candidate must repair a baseline failure and pass every required check.
 
+## Forge: a disciple for one Dojo clan
+
+`prepare.py --forge DATASET_DIR` stages a dataset built by `sova forge dataset`. The dataset holds one clan's train kata, already checked against the sealed kata and the clan's shuriken drills. The worker dispatches to [forge_sft.py](../Retraining/forge_sft.py), which trains a rank-8 LoRA with loss on the assistant turns only. It then replays each drill greedily with the adapter off and on, and scores both with Shuriken's scorer. The adapter passes only when the low end of the 95% range of its per-case gain is above zero. The bundle refuses a dataset whose files or drills changed after it was built. The duration cap comes from the dataset size and is printed beforehand by `sova forge plan --method sft`. Options and costs: [retraining deep dive](../../SwitchIt/docs/retraining-deep-dive.md).
+
 ## Launch bundle
 
 From Sova-Kit, prepare a local bundle with `python3 SwitchUp/LoRA-Route/prepare.py`. Supply an existing Virginia profile, bucket, execution role ARN, and an unused SageMaker job name. `--prefix` defines the path inside the bucket. The bundle is written to `Sova-Kit-data/runs/sagemaker/<job-name>/` alongside the kit and includes the [retraining worker](../Retraining/worker.py). Set `SOVA_KIT_DATA_DIR` to use a different data root. The generated `training-job.json` pins the existing AWS image digest, model revision, and job limits. `launch.sh` stages the selected inputs and replay code, then submits one training job.
