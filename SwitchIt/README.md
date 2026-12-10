@@ -274,6 +274,22 @@ sova forge plan --clan CLAN --method dpo     # reads STATE/forge/CLAN/bestofn/da
 - **Cost is a guess.** The time is estimated as 3 times the pairs' tokens at the sft rate. The first run's report is the measurement.
 - **Not yet:** it starts from the base model, not from an sft adapter.
 
+#### Training rounds: plan, then keep or discard
+
+A round is one attempt to improve a clan's model. It keeps the dataset, the plan and the verdict together, so you can see later what each attempt cost and whether it helped. It never launches anything.
+
+```sh
+sova forge round new --clan CLAN --method sft          # or distill, bestofn, dpo; --after ROUND to follow another
+sova forge round results --round ID --replay replay.json    # or --base BASE.json --candidate CAND.json
+sova forge round list                                  # status, cost and difference per round, with totals
+```
+
+- **new** finds the clan's dataset for the method (`bestofn` trains on the winners, `dpo` on the pairs in the same folder), refuses one built by a different method, and prints the exact command, machine, duration cap, cost and the approval sentence. A plan that cannot run yet is kept as `blocked` with what it needs. Nothing is launched and no AWS call is made.
+- **results** runs the same paired comparison as `sova grading retrain` (bootstrap range, McNemar, regression set, leakage with `--train-digests`) and writes `gate.json` and a one-page `report.md`. Exit 0 means keep, 1 means discard. Give `--actual-cost-usd` to record what the run really cost. With `--replay`, drills the base already got right form the regression set, so a candidate that breaks one is discarded. A replay case passes on its score (`--pass-threshold`; a text reply is judged on how close it is to the recorded one, since any reply earns a base score), not on the worker's `same_action` flag, and when every case has a score the paired score difference must also stay above zero.
+- **list** shows every round with its status, examples, expected and actual cost and difference, and totals the data spend and costs.
+
+Everything is under `STATE/rounds/<id>/` (`round.json`, `manifest.json`, `plan.json`, `gate.json`, `report.md`), with an append-only `STATE/rounds/ledger.jsonl`. Ids look like `r003-<clan>-sft`.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
