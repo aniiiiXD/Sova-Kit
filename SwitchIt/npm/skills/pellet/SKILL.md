@@ -51,7 +51,7 @@ Then look for agents the table does not know:
 
 - List the folders directly under `~`, `~/.config`, `~/.local/share`, `~/.cache` and (on macOS) `~/Library/Application Support`. Agent folders usually carry the agent's name.
 - Inside a candidate, find large or many files with session-like names: `*.jsonl`, `*.db`, `*.sqlite`, `*.vscdb`, folders named `sessions`, `chats`, `history`, `conversations`, `tasks`.
-- An agent's docs or `--help` often name its data folder. Check them before guessing.
+- An agent's docs or its own `--help` often name its data folder. Check them before guessing.
 
 For each location, record the size, file count, and date range of the files (newest and oldest modification time).
 
@@ -82,16 +82,20 @@ Sessions that are running while you count (including your own) keep growing. Cou
 
 ### 3. Import with SwitchIt and compare
 
-Pass every location from step 1 with `--agent AGENT=PATH` (a session file or a folder; repeat the flag), all in one import so copies across folders and agents are dropped once. Use a scratch state folder, so the real workspace is not touched:
+Pass every location from step 1 to `switchit.api.import_sessions` in `agents` (a session file or a folder per agent), all in one call so copies across folders and agents are dropped once. Use a list of `"AGENT=PATH"` strings when one agent has several locations. Use a scratch state folder, so the real workspace is not touched:
 
-```bash
-python3 -m switchit import --state-dir <scratch>/state \
-  --agent codex=~/.codex/sessions \
-  --agent claude-code=~/.claude/projects \
-  --agent opencode=~/.local/share/opencode/opencode.db
+```python
+from switchit import api
+
+result = api.import_sessions(state_dir="<scratch>/state", agents=[
+    "codex=~/.codex/sessions",
+    "claude-code=~/.claude/projects",
+    "opencode=~/.local/share/opencode/opencode.db",
+])
+result["totals"], result["sources"], result["notes"]   # counts, each source read, skipped copies
 ```
 
-`switchit import --help` lists the agent names it can read. A wrong path or an unknown agent stops the import with an error, never silently. Each folder is expanded by `switchit/importers/layouts.py`, which knows only which files inside a folder are sessions. Codex alone can be gigabytes; give the import time.
+`switchit.importers.layouts.FOLDER_LAYOUTS` lists the agent names it can read. A wrong path or an unknown agent raises `api.ContractError`, never silently. The function prints nothing; what it skipped (a session stored twice, for example) is in `notes`. Each folder is expanded by `switchit/importers/layouts.py`, which knows only which files inside a folder are sessions. Codex alone can be gigabytes; give the import time.
 
 The result is `<scratch>/state/store.db`, a SQLite file. Its `calls` table has one row per call, with `trace_id` (prefixed by agent, such as `opencode:` or `codex:`), `agent`, and the whole call as JSON in `document`. Calls hold model replies and, beside them, entries that are not replies: `model` set to `user-turn`, `tool-result`, `tool-call` or `custom-tool-call`, and `<synthetic>` error placeholders. Leave those out of the count. Count replies and sessions per agent with SQL and put them next to your source counts:
 

@@ -2,14 +2,14 @@
 
 An installer for the **$switchit** companion agent skill. The skill guides trace discovery, workflow reconstruction, fixed-check evaluation, and reviewed workflow export.
 
-The installer only copies its bundled `SKILL.md`. It does not install Python, the SwitchIt engine, npm dependencies, or native agent integrations.
+The installer only copies its bundled `SKILL.md`. It does not install Python, the SwitchIt library, npm dependencies, or native agent integrations.
 
 ## Install
 
-Install or refresh the companion skill and its separately installed engine:
+Install or refresh the companion skill and the separately installed library:
 
 ```sh
-python3 -m pip install --upgrade "switchit-harness>=0.2.0"
+python3 -m pip install /path/to/SwitchIt
 npx switchit-skill@latest
 ```
 
@@ -24,18 +24,16 @@ The default destination is `~/.agents/skills/switchit`. `--dest DIRECTORY` insta
 
 After installing this package, use `switchit-skill` with the same arguments. Invoke `$switchit` in an agent that supports skills from the chosen location. The installer does not configure an agent's search paths.
 
-## Engine and launcher
+## The library
 
-The Python engine is installed separately, for example from a local checkout:
+The skill drives SwitchIt's Python library, `switchit.api`, which is installed separately, for example from a local checkout:
 
 ```sh
 python3 -m pip install /path/to/SwitchIt
-python3 -m switchit.cli run --demo
+python3 -c "from switchit import api; print(api.run_pipeline(demo=True, state_dir='/tmp/switchit-demo')['report']['html'])"
 ```
 
-The npm package named `switchit-harness` is a thin Node launcher for that Python engine. It preserves the `switchit` command name and supports explicit interpreter selection through `SWITCHIT_PYTHON`. It is different from this skill installer.
-
-The skill documents newer `workflow` commands. Their availability depends on the Python engine version, not this installer version. Verify `python3 -m switchit.cli --help` before use. Use engine 0.2.0 or later for the commands in this skill.
+SwitchIt has no command line; the skill tells the agent which `switchit.api` functions to call. The functions it names depend on the library version, not this installer version.
 
 ## Development
 
@@ -44,7 +42,7 @@ npm --prefix npm test
 npm --prefix npm pack --ignore-scripts
 ```
 
-The canonical source is `skills/switchit/SKILL.md` at the repository root. Its copies in this package and `harness-js/skills/` must match before distribution. Tests cover explicit destinations, repeat installs, error handling, and package contents.
+The canonical source is `skills/switchit/SKILL.md` at the repository root. Its copy in this package must match before distribution. Tests cover explicit destinations, repeat installs, error handling, and package contents.
 
 Repository: [aniiiiXD/SwitchIt](https://github.com/aniiiiXD/SwitchIt)
 
