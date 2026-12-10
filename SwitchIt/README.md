@@ -185,6 +185,21 @@ sova forge plan --clan CLAN --method sft         # exact command, machine, durat
 
 `forge plan --method sft` gives the command that stages the run through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`). It trains a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct on one `ml.g5.xlarge`, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. `distill` and `deepdream` plans say what they still need. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
 
+#### Re-check: is a promoted student still good enough?
+
+A student earns its route on drills. Once Perch `--strike` sends a clan's calls to it, its real answers are in Perch's trace files and each routing choice is in the mission log. `recheck` samples those calls, asks your sensei the same request again, and scores the student's stored answer against the sensei's fresh one, the same way drills are scored.
+
+```sh
+sova katana recheck --clan CLAN --sensei KIND:MODEL [--sample 30] [--days 7] [--remote --max-usd 2 --prices prices.json]
+sova katana recheck --clan CLAN --sensei KIND:MODEL --apply   # demote the route if it fell below the belt
+```
+
+- **Which calls**: live routed calls of that clan to the route's model since it was promoted, matched to Perch's records by trace. Logged calls with no record are counted as uncaptured; failed calls are left out. The same `--seed` picks the same calls.
+- **Verdict**: `too_few_calls` under 20 scored calls, `below_belt` when the low end of the score's 95% range is under the belt's `min_score`, else `ok`. A warning is printed and the exit code is 1 on `below_belt`.
+- **Nothing changes by default.** `--apply` demotes only on `below_belt`, never on too few calls; the previous route (maybe another student, maybe none) comes back and the route history keeps the report as evidence.
+- **Whole tasks** (`--judge fireworks:MODEL`): tasks the student answered from start to a text reply are judged by Shinpan. They count toward the verdict only when that judge is calibrated and the belt sets `min_success`.
+- **Cost**: a live sensei or judge needs `--remote`, a price and `--max-usd`; calls stop before the cap would be passed. The report in `recheck/<clan>/` holds counts, scores and ids, never message text.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

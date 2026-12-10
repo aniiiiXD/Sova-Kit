@@ -304,8 +304,11 @@ class StreamAssembler:
                     slot = self.calls.setdefault(call.get("index", 0), {"id": None, "name": "", "arguments": ""})
                     slot["id"] = slot["id"] or call.get("id")
                     function = call.get("function") or {}
+                    arguments = function.get("arguments") or ""
+                    if not isinstance(arguments, str):  # some hosted servers send the object, not its JSON text
+                        arguments = json.dumps(arguments, ensure_ascii=False)
                     slot["name"] += function.get("name") or ""
-                    slot["arguments"] += function.get("arguments") or ""
+                    slot["arguments"] += arguments
                 self.finish = choice.get("finish_reason") or self.finish
         elif self.kind == "messages":
             if kind == "message_start":
