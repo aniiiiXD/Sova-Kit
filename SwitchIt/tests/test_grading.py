@@ -171,7 +171,7 @@ class NearDuplicateSplitTests(unittest.TestCase):
     SIZES = (6, 8, 10, 12, 16, 22, 30)
 
     def test_planted_near_retries_never_cross_the_split(self):
-        below_rule = []
+        short_tails = []
         for per_kind in self.SIZES:
             for seed in range(12):
                 corpus = grading.planted_corpus(seed, per_kind)
@@ -188,20 +188,18 @@ class NearDuplicateSplitTests(unittest.TestCase):
                 group = {t["trajectory_id"]: t["split_group"] for t in usable}
                 tokens = {t["trajectory_id"]: grading.opening_tokens(t) for t in usable}
                 for a, b in planted + corpus["retry_pairs"]["exact"]:
-                    overlap = len(tokens[a] & tokens[b]) / len(tokens[a] | tokens[b])
-                    if (a, b) in planted and overlap < grading.NEAR_DUPLICATE:
-                        below_rule.append((where, round(overlap, 2), len(tokens[a])))
-                        continue
                     self.assertEqual(group[a], group[b], (where, a, b))
+                    overlap = len(tokens[a] & tokens[b]) / len(tokens[a] | tokens[b])
+                    if overlap < grading.NEAR_DUPLICATE:
+                        short_tails.append(where)
                 summary = result["summary"]["near_duplicates"]
                 self.assertEqual(summary["pairs"], leaks["near_duplicate_pairs"], where)
                 self.assertGreaterEqual(summary["largest_group"], 2 if planted else 1, where)
                 held = result["summary"]["by_category"]
                 self.assertTrue(all(row["holdout"] > 0 and row["train"] > 0 for row in held.values()), where)
-        # A three-word request plus "Thanks." overlaps 3 of 4 words, under the rule: 4 of the 337 planted near
-        # retries over these 84 corpora. The methodology names this limit; nothing else may fall under it.
-        self.assertEqual([where for where, _, _ in below_rule], [(12, 3), (12, 9), (22, 2), (22, 4)])
-        self.assertTrue(all((overlap, words) == (0.75, 3) for _, overlap, words in below_rule))
+        # A three-word request plus "Thanks." overlaps 3 of 4 words, under 0.8: the one-word-tail rule joins these.
+        # The corpora above hold four of them, so this test does cover that rule.
+        self.assertEqual(short_tails, [(12, 3), (12, 9), (22, 2), (22, 4)])
 
     def test_clans_planted_reports_no_near_duplicate_leak(self):
         out = io.StringIO()

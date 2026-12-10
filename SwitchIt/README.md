@@ -187,7 +187,7 @@ sova forge plan --clan CLAN --method sft         # exact command, machine, durat
 
 #### Near-duplicate retries stay on one side
 
-The split now also keeps together sessions whose opening requests share at least 80% of their words, so a retry with an added "Thanks." cannot be trained on and then graded on. Requests under three words are ignored. `trajectories/summary.json` reports how many near-duplicate pairs were found, how many groups they joined and the largest group. This changes the split of an existing store: run `trajectories`, then `shuriken`, then `forge dataset` again with the same seed. Details and limits: [docs/testing-methodology.md](docs/testing-methodology.md).
+The split now also keeps together sessions whose opening requests share at least 80% of their words, or where one is the other with one word added at the end, so a retry with an added "Thanks." cannot be trained on and then graded on. Requests under three words are ignored. Tagged context blocks, such as the `<environment_context>` Codex puts in its first message, are left out before comparing, as Roost leaves them out, so sessions in different folders are not mistaken for one ask. `trajectories/summary.json` reports how many near-duplicate pairs were found, how many groups they joined and the largest group. This changes the split of an existing store: run `trajectories`, then `shuriken`, then `forge dataset` again with the same seed. Details and limits: [docs/testing-methodology.md](docs/testing-methodology.md).
 
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 

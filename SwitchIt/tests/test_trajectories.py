@@ -258,6 +258,53 @@ class NearDuplicateTests(unittest.TestCase):
             self.assertEqual(len(held), 2, theme)  # 20% of the theme's 10 groups, counted in groups
         check_separation(result["usable"])
 
+    def test_short_request_plus_one_word_is_the_same_ask(self):
+        rows = [summary("a", "Fix flaky parser"), summary("b", "Fix flaky parser. Thanks."),
+                summary("c", "Fix flaky parser tests now"), summary("d", "Fix flaky lexer. Thanks."),
+                summary("e", "Fix flaky lexer parser"), summary("f", "Fix parser"), summary("g", "Fix parser. Thanks.")]
+        # a and b: 3 of 4 words (0.75), joined because b is a with one word at the end. c adds two words, d swaps
+        # one, e puts its extra word in the middle: none joins. f is under three words, so g (f plus a tail)
+        # is not joined to it either.
+        self.assertEqual(near_duplicate_pairs(rows), [("a", "b")])
+        result = segregate(rows, holdout_fraction=0.5)
+        group = {t["trajectory_id"]: t["split_group"] for t in result["usable"]}
+        self.assertEqual(group["a"], group["b"])
+        self.assertEqual(len(set(group.values())), 6)
+        with self.assertRaisesRegex(ValueError, "near-duplicate"):
+            check_separation([dict(rows[0], split="train", split_group="g1"),
+                              dict(rows[1], split="holdout", split_group="g2")])
+
+    def test_codex_context_blocks_are_left_out_of_the_opening(self):
+        # A Codex session's first user message can carry its <environment_context>: the same settings every
+        # time and a folder that differs by one word. Only the ask after it may decide what is a retry.
+        def opening(folder, ask):
+            return (f"<environment_context>\n  <cwd>/home/dev/work/{folder}</cwd>\n"
+                    "  <approval_policy>on-request</approval_policy>\n  <sandbox_mode>workspace-write</sandbox_mode>\n"
+                    "  <network_access>restricted</network_access>\n  <shell>zsh</shell>\n</environment_context>\n"
+                    f"<user_instructions>Keep commits small.</user_instructions>\n{ask}")
+
+        rows = [summary(f"s{i:02d}", opening(f"project{i}", f"Write the {topic} section for the guide"))
+                for i, topic in enumerate(TOPICS[:15])]
+        rows.append(summary("s00-retry", opening("elsewhere", "Write the parser section for the guide. Thanks.")))
+        rows += [summary(f"bare{i}", opening(f"bare{i}", "")) for i in range(3)]  # only context: no words at all
+        self.assertEqual(opening_tokens(rows[0]), frozenset({"write", "parser", "section", "guide"}))
+        self.assertEqual(opening_tokens(rows[-1]), frozenset())
+        self.assertEqual(near_duplicate_pairs(rows), [("s00", "s00-retry")])
+        result = segregate(rows, holdout_fraction=0.2)
+        group = {t["trajectory_id"]: t["split_group"] for t in result["usable"]}
+        self.assertEqual(group["s00"], group["s00-retry"])
+        self.assertEqual(len(set(group.values())), 18)
+        self.assertEqual(result["summary"]["near_duplicates"], {"pairs": 1, "joined_groups": 1, "largest_group": 2})
+        self.assertGreater(result["summary"]["trajectories"]["holdout"], 0)
+        self.assertGreater(result["summary"]["groups"]["holdout"], 0)
+        check_separation(result["usable"])
+
+    def test_only_the_first_4000_characters_of_an_opening_count(self):
+        head = "Profile the slow export endpoint and report the hot path"
+        rows = [summary("a", head + " " + "x" * 4000 + " alpha bravo charlie delta echo"),
+                summary("b", head + " " + "x" * 4000 + " kilo lima mike november oscar")]
+        self.assertEqual(near_duplicate_pairs(rows), [("a", "b")])
+
     def test_threshold_is_the_documented_one(self):
         self.assertEqual(NEAR_DUPLICATE, 0.8)
 

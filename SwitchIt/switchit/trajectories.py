@@ -10,7 +10,9 @@ The split keeps related work on one side. Traces of one session (a fork or a
 subagent shares its root's session) form one group, and so do sessions that
 open with the same request, so a retried task cannot be in train and holdout.
 Sessions whose opening requests share most of their words (`NEAR_DUPLICATE`, a
-retry with a changed ending) join one group too, by single linkage.
+retry with a changed ending, or a short request with one word added at the
+end) join one group too, by single linkage. Tagged context blocks (a Codex
+`<environment_context>`) are left out first, as Roost leaves them out.
 Given categories (from Roost, the taxonomy found in the data), each category
 gives holdout its share of groups, so both sides hold the same mix of work.
 """
@@ -30,6 +32,8 @@ from switchit.workflow_discovery import tokenize
 TRAJECTORIES_VERSION = 2  # 2: near-duplicate opening requests share a group
 NEAR_DUPLICATE = 0.8  # token overlap (Jaccard) of opening requests above which two are the same ask
 NEAR_MIN_WORDS = 3  # shorter openings ("continue", "go on") say too little to join anything
+NEAR_TAIL_WORDS = 1  # an opening that is another plus at most this many words at the end is the same ask
+OPENING_CHARS = 4000  # as Roost: the words of an opening are read from its first 4000 characters, tags removed
 NEAR_RARE_WORDS = 3  # candidates come from each opening's rarest words ...
 NEAR_CANDIDATES = 300  # ... and at most this many openings per word
 SPLITS = ("train", "holdout")
@@ -175,19 +179,42 @@ def unusable_reason(trajectory: dict):
     return None
 
 
+def _opening_words(trajectory: dict) -> tuple:
+    """The words of a trajectory's opening request in order, each once; reads only `first_request`.
+
+    Tagged blocks (`<environment_context>`, `<user_instructions>`) are removed first and only the first
+    `OPENING_CHARS` characters count, the text Roost reads words from: a Codex session's context block names
+    its folder and settings, so two different asks would otherwise look alike."""
+    text = roost._TAGGED.sub(" ", trajectory.get("first_request") or "")[:OPENING_CHARS]
+    return tuple(dict.fromkeys(tokenize(text)))
+
+
 def opening_tokens(trajectory: dict) -> frozenset:
-    """The words of a trajectory's opening request; reads only `first_request`, so summaries without steps work."""
-    return frozenset(tokenize(trajectory.get("first_request") or ""))
+    """The words of a trajectory's opening request (see `_opening_words`), so summaries without steps work."""
+    return frozenset(_opening_words(trajectory))
+
+
+def _same_ask(words: tuple, other: tuple, threshold: float) -> bool:
+    """At least `threshold` of the words in either are in both, or one is the other with at most
+    `NEAR_TAIL_WORDS` words added at the end ("Fix flaky parser" and "Fix flaky parser. Thanks.": 3 of 4 words,
+    under 0.8). Only an added tail counts, not a word put in the middle, so a short opening does not join
+    every longer ask that happens to hold its words."""
+    shared = len(set(words) & set(other))
+    if shared / len(set(words) | set(other)) >= threshold:
+        return True
+    short, longer = sorted((words, other), key=len)
+    return (len(short) >= NEAR_MIN_WORDS and len(longer) - len(short) <= NEAR_TAIL_WORDS
+            and longer[:len(short)] == short)
 
 
 def _near_duplicate_sets(trajectories: list, threshold: float = NEAR_DUPLICATE) -> tuple:
     """(members, links): the ids sharing each distinct opening (sorted, at least `NEAR_MIN_WORDS` words), and
-    the index pairs of openings that overlap by at least `threshold`.
+    the index pairs of openings that are the same ask (`_same_ask`).
 
     Identical openings collapse to one representative before pairing, and everything is ordered by id,
     so the answer does not depend on the order trajectories come in."""
     by_words = defaultdict(list)
-    tokens = {t["trajectory_id"]: opening_tokens(t) for t in trajectories}
+    tokens = {t["trajectory_id"]: _opening_words(t) for t in trajectories}
     for tid in sorted(tokens):
         if len(tokens[tid]) >= NEAR_MIN_WORDS:
             by_words[tokens[tid]].append(tid)
@@ -206,13 +233,14 @@ def _near_duplicate_sets(trajectories: list, threshold: float = NEAR_DUPLICATE) 
                 if other == index or pair in seen:
                     continue
                 seen.add(pair)
-                if len(words & openings[other]) / len(words | openings[other]) >= threshold:
+                if _same_ask(words, openings[other], threshold):
                     links.add(pair)
     return members, sorted(links)
 
 
 def near_duplicate_pairs(trajectories: list, threshold: float = NEAR_DUPLICATE) -> list:
-    """Sorted pairs (a, b), a < b, of trajectories whose opening requests share at least `threshold` of their words.
+    """Sorted pairs (a, b), a < b, of trajectories whose opening requests share at least `threshold` of their words,
+    or where one opening is another plus at most `NEAR_TAIL_WORDS` words at the end.
 
     Candidates come from each request's rarest words, at most `NEAR_CANDIDATES` per word, so a large store
     costs far less than all pairs. Requests under `NEAR_MIN_WORDS` words are never paired."""
