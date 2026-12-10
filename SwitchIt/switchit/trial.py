@@ -424,6 +424,8 @@ def run_trial(tests: dict, candidates: list, out_dir, rule: dict = None, prices:
                 if progress is not None:
                     progress(candidate["id"], position, len(cases))
     results = _results(tests, candidates, cases, done, rule, prices, tests_file, now)
+    from switchit import kumite  # imported late: kumite builds on this module
+    kumite.attach_near(results, out_dir, rule)  # rows carry the clan's kumite numbers, if it has any
     atomic_write_json(out_dir / RESULTS_FILE, results)
     return results
 

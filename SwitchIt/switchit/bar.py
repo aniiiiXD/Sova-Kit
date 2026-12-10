@@ -6,6 +6,11 @@ the profile is `reviewed: false` and routes nothing; only a person (through `set
 reviewed. `judge` ignores that flag so a draft can still grade a trial; the router is the one that
 refuses to accept a route under an unreviewed rule.
 
+Two optional fields grade whole tasks from Kumite (`kumite.py`) rather than single steps:
+`min_success` (the low end of the task success rate's 95% range) and `max_success_gap` (how far below
+the sensei's success rate a student may finish, the high end of its range). They are unset by default
+and kept out of DEFAULTS; once a belt sets either, its Shinpan judge must also be calibrated.
+
 Prices use the `--prices` format: {"model": {"input": dollars per million, "output": ...}}.
 """
 from __future__ import annotations
@@ -23,15 +28,17 @@ DEFAULTS = {"min_score": 0.8, "max_cost_usd": None, "max_cost_ratio": 1.0, "max_
             "min_cases": 30, "pick": "cheapest"}
 REASONS = ("too_few_cases", "score_below_bar", "no_reference", "gap_above_bar", "no_cost_limit",
            "cost_unknown", "cost_above_bar", "cost_ratio_unknown", "cost_ratio_above_bar")
+SUCCESS_FIELDS = ("min_success", "max_success_gap")
+SUCCESS_REASONS = ("success_below_belt", "success_gap_above_belt", "judge_not_calibrated")
 
 NOTE = ("Your bar: what a model must meet before a category may be routed to it. "
         "A draft routes nothing; set reviewed to true when a rule is yours.")
 DRAFT_RATIO = 1.0
-RULE_FIELDS = ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases", "note")
+RULE_FIELDS = ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases", "note") + SUCCESS_FIELDS
 PICKS = ("cheapest",)
 _TOP_KEYS = ("bar_version", "note", "defaults", "categories")
 _ENTRY_KEYS = ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases", "pick",
-               "reviewed", "drafted_from", "note")
+               "reviewed", "drafted_from", "note") + SUCCESS_FIELDS
 
 
 def _number(value) -> bool:
@@ -49,7 +56,7 @@ def _check_field(name: str, value, where: str) -> None:
     elif name == "max_cost_ratio":
         require(value is None or (_number(value) and value > 0),
                 f"{label} must be null or a number above 0")
-    elif name == "max_gap":
+    elif name in ("max_gap",) + SUCCESS_FIELDS:
         require(value is None or (_number(value) and 0 <= value <= 1),
                 f"{label} must be null or a number from 0 to 1")
     elif name == "min_cases":
@@ -80,7 +87,7 @@ def validate(bar: dict) -> dict:
         _check_field("note", bar["note"], "bar.")
     defaults = bar.get("defaults", {})
     require(isinstance(defaults, dict), "bar.defaults must be an object")
-    _check_keys(defaults, tuple(DEFAULTS), "bar.defaults")
+    _check_keys(defaults, tuple(DEFAULTS) + SUCCESS_FIELDS, "bar.defaults")
     for name, value in defaults.items():
         _check_field(name, value, "bar.defaults.")
     categories = bar.get("categories", {})
@@ -113,7 +120,9 @@ def save(bar: dict, path) -> None:
 
 def _defaults_of(bar: dict | None) -> dict:
     kept = (bar or {}).get("defaults") or {}
-    return {key: kept.get(key, value) for key, value in DEFAULTS.items()}
+    rule = {key: kept.get(key, value) for key, value in DEFAULTS.items()}
+    rule.update({key: kept[key] for key in SUCCESS_FIELDS if kept.get(key) is not None})
+    return rule
 
 
 def _drafted_from(stats: dict) -> dict:
@@ -172,6 +181,11 @@ def resolve(bar: dict, category: str) -> dict:
     for name in ("min_score", "max_cost_usd", "max_cost_ratio", "max_gap", "min_cases", "pick"):
         if name in entry:
             rule[name] = entry[name]
+    for name in SUCCESS_FIELDS:  # only present when set, so a belt without them resolves as before
+        if name in entry:
+            rule[name] = entry[name]
+        if rule.get(name) is None:
+            rule.pop(name, None)
     return {"category": category, **rule, "reviewed": entry.get("reviewed") is True}
 
 
@@ -183,7 +197,7 @@ def judge(rule: dict, measured: dict) -> dict:
     below the reference on the same cases), `cost_usd` and `cost_ratio`. A limit left null in the
     rule is not checked, except that a rule must limit cost somehow: the point is a cheaper model.
     A limit that is set but whose number is missing fails, never passes. `reviewed` is not looked
-    at: a draft can grade a trial."""
+    at: a draft can grade a trial. The optional Kumite fields add `success_reasons` after REASONS."""
     reasons = []
     cases = measured.get("cases") or 0
     low = measured.get("score_low")
@@ -211,7 +225,30 @@ def judge(rule: dict, measured: dict) -> dict:
             reasons.append("cost_ratio_unknown")
         elif ratio > rule["max_cost_ratio"]:
             reasons.append("cost_ratio_above_bar")
+    reasons.extend(success_reasons(rule, measured))
     return {"passed": not reasons, "reasons": reasons}
+
+
+def success_reasons(rule: dict, measured: dict) -> list:
+    """The Kumite part of `judge`, in SUCCESS_REASONS order; empty when the rule sets neither field.
+
+    `measured` may carry `success_low` (the low end of the task success rate's 95% range),
+    `success_gap_high` (the high end of how far below the sensei it finishes tasks) and
+    `judge_calibrated`. A missing number fails, never passes, and so does an uncalibrated judge."""
+    if all(rule.get(name) is None for name in SUCCESS_FIELDS):
+        return []
+    reasons = []
+    if rule.get("min_success") is not None:
+        low = measured.get("success_low")
+        if low is None or round(low, 4) < rule["min_success"]:
+            reasons.append("success_below_belt")
+    if rule.get("max_success_gap") is not None:
+        gap = measured.get("success_gap_high")
+        if gap is None or round(gap, 4) > rule["max_success_gap"]:
+            reasons.append("success_gap_above_belt")
+    if measured.get("judge_calibrated") is not True:
+        reasons.append("judge_not_calibrated")
+    return reasons
 
 
 def _pick_order(row: dict):

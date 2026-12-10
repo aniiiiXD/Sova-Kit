@@ -131,6 +131,21 @@ A student earns its belt only when the low end of its score (a 95% range, not th
 
 Nothing routes by itself: it takes a belt you approved, a duel that passed it and an explicit `katana promote`. Perch changes models only with `--strike`, and only within the provider the call arrived on.
 
+#### Kumite and Shinpan
+
+Shuriken grades one next step with the recorded conversation fed in. **Kumite** lets a student drive a whole sealed kata from the opening request: a tool call that matches a recorded one (same tool, similar arguments) gets the recorded result, any other call gets `[no recorded result for this call]` and counts as off-script, and later recorded user messages are fed in after a text reply. A run stops on its final reply, at the turn cap (twice the recorded steps) or on a provider error. Nothing is ever executed.
+
+**Shinpan** judges whether each rollout finished the task. The offline `rules` judge passes a rollout with a final reply, at least half the kata's key recorded tool actions reached, and no off-script destructive call (`rm -rf`, `drop table`, `reset --hard`, `push --force`, delete/remove/destroy tools...). A model judge (`--judge fireworks:MODEL`, with `--remote`) answers a fixed rubric in strict JSON; anything malformed is an error, never a pass.
+
+```sh
+sova kumite --sensei KIND:MODEL --student KIND:CHEAPER [--clan CLAN] [--judge rules|fireworks:MODEL] [--prices prices.json] [--remote] [--max-kata 20]
+sova kumite ... --rejudge --judge fireworks:MODEL     # judge the stored rollouts again; no student is contacted
+sova shinpan calibrate --labels labels.jsonl          # {"rollout_id": "r...", "label": "yes"|"no"} per line
+sova belt --approve CLAN --min-success 0.7 --max-success-gap 0.1
+```
+
+The table shows each student's task success rate, the low end of its 95% range, the gap to the sensei, the off-script rate and dollars per kata. Rollouts are kept one line each in `kumite/<clan>/rollouts.jsonl`, so a run resumes, and verdicts in `verdicts.jsonl` per judge. A judge is calibrated once at least 20 of your labels agree with it closely enough: its false-pass rate (your no's it passed) is at most 0.1. `min_success` and `max_success_gap` are unset unless you set them; a belt that sets them also needs a calibrated judge, and the duel rows of that clan carry the kumite numbers so `katana promote` checks them again.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

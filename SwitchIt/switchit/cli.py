@@ -24,6 +24,7 @@ from . import (
     bench,
     cases,
     demo_data,
+    kumite,
     normalization,
     profiling,
     providers as pv,
@@ -787,6 +788,7 @@ def _register_switchup_v1(subparsers, add_state_args) -> None:
     _register_talon_and_bar(subparsers, add_state_args)
     _register_fledge(subparsers, add_state_args)
     _register_glide(subparsers, add_state_args)
+    kumite.register(subparsers, add_state_args)
 
 
 def build_parser() -> argparse.ArgumentParser:
