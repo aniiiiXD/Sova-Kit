@@ -63,3 +63,6 @@ Sova-Kit-data/
 /sova-cache-handoff/kv-cache-transfer/research/job-pitch.md
 /sova-cache-handoff/kv-cache-transfer/research/job.html
 /sova-cache-handoff/kv-cache-transfer/research/build_job_page.py
+
+# Labeling exports hold real session text
+rollouts*.csv

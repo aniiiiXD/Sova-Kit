@@ -189,6 +189,19 @@ sova forge plan --clan CLAN --method sft         # exact command, machine, durat
 
 The split now also keeps together sessions whose opening requests share at least 80% of their words, or where one is the other with one word added at the end, so a retry with an added "Thanks." cannot be trained on and then graded on. Requests under three words are ignored. Tagged context blocks, such as the `<environment_context>` Codex puts in its first message, are left out before comparing, as Roost leaves them out, so sessions in different folders are not mistaken for one ask. `trajectories/summary.json` reports how many near-duplicate pairs were found, how many groups they joined and the largest group. This changes the split of an existing store: run `trajectories`, then `shuriken`, then `forge dataset` again with the same seed. Details and limits: [docs/testing-methodology.md](docs/testing-methodology.md).
 
+#### Labeling rollouts
+
+A judge is only trusted once it agrees with you, and that needs your yes or no on real rollouts. `sova shinpan label` shows one stored rollout at a time as a short card: the opening request, what the recorded session did, how the student's run ended, its final reply, its off-script calls (destructive ones flagged) and, if one is stored, the judge's verdict. Press `y` (finished the task), `n` (did not), `s` (skip), `q` (quit) or `?`. Every answer is saved at once, so quitting loses nothing, and a rollout you labelled is never shown again. Skips are asked again next time. It never runs a judge or a student.
+
+```sh
+sova shinpan label --blind [--clan CLAN] [--limit 30]      # labels go to <state-dir>/shinpan/labels.jsonl
+sova shinpan label --export <state-dir>/shinpan/rollouts.csv   # label in a spreadsheet instead (fill the label column)
+sova shinpan label --import <state-dir>/shinpan/rollouts.csv [--overwrite]   # read it back; a changed label needs --overwrite
+sova shinpan calibrate --labels <state-dir>/shinpan/labels.jsonl
+```
+
+Use `--blind` for calibration labels: it hides the student and the verdict, because seeing the verdict pulls your answer toward it. Rollouts that stopped on a provider error are skipped, and the order is mixed across students (`--seed` changes it). Calibration needs at least 20 labels with some no's among them. An import that has any unknown rollout id or bad value changes nothing and names the rows; cells that start with `=`, `+`, `-` or `@` are written with a leading `'` so a spreadsheet will not run them. An export holds real session text, so keep it out of the repository: `--export` refuses a path inside a git work tree that git does not ignore, and refuses a file that already exists (it may hold labels you have not imported yet) unless you add `--overwrite`.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
