@@ -218,12 +218,16 @@ def new_round(state_dir, clan: str, method: str, dataset=None, after: str = None
 # ---------------------------------------------------------------------------
 
 
-def read_replay(path) -> tuple:
+def read_replay(path, pass_threshold=None) -> tuple:
     """Split the worker's replay.json (`{case_id, base, adapter}` per drill) into base and candidate results.
 
-    A case passes when the recorded action was matched at least in part (`same_action`, the worker's own
-    notion); the score travels along. Drills the base already handled are marked suite=regression, so a
-    candidate that breaks one fails the gate; the rest are suite=improve."""
+    A case passes on its score, not on `same_action`: that flag is true for any non-empty text reply, which
+    would pass every text drill whatever it says. A tool drill passes when score >= `pass_threshold`
+    (default 0.5, the gate's own). A text drill's score starts at bench.TEXT_BASE for any reply, so only the
+    part above that base is compared with the threshold (the reply must be at least that similar to the
+    recorded one). A result with no score falls back to `same_action`. Drills the base already handled are
+    marked suite=regression, so a candidate that breaks one fails the gate; the rest are suite=improve."""
+    threshold = grading.GATE_DEFAULTS["pass_threshold"] if pass_threshold is None else pass_threshold
     text = Path(path).read_text(encoding="utf-8")
     try:
         document = json.loads(text)
@@ -243,20 +247,28 @@ def read_replay(path) -> tuple:
         for side in (before, after):
             require(isinstance(side.get("same_action"), bool) or isinstance(side.get("score"), (int, float)),
                     f"{path}: a result has neither same_action nor score")
-        suite = "regression" if _matched(before) else "improve"
-        base[case_id] = _record(case_id, before, suite)
-        candidate[case_id] = _record(case_id, after, suite)
+        suite = "regression" if _matched(before, threshold) else "improve"
+        base[case_id] = _record(case_id, before, suite, threshold)
+        candidate[case_id] = _record(case_id, after, suite, threshold)
     return base, candidate
 
 
-def _matched(result: dict) -> bool:
-    if isinstance(result.get("same_action"), bool):
-        return result["same_action"]
-    return result["score"] >= grading.GATE_DEFAULTS["pass_threshold"]
+def _matched(result: dict, threshold: float) -> bool:
+    score = result.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        if result.get("kind") != "tool" and result.get("kind") is not None:
+            if result.get("outcome") in ("error", "empty", "unexpected_tool_call"):
+                return False
+            # a text reply is worth TEXT_BASE however wrong it is; compare only what it earned above that
+            score = (score - bench.TEXT_BASE) / (1 - bench.TEXT_BASE)
+        elif result.get("outcome") in ("error", "no_tool_call", "wrong_tool"):
+            return False
+        return score >= threshold
+    return result["same_action"]
 
 
-def _record(case_id: str, result: dict, suite: str) -> dict:
-    record = {"case_id": case_id, "passed": _matched(result), "suite": suite}
+def _record(case_id: str, result: dict, suite: str, threshold: float) -> dict:
+    record = {"case_id": case_id, "passed": _matched(result, threshold), "suite": suite}
     for key in ("score", "outcome", "latency_ms"):
         if isinstance(result.get(key), (int, float, str)) and not isinstance(result.get(key), bool):
             record[key] = result[key]
@@ -330,6 +342,24 @@ def build_report(document: dict, manifest: dict, comparison: dict, actual_cost_u
     return "\n".join(lines)
 
 
+def _check_score_difference(comparison: dict, mode, margin) -> None:
+    """When every case has a score, the paired score difference must hold too (pass/fail alone hides a
+    candidate whose answers got worse without crossing the line). Adds one check and updates the gate."""
+    interval = comparison["summary"].get("score_difference")
+    if not interval:
+        return
+    noninferior = (mode or grading.GATE_DEFAULTS["mode"]) == "noninferior"
+    limit = -(grading.GATE_DEFAULTS["margin"] if margin is None else margin) if noninferior else 0.0
+    low = interval["low"]
+    ok = low is not None and (low >= limit if noninferior else low > limit)
+    detail = (f"score difference {interval['mean']} (95% {low} to {interval['high']}), "
+              f"low end must be {'at least' if noninferior else 'above'} {limit}")
+    comparison["checks"].append({"check": "score_difference_holds", "passed": bool(ok), "detail": detail})
+    if not ok:
+        comparison["gate"]["passed"] = False
+        comparison["gate"]["reasons"].append(f"score_difference_holds: {detail}")
+
+
 def record_results(state_dir, round_id: str, base: dict, candidate: dict, *, mode: str = None,
                    min_cases: int = None, alpha: float = None, margin: float = None, train_digests=None,
                    actual_cost_usd=None, max_cost_ratio=None, max_latency_ratio=None, pass_threshold=None,
@@ -343,6 +373,7 @@ def record_results(state_dir, round_id: str, base: dict, candidate: dict, *, mod
         base, candidate, train_digests, mode=mode, min_cases=min_cases, alpha=alpha, margin=margin,
         max_cost_ratio=max_cost_ratio, max_latency_ratio=max_latency_ratio, pass_threshold=pass_threshold,
         max_regression_set_regressions=max_regression_set_regressions)
+    _check_score_difference(comparison, mode, margin)
     passed = comparison["gate"]["passed"]
     if actual_cost_usd is None:
         actual_cost_usd = document.get("actual_cost_usd")
@@ -448,7 +479,7 @@ def cmd_results(args) -> int:
     load_round(args.state_dir, args.round)  # an unknown round is refused before any file is read
     try:
         if args.replay:
-            base, candidate = read_replay(args.replay)
+            base, candidate = read_replay(args.replay, args.pass_threshold)
         else:
             base, candidate = grading.read_results(args.base), grading.read_results(args.candidate)
         digests = grading.read_digests(args.train_digests) if args.train_digests else None

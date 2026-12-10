@@ -369,6 +369,48 @@ class ResultsTests(RoundTestCase):
         path.write_text(json.dumps(replay_lines(repaired=25)), encoding="utf-8")
         self.assertTrue(self.record(self.round_id, *rounds.read_replay(path))["gate"]["passed"])
 
+    def test_a_junk_text_reply_does_not_pass_a_text_drill(self):
+        expected = "Refactor the parser into two modules"
+        lines = []
+
+        def text_side(reply):
+            return bench.score_action({"kind": "text", "text": expected}, {"text": reply, "tool_calls": []})
+
+        for index in range(40):  # every drill the base answered well, the adapter answers with junk
+            lines.append({"case_id": f"t{index:03d}", "base": text_side(expected), "adapter": text_side("ok")})
+        self.assertTrue(lines[0]["adapter"]["same_action"])  # the flag the old reading trusted
+        path = self.folder / "replay.json"
+        path.write_text(json.dumps(lines), encoding="utf-8")
+        base, candidate = rounds.read_replay(path)
+        self.assertEqual((base["t000"]["passed"], candidate["t000"]["passed"]), (True, False))
+        out = self.record(self.round_id, base, candidate)
+        self.assertEqual(out["comparison"]["summary"]["regressed"], 40)
+        self.assertFalse(out["gate"]["passed"])
+        # a base error followed by a junk reply is not a repair
+        lines = [{"case_id": f"t{i:03d}", "base": {"score": 0.0, "outcome": "error", "kind": "text", "same_action": False},
+                  "adapter": text_side("ok")} for i in range(40)]
+        path.write_text(json.dumps(lines), encoding="utf-8")
+        base, candidate = rounds.read_replay(path)
+        self.assertFalse(candidate["t000"]["passed"])
+        self.assertEqual(self.record(self.round_id, base, candidate)["comparison"]["summary"]["repaired"], 0)
+
+    def test_the_replay_threshold_is_applied_to_the_text_reply_quality(self):
+        side = {"score": 0.8, "outcome": "partial", "kind": "text", "same_action": True}  # similarity 0.6
+        path = self.folder / "replay.json"
+        path.write_text(json.dumps([{"case_id": "a", "base": side, "adapter": side}]), encoding="utf-8")
+        self.assertTrue(rounds.read_replay(path)[1]["a"]["passed"])
+        self.assertFalse(rounds.read_replay(path, pass_threshold=0.7)[1]["a"]["passed"])
+
+    def test_a_falling_score_fails_the_gate_even_when_the_pass_counts_hold(self):
+        base, candidate = results()
+        for record in base.values():
+            record["score"] = 1.0
+        for record in candidate.values():
+            record["score"] = 0.6
+        out = self.record(self.round_id, base, candidate)
+        self.assertFalse(out["gate"]["passed"])
+        self.assertIn("score_difference_holds", out["comparison"]["gate"]["reasons"][-1])
+
     def test_a_replay_line_without_both_sides_is_refused(self):
         path = self.folder / "replay.json"
         lines = replay_lines()
