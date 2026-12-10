@@ -132,6 +132,7 @@ def import_codex(path) -> list:
     imported = None  # set when Codex Desktop imported this thread from another agent
     replaying = False  # inside a fork's copy of its parent's history
     replay_started = None
+    workspace = None  # the session's folder and git state, for the Verifier
     for line in _iter_jsonl(Path(path)):
         record_start = len(raw_calls)
         line_type = line.get("type")
@@ -164,6 +165,7 @@ def import_codex(path) -> list:
                                "parent_agent_id": (spawn or {}).get("parent_thread_id")
                                or payload.get("forked_from_id") or session_id}
             imported = _import_source(path, thread_id)
+            workspace = _workspace(payload)
             if imported:
                 provider = "anthropic" if imported["agent"] == "claude-code" else provider
             instructions = payload.get("base_instructions")
@@ -303,4 +305,31 @@ def import_codex(path) -> list:
                 call["imported_from"] = imported
             for key, value in thread_meta.items():
                 call.setdefault(key, value)
+            if workspace:
+                call.setdefault("context", {})["workspace"] = dict(workspace)
     return raw_calls
+
+
+def _text(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _plain_url(url):
+    """A repository URL without any user name or token in it."""
+    url = _text(url)
+    if url is None:
+        return None
+    if "://" in url:
+        scheme, rest = url.split("://", 1)
+        host, slash, tail = rest.partition("/")
+        return f"{scheme}://{host.rsplit('@', 1)[-1]}{slash}{tail}"
+    head, colon, tail = url.partition(":")
+    return f"{head.rsplit('@', 1)[-1]}{colon}{tail}" if colon and "/" not in head else url
+
+
+def _workspace(payload) -> dict:
+    """`session_meta` keeps the folder (`cwd`) and `git` {commit_hash, branch, repository_url}."""
+    git = payload.get("git") if isinstance(payload.get("git"), dict) else {}
+    found = {"cwd": _text(payload.get("cwd")), "branch": _text(git.get("branch")),
+             "commit": _text(git.get("commit_hash")), "repo_url": _plain_url(git.get("repository_url"))}
+    return found if any(found.values()) else None
