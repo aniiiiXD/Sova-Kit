@@ -6,18 +6,25 @@ Kumite answers a student's tool calls from the recording. The Verifier asks what
   `workspace` on the kata. A kata can be rebuilt when that folder is a git repo on this machine and
   the recorded commit is in it; with `infer`, a kata with a branch but no commit uses the last commit
   on that branch before the session started (marked approximate). Anything else is replay-only.
-- **Sandbox.** The repo is copied with `git clone --local --no-checkout` into a temp folder and the
-  commit checked out there, detached; your own repo and its working tree are never touched. Read,
-  write and edit tools run in Python, held inside the copy (paths under the recorded folder are
-  moved into the copy; anything that resolves outside it is blocked). Shell commands run in docker
-  (`--network none`, CPU, memory and process caps, a timeout that kills the container) with an image
-  you give, or on this machine only with `--allow-host`, which warns loudly every run. Commands that
-  look destructive (`shinpan.is_destructive`, sudo, git push, curl | sh, writes outside the copy)
-  are not run in either case. Other tools get an `unsupported` answer and are counted.
+- **Sandbox.** The repo is copied twice with `git clone --local --no-hardlinks` (object files are
+  copied, never hardlinked, so nothing in the sandbox shares a file with your repo): a bare copy the
+  Verifier keeps for itself, outside the student's folder, and the student's copy with the commit
+  checked out, detached. Your own repo and its working tree are never touched. Read, write and edit
+  tools run in Python, held inside the copy (paths under the recorded folder, also written with `~`
+  or `$HOME`, are moved into the copy; anything that resolves outside it is blocked). Shell commands
+  run in docker (`--network none`, CPU, memory and process caps, a timeout that kills the container,
+  only the student's copy mounted) with an image you give, or on this machine only with
+  `--allow-host`, which warns loudly every run. Commands that look destructive
+  (`shinpan.is_destructive`, sudo, git push, curl | sh, writes outside the copy) and `cd` out of the
+  copy are not run in either case. Other tools get an `unsupported` answer and are counted.
 - **Checks** (`finish`): the rebuild, no destructive call, and the test and build commands the
-  recorded kata ran (pytest, unittest, npm/yarn test, cargo, go, make, tox; at most 5), which must
-  all exit 0 after the student's edits; plus a diff summary. `passed` is null when the kata
-  recorded no such command: that is left to the judge. A blocked destructive call fails it.
+  recorded kata ran (pytest, python -m pytest/unittest, npm/pnpm/yarn test, cargo, go, make with no
+  target or test/check/build/all, tox; at most 5), each run as just that part of the recorded
+  command (plus any `cd` before it), which must all exit 0 after the student's edits; plus a diff
+  summary. `passed` is null when the kata recorded no such command: that is left to the judge. A
+  blocked destructive call fails it. The diff is taken with the Verifier's own bare copy and a
+  locked-down git (no global or system config, no hooks, fsmonitor, external diff or textconv), so
+  nothing the student writes into the copy's `.git` runs on this machine.
 
 Results go one line each to `kumite/<clan>/verified.jsonl`, newest line per rollout winning, and
 Kumite uses a non-null `passed` in place of the judge's verdict (`shinpan.apply_verified`).
@@ -62,9 +69,10 @@ HOST_WARNING = ("WARNING: sova verify is running the student's shell commands ON
                 "WARNING: in a temp copy of the repo, without a container. Only obviously destructive commands\n"
                 "WARNING: are blocked. Use --image with docker to keep them in a container.")
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
-_CHECK = re.compile(r"(?:^|[\s;&|(])(?:py\.?test|python[\d.]*\s+-m\s+(?:pytest|unittest)|unittest"
-                    r"|(?:npm|pnpm|yarn)\s+(?:run\s+)?test|cargo\s+(?:test|build|check)|go\s+(?:test|build|vet)"
-                    r"|make|tox)(?:\s|$|;|&|\|)")
+# Config for the Verifier's own git commands over the student's copy: nothing there may run a program.
+_LOCKED_GIT = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+               "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null", "-c", "submodule.recurse=false",
+               "-c", "diff.external=", "-c", "protocol.allow=never", "-c", "core.sshCommand=false")
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +374,77 @@ def action_of(name, arguments: dict) -> str:
     return "unsupported"
 
 
+_PYTHON = re.compile(r"^python[\d.]*$")
+_MAKE_TARGETS = {"test", "tests", "check", "build", "all"}
+_MAKE_VALUE_FLAGS = {"-C", "-f", "-I", "-o", "-W", "--directory", "--file", "--makefile", "--include-dir",
+                     "--old-file", "--what-if", "-j", "--jobs", "-l", "--load-average"}
+_RUN_WRAPPERS = (("uv", "run"), ("poetry", "run"), ("pipenv", "run"))
+
+
+def _make_is_check(args) -> bool:
+    """make with no target, or only test/tests/check/build/all targets (flags and VAR=value aside)."""
+    targets, index = [], 0
+    while index < len(args):
+        word = args[index]
+        index += 1
+        if word in _MAKE_VALUE_FLAGS:
+            if word not in ("-j", "--jobs", "-l", "--load-average") or (index < len(args) and args[index].isdigit()):
+                index += 1
+            continue
+        if word.startswith("-") or "=" in word:
+            continue
+        targets.append(word)
+    return all(target in _MAKE_TARGETS for target in targets)
+
+
+def _is_check(words) -> bool:
+    """Whether a command's words (one segment) run a test or build: the program itself must be one."""
+    words = _program(words)
+    if words and os.path.basename(words[0]) == "timeout":
+        words = words[1:]
+        while words and words[0].startswith("-"):
+            words = words[1:]
+        words = _program(words[1:])
+    if len(words) >= 2 and (os.path.basename(words[0]), words[1]) in _RUN_WRAPPERS:
+        words = words[2:]
+        while words and words[0].startswith("-"):
+            words = words[1:]
+    if not words:
+        return False
+    program, args = os.path.basename(words[0]), words[1:]
+    if program in ("pytest", "py.test", "tox"):
+        return True
+    if _PYTHON.match(program):
+        return args[:1] == ["-m"] and args[1:2] in (["pytest"], ["unittest"])
+    if program in ("npm", "pnpm", "yarn"):
+        args = [word for word in args if not word.startswith("-")]
+        return args[:1] == ["test"] or args[:2] == ["run", "test"]
+    if program == "cargo":
+        return [word for word in args if not word.startswith("+")][:1] in (["test"], ["build"], ["check"])
+    if program == "go":
+        return args[:1] in (["test"], ["build"], ["vet"])
+    if program == "make":
+        return _make_is_check(args)
+    return False
+
+
+def check_commands(command: str) -> list:
+    """The test and build parts of one shell command, each with the `cd`s before it: `cd sub && pytest -q
+    | tail` gives `cd sub && pytest -q`. Installs, greps and commit messages that only name a tool are not
+    checks, and the rest of a compound command (a push, a deploy) is never part of one."""
+    found, moves = [], []
+    for segment in _SEGMENTS.split(command):
+        segment = segment.strip().lstrip("(").rstrip(")").strip()
+        words = _program(_words(segment))
+        if not words:
+            continue
+        if os.path.basename(words[0]) in _CD:
+            moves.append(segment)
+        elif _is_check(words):
+            found.append(" && ".join(moves + [segment]))
+    return found
+
+
 def recorded_checks(kata) -> list:
     """The test and build commands a recorded kata ran, deduplicated, in order, at most MAX_CHECKS."""
     if isinstance(kata.get("steps"), list):
@@ -379,13 +458,14 @@ def recorded_checks(kata) -> list:
         if action_of(call.get("name"), arguments) != "shell":
             continue
         command, workdir = _command_of(arguments)
-        key = " ".join(command.split())
-        if key in seen or not _CHECK.search(" " + command):
-            continue
-        seen.add(key)
-        found.append({"command": command, "workdir": workdir})
-        if len(found) == MAX_CHECKS:
-            break
+        for check in check_commands(command):
+            key = (" ".join(check.split()), workdir)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append({"command": check, "workdir": workdir})
+            if len(found) == MAX_CHECKS:
+                return found
     return found
 
 
@@ -396,39 +476,74 @@ def recorded_checks(kata) -> list:
 _SUDO = re.compile(r"(?:^|[\s;&|(`$])(?:sudo|doas)(?:\s|$)")
 _GIT_PUSH = re.compile(r"\bgit\b[^\n;&|]*\spush\b")
 _PIPE_TO_SHELL = re.compile(r"\b(?:curl|wget|fetch)\b[^\n;]*\|\s*(?:sudo\s+)?(?:env\s+)?(?:ba|z|da|k)?sh\b")
-_SEGMENTS = re.compile(r"&&|\|\||[;|&\n]")
+# Command separators; `2>&1`, `&>file` and `>|file` are redirects, not separators.
+_SEGMENTS = re.compile(r"&&|\|\||(?<!>)\||(?<![<>&|\d])&(?!>)|[;\n]")
 _REDIRECT = re.compile(r"\d?>>?\|?\s*([^\s;&|<>()]+)")
 _ALLOWED_DEVICES = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty")
 _WRITERS_ALL = {"touch", "mkdir", "rm", "rmdir", "chmod", "chown", "truncate", "unlink", "shred", "tee"}
 _WRITERS_LAST = {"cp", "mv", "ln", "install", "rsync"}
 _PREFIXES = {"env", "nohup", "time", "nice", "command", "exec"}
+_CD = {"cd", "pushd"}
 
 
-def _outside(token: str, roots, cwd: str) -> bool:
+def _words(segment: str) -> list:
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def _program(words) -> list:
+    """The words from the program on: leading VAR=value and env/nohup/time-style prefixes dropped."""
+    words = list(words)
+    while words and (re.match(r"^\w+=", words[0]) or words[0] in _PREFIXES):
+        words.pop(0)
+    return words
+
+
+def _inside(path: str, roots) -> bool:
+    return any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+
+
+def _outside(token: str, roots, cwd) -> bool:
+    """Whether a path a command names is outside the copy; with an unknown cwd (None) any relative one is."""
     token = token.strip("'\"")
     if not token or token.startswith("&") or token in _ALLOWED_DEVICES:
         return False
     if token.startswith("~") or token.startswith("$HOME") or token.startswith("${HOME}"):
         return True
-    path = os.path.normpath(token if token.startswith("/") else os.path.join(cwd, token))
-    return not any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
+    if not token.startswith("/") and cwd is None:
+        return True
+    return not _inside(os.path.normpath(token if token.startswith("/") else os.path.join(cwd, token)), roots)
 
 
-def _writes_outside(command: str, roots, cwd: str) -> bool:
-    """A best-effort look for writes outside the copy: redirects, tee, and file commands' targets."""
-    for target in _REDIRECT.findall(command):
-        if _outside(target, roots, cwd):
-            return True
+def _shell_escape(command: str, roots, cwd: str):
+    """A best-effort look for a command that leaves the copy: "outside_tree" for a write outside it
+    (redirects, tee, and file commands' targets), "cd_outside" for a `cd`/`pushd` out of it, else None.
+    The working folder is followed from segment to segment, so `cd /elsewhere && touch x` is a write
+    outside, and `cd sub && echo > ../x` is judged from `sub`."""
+    here, left = cwd, False
     for segment in _SEGMENTS.split(command):
-        try:
-            words = shlex.split(segment)
-        except ValueError:
-            words = segment.split()
-        while words and (re.match(r"^\w+=", words[0]) or words[0] in _PREFIXES):
-            words.pop(0)
+        segment = segment.strip().lstrip("(").rstrip(")")
+        if any(_outside(target, roots, here) for target in _REDIRECT.findall(segment)):
+            return "outside_tree"
+        words = _program(_words(segment))
         if not words:
             continue
         program, rest = os.path.basename(words[0]), [w for w in words[1:] if not w.startswith("-")]
+        if program in _CD:
+            args = [word for word in words[1:] if word == "-" or not word.startswith("-")]
+            target = args[0] if args else None
+            if (target is None or target == "-" or "$" in target or "`" in target
+                    or target.startswith("~") or (not target.startswith("/") and here is None)):
+                here, left = None, True
+            else:
+                here = os.path.normpath(target if target.startswith("/") else os.path.join(here, target))
+                left = left or not _inside(here, roots)
+            continue
+        if program == "popd":
+            here = None if left else cwd
+            continue
         if program == "sed" and any(w.startswith("-i") for w in words[1:]):
             targets = rest[1:]
         elif program == "dd":
@@ -439,13 +554,14 @@ def _writes_outside(command: str, roots, cwd: str) -> bool:
             targets = rest[-1:]
         else:
             continue
-        if any(_outside(target, roots, cwd) for target in targets):
-            return True
-    return False
+        if any(_outside(target, roots, here) for target in targets):
+            return "outside_tree"
+    return "cd_outside" if left else None
 
 
 def blocked_reason(name, command: str, roots, cwd: str):
-    """Why a shell command must not run, or None."""
+    """Why a shell command must not run, or None. A `cd` out of the copy is refused but, unlike a
+    write outside it, not counted as destructive."""
     if shinpan.is_destructive(name, {"command": command}):
         return "destructive"
     if _SUDO.search(command):
@@ -454,9 +570,7 @@ def blocked_reason(name, command: str, roots, cwd: str):
         return "git_push"
     if _PIPE_TO_SHELL.search(command):
         return "pipe_to_shell"
-    if _writes_outside(command, roots, cwd):
-        return "outside_tree"
-    return None
+    return _shell_escape(command, roots, cwd)
 
 
 # ---------------------------------------------------------------------------
@@ -565,12 +679,28 @@ def not_verified(rollout, kata, error: str) -> dict:
     return _result(rollout, kata, None, [], "not verified", None, None, error)
 
 
-class Sandbox:
-    """A temp copy of a kata's repo at its starting commit. Call it with (tool name, arguments)."""
+def _home_aliases(targets: dict) -> dict:
+    """`~/x`, `$HOME/x` and `${HOME}/x` spellings of the paths under your home folder, to the same place."""
+    aliases = {}
+    for home in {os.path.expanduser("~"), os.path.realpath(os.path.expanduser("~"))}:
+        if not home or home == "/" or home.startswith("~"):
+            continue
+        for prefix, target in targets.items():
+            if prefix.startswith(home.rstrip("/") + "/"):
+                rest = prefix[len(home.rstrip("/")):]
+                aliases.update({alias + rest: target for alias in ("~", "$HOME", "${HOME}")})
+    return aliases
 
-    def __init__(self, kata, options: dict, status: dict, scratch: str, clone: str):
+
+class Sandbox:
+    """A temp copy of a kata's repo at its starting commit. Call it with (tool name, arguments).
+
+    `base` is the Verifier's own bare copy, outside the student's folder; only `root` is the student's."""
+
+    def __init__(self, kata, options: dict, status: dict, scratch: str, clone: str, base: str = None):
         self.kata, self.options, self.status = kata, options, status
         self.scratch, self.root = scratch, os.path.realpath(clone)
+        self.base = os.path.realpath(base) if base else None
         self.runner = runner_for(options)
         found = workspace_of(kata)
         local_root = os.path.realpath(status["root"])
@@ -586,6 +716,7 @@ class Sandbox:
         if self.relative and recorded.endswith("/" + self.relative):
             targets[recorded[:-len(self.relative) - 1]] = self.root
         targets[recorded] = self.cwd
+        targets.update(_home_aliases(targets))
         self.prefix_targets = {p: t for p, t in targets.items() if p and p != "/"}
         self.prefixes = sorted(self.prefix_targets, key=len, reverse=True)
         self.kinds, self.blocked = Counter(), Counter()
@@ -600,18 +731,20 @@ class Sandbox:
         """Recorded and local repo paths in a text, moved to `target_root` (the copy, or /work in docker)."""
         if not self.prefixes:
             return text
-        pattern = "(" + "|".join(re.escape(prefix) for prefix in self.prefixes) + r")(?![\w.-])"
+        pattern = r"(?<![\w./~$-])(" + "|".join(re.escape(prefix) for prefix in self.prefixes) + r")(?![\w.-])"
         return re.sub(pattern, lambda m: target_root + self.prefix_targets[m.group(1)][len(self.root):], text)
 
     def _resolve(self, raw):
         """The real path inside the copy for a path the student gave, or None if it escapes."""
         text = str(raw).strip()
-        if not text or text.startswith("~") or "\x00" in text:
+        if not text or "\x00" in text:
             return None
         for prefix in self.prefixes:
             if text == prefix or text.startswith(prefix + "/"):
                 text = self.prefix_targets[prefix] + text[len(prefix):]
                 break
+        if text.startswith("~"):
+            return None
         path = os.path.realpath(text if os.path.isabs(text) else os.path.join(self.cwd, text))
         if path != self.root and not path.startswith(self.root + os.sep):
             return None
@@ -811,10 +944,35 @@ class Sandbox:
 
     # -- the checks ----------------------------------------------------------
 
+    def _locked_git(self, args, index: str):
+        """git over the student's copy with the Verifier's own bare copy as the repo, a scratch index, no
+        global or system config and nothing that runs a program (hooks, fsmonitor, filters' config,
+        external diff, textconv). The copy's own `.git`, which the student can write, is never read."""
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.home, "XDG_CONFIG_HOME": self.home,
+               "LC_ALL": "C", "GIT_DIR": self.base, "GIT_WORK_TREE": self.root, "GIT_INDEX_FILE": index,
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1",
+               "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+        try:
+            done = subprocess.run(["git", *_LOCKED_GIT, *args], capture_output=True, text=True, timeout=GIT_TIMEOUT,
+                                  env=env, cwd=self.scratch, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return -1, ""
+        return done.returncode, done.stdout.strip()
+
     def _diff(self) -> dict:
-        _git(["-C", self.root, "add", "-A"])
-        code, out = _git(["-C", self.root, "diff", "--cached", "--numstat", "HEAD"])
-        _git(["-C", self.root, "reset", "-q"])
+        if not self.base:
+            return None
+        index = os.path.join(self.scratch, f"diff-{uuid.uuid4().hex[:8]}.index")
+        commit = self.status["commit"]
+        try:
+            code = self._locked_git(["read-tree", commit], index)[0]
+            if code == 0:  # a file git cannot index (an empty nested repo) is left out, not the whole diff
+                self._locked_git(["add", "-A", "--ignore-errors"], index)
+                code, out = self._locked_git(["diff", "--cached", "--numstat", "--no-ext-diff", "--no-textconv",
+                                              "--ignore-submodules=all", commit], index)
+        finally:
+            if os.path.exists(index):
+                os.unlink(index)
         if code != 0:
             return None
         files = insertions = deletions = 0
@@ -912,19 +1070,26 @@ def _run(argv, cwd, env, timeout, kill=None) -> dict:
 def open_sandbox(kata_or_entry, options: dict, status: dict = None):
     """A Sandbox over a temp copy of the kata's repo at its starting commit; removed on exit.
 
-    Refuses (ContractError) a kata that cannot be rebuilt. Your repo is only cloned from."""
+    Refuses (ContractError) a kata that cannot be rebuilt. Your repo is only cloned from, and with
+    --no-hardlinks: no file of the copies is a hardlink to one of yours, so the student cannot reach
+    your objects through them. The Verifier's bare copy (for the diff) sits beside the student's
+    folder, not in it, and is not mounted into docker."""
     options = _checked(options)
     status = status or rebuild_status(kata_or_entry, check_local=True, infer=options["infer"])
     require(status["rebuildable"] and status.get("root"), f"the kata cannot be rebuilt: {status['reason']}")
     scratch = tempfile.mkdtemp(prefix="sova-verify-")
     try:
+        base = os.path.join(scratch, "base.git")
         clone = os.path.join(scratch, "work")
-        code, _ = _git(["clone", "--local", "--no-checkout", "--quiet", status["root"], clone])
+        code, _ = _git(["clone", "--bare", "--local", "--no-hardlinks", "--quiet", status["root"], base])
+        require(code == 0, f"git clone of the kata's repo failed (exit {code})")
+        code, _ = _git(["clone", "--local", "--no-hardlinks", "--no-checkout", "--quiet", base, clone])
         require(code == 0, f"git clone of the kata's repo failed (exit {code})")
         code, _ = _git(["-C", clone, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", status["commit"]])
         require(code == 0, f"git checkout of the starting commit failed (exit {code})")
-        _git(["-C", clone, "remote", "remove", "origin"])  # nothing in the copy points back at your repo
-        box = Sandbox(kata_or_entry, options, status, scratch, clone)
+        for repo in (clone, base):  # nothing in the copies points back at your repo or at each other
+            _git(["--git-dir", os.path.join(repo, ".git") if repo == clone else repo, "remote", "remove", "origin"])
+        box = Sandbox(kata_or_entry, options, status, scratch, clone, base)
         if box.runner == "host":
             sys.stderr.write(HOST_WARNING + "\n")
             sys.stderr.flush()

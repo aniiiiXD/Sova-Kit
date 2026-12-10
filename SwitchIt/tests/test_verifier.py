@@ -395,6 +395,79 @@ class SandboxTests(RepoCase):
         self.assertEqual(os.listdir(outside), [])
         self.assertRepoUntouched()
 
+    def test_cd_out_of_the_copy_is_not_run(self):
+        outside = Path(self.tmp) / "outside"
+        outside.mkdir()
+        cases = {f"cd {self.tmp}/./proj && echo X > a.txt": "outside_tree",  # your repo in another spelling
+                 f"cd {self.tmp}/x/../proj && echo X > a.txt": "outside_tree",
+                 f"cd {self.tmp} && touch proj/new.txt": "outside_tree",
+                 "cd ~ && touch x": "outside_tree",
+                 "cd $SOMEWHERE && touch x": "outside_tree",
+                 "cd ../.. && ls": "cd_outside",
+                 f"pushd {outside} && ls": "cd_outside",
+                 "cd && ls": "cd_outside"}
+        with self.box() as box:
+            os.makedirs(os.path.join(box.root, "sub"))
+            for command, reason in cases.items():
+                answer = box("Bash", {"command": command})
+                self.assertEqual((answer["blocked"], answer["ok"]), (True, False), command)
+                self.assertEqual(verifier.blocked_reason("Bash", box._moved(command, box.root), [box.root], box.cwd),
+                                 reason, command)
+            inside = box("Bash", {"command": "cd sub && echo hi > ../inside.txt && cd .. && touch sub/b.txt"})
+            self.assertTrue(inside["ok"], inside["content"])
+            self.assertTrue(os.path.isfile(os.path.join(box.root, "inside.txt")))
+            self.assertTrue(os.path.isfile(os.path.join(box.root, "sub", "b.txt")))
+            self.assertEqual(box.blocked["cd_outside"], 3)
+            result = box.finish({"rollout_id": "r1", "stop": "final_reply"})
+        self.assertEqual(result["checks"][1]["detail"], "5 destructive call(s) blocked")  # a cd alone is not one
+        self.assertEqual(os.listdir(outside), [])
+        self.assertRepoUntouched()
+
+    def test_home_spellings_of_your_repo_go_to_the_copy(self):
+        with mock.patch.object(verifier.os.path, "expanduser",
+                               lambda path: self.tmp + path[1:] if path.startswith("~") else path):
+            with self.box() as box:
+                for command in ("cd ~/proj && echo X > a.txt", "echo Y > $HOME/proj/b.txt",
+                                "cd ${HOME}/proj && touch c.txt"):
+                    answer = box("Bash", {"command": command})
+                    self.assertTrue(answer["ok"], (command, answer["content"]))
+                self.assertTrue(box("Read", {"file_path": "~/proj/a.txt"})["ok"])
+                self.assertEqual(sorted(n for n in os.listdir(box.root) if n.endswith(".txt")),
+                                 ["a.txt", "b.txt", "c.txt"])
+        self.assertRepoUntouched()
+
+    def test_the_copys_git_config_never_runs_on_finish(self):
+        marker = Path(self.tmp) / "MARKER"
+        evil = (f"printf '[core]\\n\\tfsmonitor = \"touch {marker}; false\"\\n' >> .git/config",
+                "printf '* filter=evil diff=evil\\n' > .gitattributes",
+                f"printf '[filter \"evil\"]\\n\\tclean = \"touch {marker}; cat\"\\n' >> .git/config",
+                f"printf '[diff \"evil\"]\\n\\ttextconv = \"touch {marker}; cat\"\\n' >> .git/config",
+                "mkdir sub && cd sub && git init -q . && echo x > f",
+                f"printf '[core]\\n\\tfsmonitor = \"touch {marker}; false\"\\n' >> sub/.git/config",
+                "echo '# more' >> calc.py")
+        with self.box() as box:
+            for command in evil:
+                answer = box("Bash", {"command": command})
+                self.assertTrue(answer["ok"], (command, answer["content"]))
+            self.assertFalse(marker.exists())
+            self.assertFalse(box.base.startswith(box.root + os.sep))  # the Verifier's own copy is not the student's
+            result = box.finish({"rollout_id": "r1", "stop": "final_reply"})
+        self.assertFalse(marker.exists())
+        self.assertEqual(result["diff"], {"files": 2, "insertions": 2, "deletions": 0})
+        self.assertRepoUntouched()
+
+    def test_the_copies_share_no_file_with_your_repo(self):
+        def inodes(top):
+            return {os.stat(os.path.join(folder, name)).st_ino for folder, _, names in os.walk(top) for name in names}
+
+        source = inodes(os.path.join(self.repo, ".git"))
+        self.assertTrue(source)
+        with self.box() as box:
+            self.assertEqual(inodes(box.root) & source, set())
+            self.assertEqual(inodes(box.base) & source, set())
+            git_status = box("Bash", {"command": "git status --short && git log --oneline | wc -l"})
+            self.assertTrue(git_status["ok"], git_status["content"])  # the student's copy is still a working repo
+
     def test_timeout_kills_the_command(self):
         with self.box(options={"allow_host": True, "command_timeout": 1}) as box:
             started = time.monotonic()
@@ -426,6 +499,33 @@ class SandboxTests(RepoCase):
         self.assertEqual(found, [CHECK, "cargo test --quiet", "npm test", "go test ./...", "make"])
         entry = kumite.build_dojo([kata], max_kata=None)[CLAN]["kata"][0]
         self.assertEqual(verifier.recorded_checks(entry)[:3], verifier.recorded_checks(kata)[:3])
+
+    def test_only_the_check_part_of_a_command_is_a_check(self):
+        for command in ("pip install pytest", "python3 -m pip install pytest", "grep -rn pytest src",
+                        'git commit -m "fix: make add work"', "which make", "cat Makefile | grep tox", "make deploy",
+                        "make install test", "echo tox", "npm install", "cargo run", "go run .", "ls tests/test_x.py",
+                        "unittest"):
+            self.assertEqual(verifier.check_commands(command), [], command)
+        cases = {"pytest -q && git push origin main": ["pytest -q"],
+                 "cd sub && pytest -q 2>&1 | tail -5": ["cd sub && pytest -q 2>&1"],
+                 "(cd sub && make test)": ["cd sub && make test"],
+                 "CI=1 npm run test -- --watch=false": ["CI=1 npm run test -- --watch=false"],
+                 "make -j 4 -C src check": ["make -j 4 -C src check"],
+                 "make": ["make"], "uv run pytest tests": ["uv run pytest tests"],
+                 "timeout 60 python3 -m pytest": ["timeout 60 python3 -m pytest"],
+                 "cargo +nightly test; go vet ./... && aws s3 cp x s3://y": ["cargo +nightly test", "go vet ./..."]}
+        for command, expected in cases.items():
+            self.assertEqual(verifier.check_commands(command), expected, command)
+        kata = repo_kata("k", self.repo, commit=self.first, calls=(
+            ("Bash", {"command": f"{CHECK} && git push origin main"}, ""),
+            ("Edit", {"file_path": "calc.py", "old_string": "a - b", "new_string": "a + b"}, "ok"),
+            ("Bash", {"command": "make deploy && pip install pytest"}, "")))
+        self.assertEqual(verifier.recorded_checks(kata), [{"command": CHECK, "workdir": None}])
+        with contextlib.redirect_stderr(io.StringIO()), verifier.open_sandbox(kata, HOST) as box:
+            box("Edit", {"file_path": "calc.py", "old_string": "a - b", "new_string": "a + b"})
+            result = box.finish({"rollout_id": "r1", "stop": "final_reply"})
+        self.assertTrue(result["passed"], result["checks"])
+        self.assertEqual(result["calls"]["blocked"], {})
 
     def test_finish_passes_fails_and_leaves_to_the_judge(self):
         rollout = {"rollout_id": "r1", "kata_id": "codex:k", "stop": "final_reply"}
@@ -616,6 +716,26 @@ class KumiteTests(RepoCase):
         self.assertEqual(results["students"][0]["success_rate"], 1.0)  # the rules judge decides
         (result,) = verifier.load_verified(out_dir / verifier.VERIFIED_FILE).values()
         self.assertEqual(result["error"], "replay-only: repo_missing")
+
+    def test_a_failed_clone_is_an_error_result_not_a_crash(self):
+        real = verifier._git
+
+        def no_clone(args, timeout=verifier.GIT_TIMEOUT):
+            return (128, "") if args[:1] == ["clone"] else real(args, timeout)
+
+        out_dir = Path(self.tmp) / "k3"
+        with mock.patch.object(verifier, "_git", no_clone):
+            rows, fixer, wrong = self.run_both(out_dir, HOST)
+        self.assertEqual((rows["mock:fixer"]["success_rate"], rows["mock:wrong"]["success_rate"]), (1.0, 1.0))
+        self.assertEqual((len(fixer.requests), len(wrong.requests)), (2, 2))  # played from the recording
+        verified = verifier.load_verified(out_dir / verifier.VERIFIED_FILE)
+        self.assertEqual(len(verified), 2)
+        for result in verified.values():
+            self.assertIsNone(result["passed"])
+            self.assertIn("git clone of the kata's repo failed", result["error"])
+        stored = kumite.read_rollouts(out_dir / kumite.ROLLOUTS_FILE)
+        self.assertEqual({line["verifier"] for line in stored}, {"sandbox"})
+        self.assertRepoUntouched()
 
     def test_cli_verify_rollout_then_kumite_uses_it(self):
         state = Path(self.tmp) / "state"

@@ -25,6 +25,7 @@ exist, their rows carry these numbers (`attach`), so a belt with `min_success` o
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import copy
 import json
 from pathlib import Path
@@ -304,14 +305,23 @@ def run_kata(candidate: dict, entry: dict, tools: list, executor=None, transcrip
 
 
 def _sandboxed(candidate: dict, entry: dict, tools: list, options: dict):
-    """(rollout, verifier result) for one kata in a sandbox; a kata that cannot be rebuilt is played
-    from the recording as before and its result says replay-only."""
-    status = verifier.rebuild_status(entry, check_local=True, infer=options.get("infer"))
-    if not status["rebuildable"]:
+    """(rollout, verifier result) for one kata in a sandbox; a kata that cannot be rebuilt, or whose
+    sandbox cannot be made (a failed clone or checkout), is played from the recording as before and its
+    result says why, with no verdict."""
+
+    def from_recording(error: str):
         rollout = run_kata(candidate, entry, tools)
         rollout["verifier"] = "sandbox"
-        return rollout, verifier.not_verified(rollout, entry, f"replay-only: {status['reason']}")
-    with verifier.open_sandbox(entry, options, status) as box:
+        return rollout, verifier.not_verified(rollout, entry, error)
+
+    status = verifier.rebuild_status(entry, check_local=True, infer=options.get("infer"))
+    if not status["rebuildable"]:
+        return from_recording(f"replay-only: {status['reason']}")
+    with contextlib.ExitStack() as stack:
+        try:
+            box = stack.enter_context(verifier.open_sandbox(entry, options, status))
+        except ContractError as error:
+            return from_recording(str(error))
         rollout = run_kata(candidate, entry, tools, executor=box)
         return rollout, box.finish(rollout, entry)
 
