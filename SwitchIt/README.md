@@ -183,7 +183,18 @@ sova forge plan --clan CLAN --method sft         # exact command, machine, durat
 
 `forge dataset` keeps whole conversations, with tool calls and results, in the same shape as a drill. It marks the assistant turns to learn, learns each repeated decision once, cuts examples to `--max-tokens`, and keeps whole sessions apart for validation. It writes nothing if any example shares a session, an opening request or a decision point with the sealed kata or the clan's shuriken drills. The manifest records a digest of every source kata.
 
-`forge plan --method sft` gives the command that stages the run through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`). It trains a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct on one `ml.g5.xlarge`, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. `distill` and `deepdream` plans say what they still need. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
+`forge plan --method sft` gives the command that stages the run through the existing bundle builder (`SwitchUp/LoRA-Route/prepare.py --forge`). It trains a rank-8 LoRA on the pinned Qwen2.5-1.5B-Instruct on one `ml.g5.xlarge`, then replays every drill with the adapter on and off. It passes only if the adapter's gain is clearly above zero. Then duel the served disciple against your sensei as usual. The `deepdream` plan says what it still needs. Launching is yours to approve. Which method to use when, base models, data cleaning, leakage, the gate and the cost per option: [docs/retraining-deep-dive.md](docs/retraining-deep-dive.md).
+
+#### Teacher data
+
+Your own kata are written by the model you use now. When a stronger model might do better at the same decision points, ask it, and train your disciple on its answers.
+
+```sh
+sova forge distill --clan CLAN --teacher KIND:MODEL --max-usd 5 --prices prices.json --remote
+sova forge plan --clan CLAN --method distill     # same run as sft, on the teacher's answers
+```
+
+`forge distill` checks the clan's train kata against the sealed kata and the drills first, and asks nothing and writes nothing if any of them leak. Then it picks up to `--max-points-per-kata` decision points per kata (the same turns `forge dataset` would learn), shows the teacher the conversation so far without the recorded answer, and keeps the teacher's reply as the turn to learn. Every answer is stored in `forge/<clan>/distill/teacher_cache.jsonl` before it is used, so running again asks nothing, and a run stopped by the dollar cap picks up for free. A live teacher needs `--remote`, a price in `--prices` and `--max-usd`; before each call it stops if the call could take the total over the cap, and `spend.json` keeps the running total. The dataset is written only when every chosen point is answered, or with `--partial`. A mock teacher (`mock:canned`) costs nothing and is for trying the flow.
 
 #### Near-duplicate retries stay on one side
 
