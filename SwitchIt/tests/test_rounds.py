@@ -512,5 +512,38 @@ class CommandTests(RoundTestCase):
         self.assertEqual(args.forge_command, "plan")
 
 
+class DpoRoundWithForgeTests(unittest.TestCase):
+    """A dpo round through Forge's own dpo planner (no mocks): both parts are now in one branch."""
+
+    def setUp(self):
+        from tests import test_forge_dpo
+        self.dpo = test_forge_dpo
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = test_forge_dpo.make_state(self.tmp.name)
+
+    def test_too_few_pairs_is_recorded_as_blocked_with_what_it_needs(self):
+        self.dpo.make_bestofn_dataset(self.state, forge.MIN_DPO_PAIRS - 15)
+        made = rounds.new_round(self.state, self.dpo.CLAN, "dpo")
+        self.assertEqual(made["round"]["status"], "blocked")
+        self.assertIs(made["plan"]["launched"], False)
+        self.assertEqual(made["round"]["plan"]["training_method"], "forge-dpo")
+        self.assertIn("sova forge bestofn", made["round"]["plan"]["requires"][0])
+        self.assertIsNone(made["round"]["plan"]["expected_cost_usd"])
+
+    def test_enough_pairs_plan_a_dpo_run_named_after_the_round(self):
+        self.dpo.make_bestofn_dataset(self.state, forge.MIN_DPO_PAIRS + 4, 3)
+        made = rounds.new_round(self.state, self.dpo.CLAN, "dpo")
+        document, plan = made["round"], made["plan"]
+        self.assertEqual(document["status"], "planned")
+        self.assertIs(plan["launched"], False)
+        self.assertEqual(document["dataset"]["pairs"], {"train": forge.MIN_DPO_PAIRS + 4, "validation": 3})
+        self.assertEqual(document["plan"]["training_method"], "forge-dpo")
+        self.assertIn("--method dpo", plan["command"])
+        self.assertIn(f"--job-name {rounds._job_name(document['round_id'])}", plan["command"])
+        self.assertEqual(plan["dataset"]["digest"], document["dataset"]["digest"])
+        self.assertGreater(document["plan"]["expected_cost_usd"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
