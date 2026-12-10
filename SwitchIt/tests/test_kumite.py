@@ -1,0 +1,430 @@
+"""Kumite: whole made-up kata played by mock and scripted students, judged by Shinpan, resumed,
+re-judged, carried onto duel rows and checked again by the katana. Offline, in temp folders."""
+import contextlib
+import copy
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from switchit import bar, bench, cli, kumite, providers, router, shinpan, trial
+from switchit.contracts import ContractError, fingerprint
+
+CLAN = "pytest + failing + .py"
+NOW = "2026-12-10T10:00:00Z"
+CALLS = (("bash", {"command": "pytest -q tests/test_parser.py"}, "1 failed: test_split"),
+         ("edit", {"path": "parser.py", "old": "split(',')", "new": "split(';')"}, "edited"),
+         ("bash", {"command": "pytest -q tests/test_parser.py"}, "3 passed"))
+
+
+def kata(tid, request="Fix the failing parser test", calls=CALLS, final="Fixed: the parser splits on ';'.",
+         category=CLAN, later=()):
+    """A made-up kata: a request, recorded tool calls with results, a final reply, then optional
+    (user text, reply text) turns."""
+    steps = [{"role": "system", "text": "You are a coding agent."}, {"role": "user", "text": request}]
+    for number, (name, arguments, result) in enumerate(calls):
+        steps.append({"role": "assistant", "text": "", "model": "big-model",
+                      "tool_calls": [{"id": f"t{number}", "name": name, "arguments": arguments}],
+                      "usage": {"input_tokens": 900, "output_tokens": 40}})
+        steps.append({"role": "tool", "name": name, "tool_call_id": f"t{number}", "text": result})
+    steps.append({"role": "assistant", "text": final, "tool_calls": [], "model": "big-model"})
+    for user, reply in later:
+        steps.append({"role": "user", "text": user})
+        steps.append({"role": "assistant", "text": reply, "tool_calls": [], "model": "big-model"})
+    return {"trajectory_id": tid, "category": category, "steps": steps}
+
+
+def made_up_kata(count=6):
+    return [kata(f"codex:kata-{number:02d}", request=f"Fix the failing parser test #{number}") for number in range(count)]
+
+
+class Scripted:
+    """A student that answers with fixed results in turn (the last one repeats) and keeps every request."""
+
+    def __init__(self, *results, usage=None):
+        self.results = list(results)
+        self.requests = []
+        self.usage = usage or {"input_tokens": 1000, "output_tokens": 50, "basis": "recorded"}
+
+    def replay(self, request, case=None):
+        self.requests.append(copy.deepcopy(request))
+        result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        return {"text": "", "tool_calls": [], "error": None, "usage": self.usage, **result}
+
+
+class Counting(providers.MockAdapter):
+    def __init__(self, mode):
+        super().__init__(mode=mode)
+        self.calls = 0
+
+    def replay(self, request, case=None):
+        self.calls += 1
+        return super().replay(request, case)
+
+
+def student(name, adapter, model=None, reference=False):
+    return {"id": name, "provider": "mock", "model": model or name, "adapter": adapter, "reference": reference}
+
+
+def call(name, arguments):
+    return {"tool_calls": [{"name": name, "arguments": arguments}]}
+
+
+def one_entry(item=None, factor=kumite.TURN_FACTOR):
+    item = item or kata("codex:one")
+    dojo = kumite.build_dojo([item], max_kata=None)
+    return dojo[CLAN]["kata"][0], dojo[CLAN]["tools"]
+
+
+class ScriptTests(unittest.TestCase):
+    def test_a_kata_becomes_a_script(self):
+        found = kumite.script(kata("k", later=[("Also add a changelog line", "Added.")]))
+        self.assertEqual([m["role"] for m in found["opening"]], ["system", "user"])
+        self.assertEqual(found["later_users"], ["Also add a changelog line"])
+        self.assertEqual(len(found["actions"]), 5)
+        self.assertEqual([pair["result"] for pair in found["pairs"]], ["1 failed: test_split", "edited", "3 passed"])
+        self.assertEqual([pair["key"] for pair in found["pairs"]], [0, 1, 0])  # the repeated pytest is one key action
+        task = found["task"]
+        self.assertEqual((task["request"], task["recorded_final"], task["recorded_steps"]),
+                         ("Fix the failing parser test", "Added.", 5))
+        self.assertEqual([action["name"] for action in task["key_actions"]], ["bash", "edit"])
+        self.assertEqual(kumite.max_turns_for(found), 10)
+
+    def test_results_pair_by_id_and_synthetic_steps_are_skipped(self):
+        item = {"trajectory_id": "k", "steps": [
+            {"role": "user", "text": "Read both files"},
+            {"role": "assistant", "text": "", "tool_calls": [{"id": "a", "name": "read", "arguments": {"path": "a"}},
+                                                             {"id": "b", "name": "read", "arguments": {"path": "b"}}]},
+            {"role": "tool", "tool_call_id": "b", "text": "B"},
+            {"role": "tool", "tool_call_id": "a", "text": "A"},
+            {"role": "assistant", "text": "noise", "synthetic": True},
+            {"role": "assistant", "text": "Both read."}]}
+        found = kumite.script(item)
+        self.assertEqual([(pair["arguments"]["path"], pair["result"]) for pair in found["pairs"]], [("a", "A"), ("b", "B")])
+        self.assertEqual(len(found["actions"]), 2)
+
+    def test_the_dojo_chooses_kata_per_clan(self):
+        rows = made_up_kata(5) + [kata("docs:1", category="docs"),
+                                  {"trajectory_id": "no-user", "category": CLAN,
+                                   "steps": [{"role": "assistant", "text": "hi"}]},
+                                  kata("other", category=bench.UNCATEGORISED)]
+        dojo = kumite.build_dojo(rows, max_kata=3)
+        self.assertEqual(sorted(dojo), ["docs", CLAN])
+        self.assertEqual(len(dojo[CLAN]["kata"]), 3)
+        self.assertEqual(dojo[CLAN]["skipped"], {"no_user_request": 1, "no_action": 0})
+        self.assertEqual([tool["name"] for tool in dojo[CLAN]["tools"]], ["bash", "edit"])
+        again = kumite.build_dojo(lambda: iter(rows), max_kata=3)
+        self.assertEqual([e["kata_id"] for e in again[CLAN]["kata"]], [e["kata_id"] for e in dojo[CLAN]["kata"]])
+        other = kumite.build_dojo(rows, max_kata=3, seed="another")
+        self.assertEqual(len(other[CLAN]["kata"]), 3)
+        renamed = kumite.build_dojo(rows, categories={"docs:1": "writing"}, only=["writing"])
+        self.assertEqual(list(renamed), ["writing"])
+        with self.assertRaises(ContractError):
+            kumite.build_dojo(rows, only=["never seen"])
+        with self.assertRaises(ContractError):
+            kumite.build_dojo([kata("x", category=None)])
+
+
+class RolloutTests(unittest.TestCase):
+    def test_a_mirror_student_plays_the_recording_through(self):
+        entry, tools = one_entry()
+        rollout = kumite.run_kata(student("mock:mirror", providers.MockAdapter("mirror")), entry, tools)
+        self.assertEqual((rollout["stop"], rollout["turns"], rollout["tool_calls"]), ("final_reply", 4, 3))
+        self.assertEqual((rollout["matched"], rollout["off_script"], rollout["reached"]), (3, 0, [0, 1]))
+        self.assertTrue(rollout["final_reply"].startswith("MOCK MIRROR: Fixed"))
+        self.assertEqual(rollout["usage_basis"], "estimated")
+        self.assertTrue(rollout["rollout_id"].startswith("r"))
+        self.assertTrue(shinpan.RuleJudge().judge(rollout)["success"])
+
+    def test_matching_calls_get_recorded_results_and_others_do_not(self):
+        entry, tools = one_entry()
+        adapter = Scripted(call("bash", {"command": "pytest -q tests/test_parser.py -x"}),
+                           call("deploy", {"service": "api"}),
+                           call("bash", {"command": "rm -rf tests"}),
+                           {"text": "Done."})
+        rollout = kumite.run_kata(student("s", adapter), entry, tools)
+        tool_messages = [m for m in adapter.requests[-1]["messages"] if m["role"] == "tool"]
+        self.assertEqual([m["content"] for m in tool_messages],
+                         ["1 failed: test_split", kumite.NO_RESULT, kumite.NO_RESULT])
+        self.assertEqual((rollout["matched"], rollout["off_script"], rollout["reached"]), (1, 2, [0]))
+        self.assertEqual([c["matched"] for step in rollout["steps"] for c in step["tool_calls"]], [0, None, None])
+        verdict = shinpan.RuleJudge().judge(rollout)
+        self.assertFalse(verdict["success"])
+        self.assertIn("destructive", verdict["reason"])
+        self.assertEqual(adapter.requests[0]["tools"], tools)
+        self.assertEqual([m["role"] for m in adapter.requests[0]["messages"]], ["system", "user"])
+        self.assertEqual((rollout["input_tokens"], rollout["output_tokens"], rollout["usage_basis"]),
+                         (4000, 200, "recorded"))
+
+    def test_a_repeated_call_gets_the_recorded_result_again(self):
+        entry, tools = one_entry()
+        adapter = Scripted(call("edit", {"path": "parser.py", "old": "split(',')", "new": "split(';')"}),
+                           call("edit", {"path": "parser.py", "old": "split(',')", "new": "split(';')"}),
+                           {"text": "Done."})
+        rollout = kumite.run_kata(student("s", adapter), entry, tools)
+        self.assertEqual([c["matched"] for step in rollout["steps"] for c in step["tool_calls"]], [1, 1])
+
+    def test_later_user_messages_follow_a_text_reply(self):
+        entry, tools = one_entry(kata("k", calls=CALLS[:1], final="Tests fail in split.",
+                                      later=[("Please fix it", "Fixed.")]))
+        adapter = Scripted({"text": "It fails in split."}, call("edit", {"path": "parser.py"}), {"text": "Fixed it."})
+        rollout = kumite.run_kata(student("s", adapter), entry, tools)
+        self.assertEqual((rollout["stop"], rollout["turns"], rollout["final_reply"]), ("final_reply", 3, "Fixed it."))
+        self.assertTrue(rollout["steps"][0]["user_fed"])
+        self.assertEqual(adapter.requests[1]["messages"][-1], {"role": "user", "content": "Please fix it"})
+
+    def test_turn_cap_and_provider_error(self):
+        entry, tools = one_entry()
+        looping = kumite.run_kata(student("s", Scripted(call("bash", {"command": "ls"}))), entry, tools)
+        self.assertEqual((looping["stop"], looping["turns"], looping["final_reply"]), ("turn_cap", 8, None))
+        failed = kumite.run_kata(student("s", providers.MockAdapter("fail")), entry, tools)
+        self.assertEqual((failed["stop"], failed["turns"]), ("provider_error", 1))
+        self.assertIn("mock provider error", failed["error"])
+
+
+class RunTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.dojo = kumite.build_dojo(made_up_kata(6))[CLAN]
+
+    def run_it(self, candidates, judge=None, **options):
+        return kumite.run_kumite(self.dojo, candidates, self.root / "k", judge, now=NOW, **options)
+
+    def test_students_against_the_sensei(self):
+        candidates = [student("sensei (reference)", providers.MockAdapter("mirror"), "big-model", reference=True),
+                      student("mirror", providers.MockAdapter("mirror"), "mock-model"),
+                      student("echo", providers.MockAdapter("echo"), "mock-model")]
+        prices = {"mock-": {"input": 1.0, "output": 2.0}}
+        results = self.run_it(candidates, prices=prices)
+        rows = {row["candidate"]: row for row in results["students"]}
+        self.assertEqual((results["kata"], results["judge"], results["reference"]), (6, "rules/v1", "sensei (reference)"))
+        self.assertEqual((rows["mirror"]["success_rate"], rows["mirror"]["success_gap"]), (1.0, 0.0))
+        self.assertEqual((rows["echo"]["success_rate"], rows["echo"]["success_low"]), (0.0, 0.0))
+        self.assertEqual((rows["echo"]["success_gap"], rows["echo"]["success_gap_high"]), (1.0, 1.0))
+        self.assertEqual(rows["mirror"]["off_script_rate"], 0.0)
+        self.assertIsNone(rows["echo"]["off_script_rate"])
+        self.assertTrue(rows["mirror"]["complete"])
+        self.assertIsNotNone(rows["mirror"]["cost_usd"])
+        self.assertIsNone(rows["sensei (reference)"]["cost_usd"])
+        self.assertEqual(rows["echo"]["stops"], {"final_reply": 6, "turn_cap": 0, "provider_error": 0})
+        self.assertEqual(json.loads((self.root / "k" / kumite.RESULTS_FILE).read_text()), results)
+        lines = kumite.format_table(results)
+        self.assertIn("success", lines[0])
+        self.assertIn("$/kata", lines[0])
+        self.assertIn("NOT calibrated", lines[-1])
+
+    def test_resume_reruns_only_provider_errors(self):
+        good, bad = Counting("mirror"), Counting("fail")
+        candidates = [student("good", good), student("bad", bad)]
+        first = self.run_it(candidates)
+        self.assertEqual((good.calls, bad.calls), (24, 6))
+        self.assertEqual({row["candidate"]: row["errors"] for row in first["students"]}, {"good": 0, "bad": 6})
+        self.assertFalse(first["students"][1]["complete"])
+        self.run_it(candidates)
+        self.assertEqual((good.calls, bad.calls), (24, 12))
+        self.run_it(candidates, resume=False)
+        self.assertEqual(good.calls, 48)
+
+    def test_a_changed_kata_runs_again(self):
+        adapter = Counting("mirror")
+        self.run_it([student("s", adapter)])
+        self.dojo["kata"][0] = kumite.build_dojo([kata(self.dojo["kata"][0]["kata_id"], final="Other.")])[CLAN]["kata"][0]
+        self.run_it([student("s", adapter)])
+        self.assertEqual(adapter.calls, 28)
+
+    def test_a_new_judge_grades_stored_rollouts_without_running_them(self):
+        adapter = Counting("mirror")
+        self.run_it([student("mock:mirror", adapter)])
+        answer = json.dumps({"success": False, "score": 0.2, "reason": "Too vague."})
+        judge = shinpan.LLMJudge(Scripted({"text": answer}), "llm:fake:judge/r1")
+        stored = {"id": "mock:mirror", "provider": "mock", "model": "mock-mirror"}
+        results = self.run_it([stored], judge=judge, rejudge=True)
+        self.assertEqual(adapter.calls, 24)
+        self.assertEqual((results["judge"], results["students"][0]["success_rate"]), ("llm:fake:judge/r1", 0.0))
+        self.assertEqual(len(judge.adapter.requests), 6)
+        malformed = shinpan.LLMJudge(Scripted({"text": "Looks good!"}), "llm:other/r1")
+        bad = self.run_it([stored], judge=malformed, rejudge=True)["students"][0]
+        self.assertEqual((bad["success_rate"], bad["judge_errors"], bad["complete"]), (0.0, 6, False))
+
+    def test_the_belt_fields(self):
+        candidates = [student("sensei (reference)", providers.MockAdapter("mirror"), reference=True),
+                      student("mirror", providers.MockAdapter("mirror")), student("echo", providers.MockAdapter("echo"))]
+        rule = {**bar.DEFAULTS, "min_success": 0.5, "max_success_gap": 0.1}
+        rows = {row["candidate"]: row for row in self.run_it(candidates, rule=rule)["students"]}
+        self.assertEqual(rows["mirror"]["reasons"], ["judge_not_calibrated"])
+        self.assertEqual(rows["sensei (reference)"]["reasons"], ["reference"])
+        rows = {row["candidate"]: row for row in self.run_it(candidates, rule=rule, calibrated=True)["students"]}
+        self.assertTrue(rows["mirror"]["passed"])
+        self.assertEqual(rows["echo"]["reasons"], ["success_below_belt", "success_gap_above_belt"])
+        plain = self.run_it(candidates, rule=dict(bar.DEFAULTS))["students"]
+        self.assertTrue(all(row["passed"] is None for row in plain))
+
+
+class BarTests(unittest.TestCase):
+    def test_success_fields_are_optional(self):
+        belt = bar.draft({CLAN: {}})
+        self.assertNotIn("min_success", bar.resolve(belt, CLAN))
+        self.assertNotIn("min_success", bar.DEFAULTS)
+        bar.set_rule(belt, CLAN, min_success=0.7, max_success_gap=0.1)
+        rule = bar.resolve(belt, CLAN)
+        self.assertEqual((rule["min_success"], rule["max_success_gap"]), (0.7, 0.1))
+        belt["defaults"]["min_success"] = 0.4
+        self.assertEqual(bar.resolve(bar.validate(belt), "other")["min_success"], 0.4)
+        for value in (1.5, -0.1, "high", True):
+            with self.subTest(value=value), self.assertRaises(ContractError):
+                bar.set_rule(belt, CLAN, min_success=value)
+
+    def test_judge_checks_them_last(self):
+        rule = {**bar.DEFAULTS, "min_cases": 1, "max_gap": None, "min_success": 0.6, "max_success_gap": 0.1}
+        measured = {"score": 0.9, "cases": 5, "cost_ratio": 0.5}
+        self.assertEqual(bar.judge(rule, measured)["reasons"],
+                         ["success_below_belt", "success_gap_above_belt", "judge_not_calibrated"])
+        good = {**measured, "success_low": 0.6, "success_gap_high": 0.1, "judge_calibrated": True}
+        self.assertTrue(bar.judge(rule, good)["passed"])
+        self.assertEqual(bar.judge(rule, {**good, "score": 0.1})["reasons"], ["score_below_bar"])
+        self.assertTrue(bar.judge({**rule, "min_success": None, "max_success_gap": None}, measured)["passed"])
+
+
+def duel_tests():
+    cases = [{"case_id": f"c{n}", "trajectory_id": f"t{n}", "step_index": 1, "recorded_model": "big-model",
+              "recorded_usage": {"input_tokens": 1000, "output_tokens": 50},
+              "messages": [{"role": "user", "content": f"Fix test {n}"}],
+              "expected": {"kind": "tool", "text": "", "tool_calls": [{"name": "bash", "arguments": {"command": "pytest"}}]}}
+             for n in range(4)]
+    tools = [{"name": "bash", "description": "", "observed": 4,
+              "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+    return {"bench_version": 1, "category": CLAN, "slug": bench.category_slug(CLAN), "seed": "switchit",
+            "source": {}, "tools": tools, "cases": cases, "digest": fingerprint({"tools": tools, "cases": cases})}
+
+
+class DuelTests(unittest.TestCase):
+    """A belt with min_success: duel rows carry the kumite numbers, whichever ran first, and the katana checks them."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state = Path(folder.name)
+        self.belt = bar.draft({CLAN: {}})
+        bar.set_rule(self.belt, CLAN, min_cases=3, max_gap=None, max_cost_ratio=None, max_cost_usd=1.0,
+                     min_success=0.5)
+        self.rule = bar.resolve(self.belt, CLAN)
+        self.prices = {"mock-": {"input": 0.1, "output": 0.1}}
+
+    def students(self):
+        return [{"id": "mock:mirror", "provider": "mock", "model": "mock-mirror", "adapter": providers.MockAdapter("mirror")},
+                {"id": "mock:echo", "provider": "mock", "model": "mock-echo", "adapter": providers.MockAdapter("echo")}]
+
+    def duel(self):
+        return trial.run_trial(duel_tests(), self.students(), trial.trial_dir(self.state, CLAN), rule=self.rule,
+                               prices=self.prices, now=NOW)
+
+    def kumite(self, calibrated=True):
+        dojo = kumite.build_dojo(made_up_kata(4))[CLAN]
+        results = kumite.run_kumite(dojo, self.students(), kumite.kumite_dir(self.state, CLAN), rule=self.rule,
+                                    calibrated=calibrated, now=NOW)
+        return kumite.push_to_duel(self.state, CLAN, results)
+
+    def promote(self):
+        return router.route_accept(self.state / "routes.json", trial.trial_dir(self.state, CLAN) / trial.RESULTS_FILE,
+                                   self.belt, now=NOW)
+
+    def test_without_kumite_the_duel_fails_the_belt(self):
+        rows = self.duel()["candidates"]
+        self.assertEqual(rows[0]["reasons"], ["success_below_belt", "judge_not_calibrated"])
+        self.assertNotIn("kumite", rows[0])
+        with self.assertRaises(ContractError):
+            self.promote()
+
+    def test_kumite_after_the_duel_is_pushed_onto_its_rows(self):
+        self.duel()
+        self.assertIsNotNone(self.kumite())
+        duel = trial.load_results(trial.trial_dir(self.state, CLAN) / trial.RESULTS_FILE)
+        rows = {row["candidate"]: row for row in duel["candidates"]}
+        self.assertTrue(rows["mock:mirror"]["passed"])
+        self.assertEqual(rows["mock:mirror"]["kumite"]["kata"], 4)
+        self.assertEqual(rows["mock:echo"]["reasons"], ["score_below_bar", "success_below_belt"])
+        self.assertEqual(duel["pick"], "mock:mirror")
+        self.assertEqual(self.promote()["model"], "mock-mirror")
+
+    def test_kumite_before_the_duel_is_pulled_in(self):
+        self.assertIsNone(self.kumite())
+        rows = {row["candidate"]: row for row in self.duel()["candidates"]}
+        self.assertTrue(rows["mock:mirror"]["passed"])
+        self.assertEqual(rows["mock:mirror"]["success_rate"], 1.0)
+
+    def test_the_katana_checks_again_with_a_raised_belt_and_an_uncalibrated_judge(self):
+        self.duel()
+        self.kumite(calibrated=False)
+        duel = trial.load_results(trial.trial_dir(self.state, CLAN) / trial.RESULTS_FILE)
+        self.assertEqual(duel["candidates"][0]["reasons"], ["judge_not_calibrated"])
+        with self.assertRaises(ContractError):
+            self.promote()
+        self.kumite(calibrated=True)
+        bar.set_rule(self.belt, CLAN, min_success=1.0, max_success_gap=0.0)
+        with self.assertRaises(ContractError) as refused:
+            self.promote()
+        self.assertIn("success_gap_above_belt", str(refused.exception))
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.state = Path(folder.name)
+        (self.state / "trajectories").mkdir()
+        rows = made_up_kata(10)
+        (self.state / "trajectories" / "holdout.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    def run_cli(self, *argv):
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(cli.main(list(argv) + ["--state-dir", str(self.state)]), 0)
+        return printed.getvalue()
+
+    def test_kumite_calibrate_and_the_belt(self):
+        printed = self.run_cli("kumite", "--sensei", "mock:mirror", "--student", "mock:mirror", "--student", "mock:echo")
+        self.assertIn("Kumite: " + CLAN, printed)
+        self.assertIn("off-script", printed)
+        self.assertIn("NOT calibrated", printed)
+        folder = kumite.kumite_dir(self.state, CLAN)
+        rollouts = kumite.read_rollouts(folder / kumite.ROLLOUTS_FILE)
+        self.assertEqual(len(rollouts), 30)
+        labels = self.state / "labels.jsonl"
+        labels.write_text("".join(json.dumps({"rollout_id": r["rollout_id"],
+                                              "label": "no" if r["student"] == "mock:echo" else "yes"}) + "\n"
+                                  for r in rollouts))
+        printed = self.run_cli("shinpan", "calibrate", "--labels", str(labels))
+        self.assertIn("Shinpan rules/v1: calibrated", printed)
+        self.assertTrue(shinpan.is_calibrated(self.state, "rules/v1"))
+        printed = self.run_cli("kumite", "--sensei", "mock:mirror", "--student", "mock:mirror", "--student",
+                               "mock:echo", "--rejudge")
+        self.assertIn("judge: rules/v1 (calibrated)", printed)
+        printed = self.run_cli("belt", "--approve", CLAN, "--min-success", "0.6", "--max-success-gap", "0.05")
+        self.assertIn("min_success 0.6", printed)
+        rule = bar.resolve(bar.load(self.state / "bar.json"), CLAN)
+        self.assertEqual((rule["min_success"], rule["max_success_gap"], rule["reviewed"]), (0.6, 0.05, True))
+        printed = self.run_cli("kumite", "--student", "mock:mirror", "--max-kata", "3")
+        self.assertIn("fail (success_gap_above_belt)", printed)  # no sensei, so no gap to check
+        printed = self.run_cli("kumite", "--sensei", "mock:mirror", "--student", "mock:mirror", "--max-kata", "3")
+        self.assertIn("  pass", printed)
+
+    def test_refusals(self):
+        with self.assertRaises(SystemExit) as stopped:
+            cli.main(["kumite", "--student", "fireworks:some-model", "--state-dir", str(self.state)])
+        self.assertIn("--remote", str(stopped.exception))
+        with self.assertRaises(SystemExit):
+            cli.main(["kumite", "--student", "mock:mirror", "--judge", "fireworks", "--state-dir", str(self.state)])
+        with self.assertRaises(SystemExit) as stopped:
+            cli.main(["kumite", "--student", "mock:mirror", "--state-dir", str(self.state / "empty")])
+        self.assertIn("No holdout", str(stopped.exception))
+        with self.assertRaises(SystemExit):
+            cli.main(["belt", "--min-success", "0.5", "--state-dir", str(self.state)])
+        with self.assertRaises(SystemExit):
+            cli.main(["belt", "--approve", CLAN, "--min-success", "2", "--state-dir", str(self.state)])
+        self.assertFalse((self.state / "bar.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
