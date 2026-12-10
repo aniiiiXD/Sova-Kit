@@ -2,12 +2,12 @@
 
 Written 11 December 2026. Spec version **1**.
 
-`sova forge plan` and `sova forge round new` write a **training spec** next to the plan. It is one JSON file that says everything a training run needs and nothing about where it runs: the data (with digests), the base model, the method, the hyperparameters and LoRA settings, what to hand back, how the result is judged, and what the data is guaranteed not to contain. Any GPU or provider can run it. The kit never launches it.
+`api.training_plan` and `api.new_round` write a **training spec** next to the plan. It is one JSON file that says everything a training run needs and nothing about where it runs: the data (with digests), the base model, the method, the hyperparameters and LoRA settings, what to hand back, how the result is judged, and what the data is guaranteed not to contain. Any GPU or provider can run it. The kit never launches it.
 
-- `sova forge plan --clan CLAN --method sft` writes `forge/<clan>/spec-sft.json` (and `plan-sft.json`).
-- `sova forge round new --clan CLAN --method sft` writes `rounds/<id>/spec.json` (and `plan.json`).
+- `api.training_plan("CLAN", "sft")` writes `forge/<clan>/spec-sft.json` (and `plan-sft.json`).
+- `api.new_round("CLAN", "sft")` writes `rounds/<id>/spec.json` (and `plan.json`).
 
-The plan is about cost and approval. With `--runner sagemaker` it also holds one way to run the spec: Amazon SageMaker through the reference runner in `SwitchUp/LoRA-Route/prepare.py`. The default is `--runner none`, which means you run the spec yourself.
+The plan is about cost and approval. With `runner="sagemaker"` it also holds one way to run the spec: Amazon SageMaker through the reference runner in `SwitchUp/LoRA-Route/prepare.py`. The default is `runner="none"`, which means you run the spec yourself.
 
 ## What is in it
 
@@ -21,7 +21,7 @@ The plan is about cost and approval. With `--runner sagemaker` it also holds one
 | `lora` | `rank` 8, `alpha` 16, `dropout` 0, `target_modules` `q_proj` and `v_proj`, `bias` none. |
 | `training` | `objective` (`sft` or `dpo`), the loss in words, `epochs`, `batch_size`, `learning_rate`, `optimizer`, `max_tokens`, and `rules`: how the reference runner renders, cuts and skips rows (below). DPO adds `beta`. |
 | `dataset` | `path`, `digest`, `built_by`, and every file with its `sha256`, `role`, `format` and row counts; the `tools` the clan uses (JSON Schema parameters); the token budget and estimates. |
-| `output` | What to hand back: a PEFT LoRA adapter (`adapter_model.safetensors`, `adapter_config.json`), or the adapter merged into the base weights. Plus a `serve` example and the `sova endpoint add` line to run next. |
+| `output` | What to hand back: a PEFT LoRA adapter (`adapter_model.safetensors`, `adapter_config.json`), or the adapter merged into the base weights. Plus a `serve` example and the `api.register_endpoint(...)` call to make next. |
 | `evaluation` | The drills (`path`, `digest`, `cases`), the replay settings (greedy, 256 new tokens, 16,384-token context), the scorer, `gate` (the check that keeps or discards the round, `decides: true`) and `worker_check` (the reference runner's own quick check, `decides: false`). |
 | `leakage` | The guarantees the dataset was built under, and the counts of the check that was run (`leaks` is always 0, since a leaking dataset is refused). |
 | `teacher` | For `distill`: who wrote the answers and what they cost. |
@@ -82,18 +82,20 @@ vllm serve Qwen/Qwen2.5-1.5B-Instruct --revision <base_model.revision> \
 
 Then name it once. The kit stores the address and the **name** of the environment variable that holds the key, never the key:
 
-```sh
-export MY_GPU_KEY=...                        # only if your server wants one
-sova endpoint add --name my-disciple --base-url http://127.0.0.1:8000/v1 --model disciple --key-env MY_GPU_KEY
-sova endpoint check --name my-disciple       # offline: is the record valid, is the variable set?
-sova endpoint check --name my-disciple --remote   # one tiny made-up request; prints status and latency only
+```python
+# MY_GPU_KEY is set in the environment, only if your server wants one
+from switchit import api
+
+api.register_endpoint("my-disciple", base_url="http://127.0.0.1:8000/v1", model="disciple", key_env="MY_GPU_KEY")
+api.check_endpoint("my-disciple")               # offline: is the record valid, is the variable set?
+api.check_endpoint("my-disciple", remote=True)  # one tiny made-up request; returns status and latency only
 ```
 
-Plain `http` is accepted only for this machine (the name `localhost`, or a loopback address such as `127.0.0.1` or `::1`); a server elsewhere needs `https`, or `--allow-http` if you accept that risk on your own network. `--key-env` must be a variable of the endpoint's own: another provider's (`OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`...) is refused unless `--allow-provider-key`. A redirect from the server is never followed, so the key only ever goes to the address you named.
+Plain `http` is accepted only for this machine (the name `localhost`, or a loopback address such as `127.0.0.1` or `::1`); a server elsewhere needs `https`, or `allow_http=True` if you accept that risk on your own network. `key_env` must be a variable of the endpoint's own: another provider's (`OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`...) is refused unless `allow_provider_key=True`. A redirect from the server is never followed, so the key only ever goes to the address you named.
 
 ## Judge it, from anywhere
 
-Wherever the model runs, the round is kept or discarded by **`sova forge round results`**: a paired replay of the trained model and the base on the clan's drills, judged by `switchit.grading.compare_results` (the spec's `evaluation.gate`). Each drill is sent with temperature 0 and at most 256 new tokens and scored with `switchit.bench.score_action`. A tool drill passes at a score of 0.5 or more; a text drill passes when its score above the 0.5 any reply earns is at least half of what is left. With the defaults the round is kept only when all of these hold:
+Wherever the model runs, the round is kept or discarded by **`api.round_results`**: a paired replay of the trained model and the base on the clan's drills, judged by `switchit.grading.compare_results` (the spec's `evaluation.gate`). Each drill is sent with temperature 0 and at most 256 new tokens and scored with `switchit.bench.score_action`. A tool drill passes at a score of 0.5 or more; a text drill passes when its score above the 0.5 any reply earns is at least half of what is left. With the defaults the round is kept only when all of these hold:
 
 - at least 30 paired drills;
 - more drills repaired (base failed, trained passed) than regressed;
@@ -101,31 +103,31 @@ Wherever the model runs, the round is kept or discarded by **`sova forge round r
 - the 95% range of the pass-rate gain (paired bootstrap) is above zero, and so is the 95% range of the score gain;
 - none of the drills the base passed regressed (when the base passed none, this check does not apply).
 
-`--min-cases`, `--alpha`, `--pass-threshold`, `--max-regression-set-regressions` and `--mode noninferior --margin` change these.
+`min_cases`, `alpha`, `pass_threshold`, `max_regression_set_regressions` and `mode="noninferior"` with `margin` change these.
 
 The reference runner also computes its own quick check (`evaluation.worker_check`: the mean score gain's 95% range above zero over at least 10 drills) and writes it to its `report.json`. That check is advisory; it does not decide the round.
 
-```sh
-sova forge round evaluate --round ID --endpoint my-disciple --base-endpoint my-base --remote [--max-usd 2 --prices prices.json]
-sova forge round results --round ID --evaluated
+```python
+api.evaluate_round(round_id, "my-disciple", base_endpoint="my-base", remote=True, max_usd=2, prices="prices.json")
+api.round_results(round_id, evaluated=True)      # {"passed": True | False, "verdict": ..., ...}
 ```
 
-`round evaluate` sends the round's drills to your endpoint (and to the base, served the same way without the adapter) and writes `rounds/<id>/evaluate/<endpoint>/candidate.json`, `base.json` and `replay.json`. Instead of `--base-endpoint`, `--base-results FILE` reuses a base side you already have (a `replay.json` or a list of scored results).
+`evaluate_round` sends the round's drills to your endpoint (and to the base, served the same way without the adapter) and writes `rounds/<id>/evaluate/<endpoint>/candidate.json`, `base.json` and `replay.json`. Instead of `base_endpoint`, `base_results=FILE` reuses a base side you already have (a `replay.json` or a list of scored results).
 
 - A drill whose prompt (estimated, since the kit has no tokenizer) plus 256 tokens does not fit 16,384 tokens is skipped on both sides and never sent, as the worker skips it.
 - A drill where either side errored (an HTTP error, a timeout, a refused context) is left out of the pairing. It is never counted as a fail for that side.
-- An evaluation that left drills out for errors, or stopped early (`--max-cases`, which takes the first N drills, or the `--max-usd` cap) is **partial**. `round results --evaluated` refuses it unless `--allow-partial`.
+- An evaluation that left drills out for errors, or stopped early (`max_cases`, which takes the first N drills, or the `max_usd` cap) is **partial**. `round_results(round_id, evaluated=True)` refuses it unless `allow_partial=True`.
 
-`round results --evaluated` runs the same comparison as for the reference runner's `replay.json`. `round.json`, the gate's inputs and the report record the endpoint and its fingerprint, how many drills were evaluated, paired, errored and skipped, and whether the run was partial. Then duel the endpoint against your sensei: `sova duel --student endpoint:my-disciple --remote ...`.
+`round_results(round_id, evaluated=True)` runs the same comparison as for the reference runner's `replay.json`. `round.json`, the gate's inputs and the report record the endpoint and its fingerprint, how many drills were evaluated, paired, errored and skipped, and whether the run was partial. Then compare the endpoint with your sensei: `api.compare_models(["endpoint:my-disciple"], reference="KIND:MODEL", remote=True, ...)`.
 
 ## Use it
 
-`endpoint:NAME` works wherever a model goes: `duel --student`, `kumite --student`, `recheck`, `forge bestofn --student`, `forge distill --teacher`, `replay --target`. `sova katana promote --clan CLAN --endpoint NAME` routes a clan to it once it has earned the belt, and `sova perch --strike` answers that clan's calls from it, reading the key from the variable at call time, never forwarding the client's key, and falling back to the model the client asked for on any failure.
+`endpoint:NAME` works wherever a model goes: `api.compare_models` and `api.run_whole_tasks` candidates, `api.recheck`, the `api.best_of_n` student, the `api.distill` teacher, `api.replay_cases(target=...)`. `api.promote_route("CLAN", endpoint="NAME")` routes a clan to it once it has earned the belt, and `api.start_relay(live=True)` answers that clan's calls from it, reading the key from the variable at call time, never forwarding the client's key, and falling back to the model the client asked for on any failure.
 
-A duel records the endpoint's fingerprint (kind, address, model, SageMaker name and region, key variable), and the route keeps it. If the record changes after that, `katana promote` refuses the old duel, and Perch sends that clan's calls to the client's model until you duel and promote again. `endpoint add --replace` and `endpoint remove` refuse a name a route uses, unless `--force`.
+A duel records the endpoint's fingerprint (kind, address, model, SageMaker name and region, key variable), and the route keeps it. If the record changes after that, `promote_route` refuses the old duel, and Perch sends that clan's calls to the client's model until you compare and promote again. `register_endpoint(replace=True)` and `remove_endpoint` refuse a name a route uses, unless `force=True`.
 
 ## What the spec does not promise
 
 - The time and cost estimates in the plan are for the reference runner's machine and are guesses until a first run.
-- How a given server parses tool calls is the server's business; `--tool-call-parser hermes` is what vLLM uses for the Qwen 2.5 family. Check a few drills by hand with `sova endpoint check --remote` and a small `round evaluate --max-cases 5` before a full run.
+- How a given server parses tool calls is the server's business; `--tool-call-parser hermes` is what vLLM uses for the Qwen 2.5 family. Check a few drills by hand with `api.check_endpoint(name, remote=True)` and a small `api.evaluate_round(..., max_cases=5)` before a full run.
 - A trainer that renders the chat template differently from the base model's own will train on different tokens than the gate replays.

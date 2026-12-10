@@ -1,6 +1,6 @@
 # Grading: how Sova Kit tests its own trajectories, clans and retraining
 
-Written in plain language. Each section says what is checked, how, and whether it can run offline today. `sova grading` (code in [grading.py](../switchit/grading.py), tests in [test_grading.py](../tests/test_grading.py)) automates what is marked **offline, automated**.
+Written in plain language. Each section says what is checked, how, and whether it can run offline today. `api.grade_job_types` and `api.retrain_gate` (code in [grading.py](../switchit/grading.py), tests in [test_grading.py](../tests/test_grading.py)) automates what is marked **offline, automated**.
 
 The rule behind all of it: a test needs an answer key that was fixed before the thing under test ran. For trajectories and clans the key is a planted corpus whose kinds of work are known. For retraining it is a frozen held-out suite. On real data there is no key, so only structure, stability and agreement are measured, and only counts and scores are printed, never content.
 
@@ -71,31 +71,33 @@ Reading the numbers. Purity alone rewards many small clans, so read it beside NM
 
 ## 4. Retraining
 
-Retraining (a LoRA adapter; see `SwitchUp/LoRA-Route/README.md`, worker in `SwitchUp/Retraining/worker.py`) is graded by comparing the adapter with the base model on the same cases. The method, and what `sova grading retrain` checks from two results files:
+Retraining (a LoRA adapter; see `SwitchUp/LoRA-Route/README.md`, worker in `SwitchUp/Retraining/worker.py`) is graded by comparing the adapter with the base model on the same cases. The method, and what `api.retrain_gate` checks from two results files:
 
 | Rule | Why | Status |
 | --- | --- | --- |
 | Frozen held-out suite, fixed (and its digest recorded) before training starts | Otherwise cases can be picked, or training can drift toward them | method; digests are checked, the freezing time is **not automated** |
 | Paired: base and adapter run on identical starting states, same instructions, same fixtures | Removes case difficulty from the comparison | method in the worker's paired replay; `retrain` requires the same case ids in both files |
 | Every case answered by both | A crash is not a pass or a fail | automated (`every_case_answered`) |
-| Regression set: old behaviour that already worked, marked `suite: regression`, must not break | Retraining can repair one thing and break another | automated (`regression_set_holds`; having none fails the gate). With `forge round results --replay` the set is the drills the base passed; when the base passed none, no drill can regress, so `regression_set_present` is marked not applicable (the report says so, and that behaviour outside the drills is not covered) and the other checks decide |
+| Regression set: old behaviour that already worked, marked `suite: regression`, must not break | Retraining can repair one thing and break another | automated (`regression_set_holds`; having none fails the gate). With `api.round_results(round_id, replay=...)` the set is the drills the base passed; when the base passed none, no drill can regress, so `regression_set_present` is marked not applicable (the report says so, and that behaviour outside the drills is not covered) and the other checks decide |
 | Minimum sample size: 30 paired cases by default | Under that, one case swings the result | automated (`enough_cases`) |
 | Exact McNemar test on the discordant pairs (repaired against regressed), two-sided, alpha 0.05 | The right test for paired pass/fail | automated |
 | Paired bootstrap interval (5000 resamples, fixed seed) of the pass-rate difference; also of the score difference when every case has a score | Size of the gain, not only whether there is one | automated |
-| Train/eval leakage: digests of the training data (case text, case and spacing ignored) must not include any evaluation case | A model that saw the test proves nothing | automated with `--train-digests`; it fails if asked and the candidate file has no digests. The worker's `replay.json` has none, so `round results --replay` gives each drill the `grading.digest` of its opening request, from the drills named in the round's manifest (refused up front if they are gone or changed); give training digests the same way |
+| Train/eval leakage: digests of the training data (case text, case and spacing ignored) must not include any evaluation case | A model that saw the test proves nothing | automated with `train_digests`; it fails if asked and the candidate file has no digests. The worker's `replay.json` has none, so `round results --replay` gives each drill the `grading.digest` of its opening request, from the drills named in the round's manifest (refused up front if they are gone or changed); give training digests the same way |
 | Cost and latency: candidate over base, optional limits | A cheaper model must be cheaper; a slower one must say so | automated when `cost_usd` and `latency_ms` are in the files and limits are given |
 | Real training and replay | Model loading, the adapter actually serving | **needs GPUs** (one SageMaker `ml.g5.xlarge`); not run here |
 
 **What a pass is.** Mode `improve` (default): more cases repaired than regressed, McNemar p at most 0.05, the low end of the 95% interval above zero, nothing regressed in the regression suite, at least 30 paired cases, the same cases in both files, no leakage, and any cost and latency limits met. Mode `noninferior` (a smaller or cheaper candidate that should be as good): the low end of the interval stays above minus a margin (0.05 by default), other rules the same. The exit code is 1 on a fail, with the reasons printed. At 50 to 60 cases the interval is wide: with a margin of 0.05 only a candidate that changed almost nothing passes, so choose the margin and the sample size together.
 
-Results files: a JSON list of per-case records, an object with `cases` or `results`, an object of id to record, or JSON lines. A record has `case_id` (or `id`) and `passed`, or `verdict`/`outcome` of pass or fail, or a `score` (a pass at `--pass-threshold`, 0.5 by default); optional `suite`, `digest`, `cost_usd`, `latency_ms`.
+Results files: a JSON list of per-case records, an object with `cases` or `results`, an object of id to record, or JSON lines. A record has `case_id` (or `id`) and `passed`, or `verdict`/`outcome` of pass or fail, or a `score` (a pass at `pass_threshold`, 0.5 by default); optional `suite`, `digest`, `cost_usd`, `latency_ms`.
 
 ## Running it
 
-```sh
-sova grading clans --planted                 # planted corpus: recovery, stability, split, classifier, drift
-sova grading clans                           # your store (--state-dir): counts and scores only
-sova grading retrain --base base.json --candidate adapter.json [--train-digests d.json] [--mode noninferior]
+```python
+from switchit import api
+
+api.grade_job_types(planted=True)       # planted corpus: recovery, stability, split, classifier, drift
+api.grade_job_types()                   # your store (state_dir=): counts and scores only
+api.retrain_gate("base.json", "adapter.json", train_digests="d.json", mode="noninferior")
 ```
 
 Measured on the planted corpus (30 sessions per kind, about 190 traces): purity at least 0.989, NMI at least 0.968, ARI at least 0.971 over seeds 0 to 2. At 16 sessions per kind Roost sometimes merged two kinds into one clan (purity about 0.8 in three of six seeds): with about 100 trajectories, expect that. A new kind of work was refused ("unsure") in about a quarter to three quarters of cases, not always, so the unsure rate is a drift hint, not a detector.

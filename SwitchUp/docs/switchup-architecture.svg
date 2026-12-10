@@ -220,8 +220,8 @@
   <g id="entry-points">
     <rect x="48" y="1164" width="1704" height="77" rx="9" fill="#f0f3f7" stroke="#d2d9e3"/>
     <path d="M570 1178V1227M1177 1178V1227" stroke="#cfd7e1" stroke-width="1"/>
-    <text x="72" y="1192" class="tag">CLI AND MCP</text>
-    <text x="72" y="1220" class="body">switchup improve cycle · switchup_*</text>
+    <text x="72" y="1192" class="tag">PYTHON API</text>
+    <text x="72" y="1220" class="body">api.run_update_cycle · switchit.api</text>
     <text x="595" y="1192" class="tag">LOCAL API</text>
     <text x="595" y="1220" class="body">/api/switchup/projects/{project}/invoke</text>
     <text x="1201" y="1192" class="tag">DASHBOARD</text>

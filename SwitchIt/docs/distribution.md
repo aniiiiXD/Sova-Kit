@@ -1,30 +1,21 @@
 # Distribution surfaces
 
-SwitchIt has one Python execution engine and separate delivery surfaces. The Node package now launches Python; the duplicate TypeScript engine has been removed from `harness-js/`.
+SwitchIt is one Python library with one entry point, `switchit.api`. It has no command line: coding agents call the functions, and a UI can later sit on the same functions. The Node launcher that used to run `python -m switchit.cli` (`harness-js/`) was removed with the command line; see [api-migration.md](api-migration.md).
 
 | Artifact | Source | Responsibility | Runtime requirements |
 | --- | --- | --- | --- |
-| Python harness | `pyproject.toml`, `switchit/` | Import, trajectories, replay, evaluation and CLI code | Python 3.10+; optional extras for selected providers/formats |
-| Node launcher | `harness-js/` (`switchit-harness`) | Forward `switchit` to the installed Python engine | Node 20+, separately installed Python engine |
-| Companion skill installer | `npm/` (`switchit-skill`) | Copy the bundled general SwitchIt skill into a supported agent's skill directory | Node 18+; engine installed separately |
-| Canonical companion skill | `skills/switchit/SKILL.md` | Guide import, trajectories, replay and verification | A compatible host agent and harness access |
-
-## Node bridge contract
-
-The bridge forwards the original argument array, current directory, environment, stdin, stdout, stderr, exit code, and termination signals. It does not parse the Python command's options and therefore does not need its own copy of workflow logic.
-
-`SWITCHIT_PYTHON` selects a single executable name or path. It is never split as a shell command. The default is `python3` on POSIX and `python` on Windows. A silent, bounded preflight checks the Python version and imports the selected engine entry point; this does not consume input or write to stdout. Missing interpreters exit 127; unavailable/incompatible engines exit 78 with installation guidance on stderr.
-
-No automatic engine/package installation, package download, provider request, or publication is performed. An older Python engine remains older even when the launcher package is updated; inspect that engine's `--help` output for supported namespaces.
+| Python library | `pyproject.toml`, `switchit/` | Import, trajectories, replay, evaluation, routing and training plans, through `switchit.api` | Python 3.10+; optional extras for selected providers/formats |
+| Agent skills | `skills/switchit`, `skills/pellet`, `skills/perch` | Tell a coding agent which `switchit.api` functions to call, and the safety rules around them | A compatible host agent and the library |
+| Companion skill installer | `npm/` (`switchit-skill`), `scripts/install-skill.sh` | Copy a bundled skill into a supported agent's skill directory | Node 18+ (npm) or a POSIX shell; library installed separately |
 
 ## Skill synchronization and isolated installation
 
-The canonical skill must match both packaged copies byte-for-byte:
+The canonical skills must match their packaged copies byte-for-byte (checked by `tests/test_packaging.py`):
 
 ```text
-skills/switchit/SKILL.md
-npm/skills/switchit/SKILL.md
-harness-js/skills/switchit/SKILL.md
+skills/switchit/SKILL.md   npm/skills/switchit/SKILL.md
+skills/pellet/SKILL.md     npm/skills/pellet/SKILL.md
+skills/perch/SKILL.md      npm/skills/perch/SKILL.md
 ```
 
 The source and npm installers support explicit destinations. The destination is the exact directory containing `SKILL.md`, not a parent to which another `switchit` component is appended:
@@ -34,31 +25,29 @@ The source and npm installers support explicit destinations. The destination is 
 node npm/bin/install.js --dest /tmp/switchit-node-skill
 ```
 
-Without `--dest`, both retain the existing default `~/.agents/skills/switchit`. Repeated installs with identical content are no-ops. Updates use a temporary file and atomic replacement. Installers do not modify an agent's configuration or install the Python engine.
+Without `--dest`, both retain the existing default `~/.agents/skills/switchit`. Repeated installs with identical content are no-ops. Updates use a temporary file and atomic replacement. Installers do not modify an agent's configuration or install the library.
 
-## CLI namespace in the companion skill
+## The library calls in the companion skill
 
-The synchronized skill documents these engine interfaces:
+The synchronized skill documents these calls:
 
-```sh
-python3 -m switchit.cli import --agent codex=~/.codex/sessions --state-dir .switchit
-python3 -m switchit.cli trajectories --state-dir .switchit
-python3 -m switchit.cli run --demo --state-dir /tmp/switchit-demo
+```python
+from switchit import api
+
+api.import_sessions(agents={"codex": "~/.codex/sessions"}, state_dir=".switchit")
+api.build_trajectories(state_dir=".switchit")
+api.run_pipeline(demo=True, state_dir="/tmp/switchit-demo")
 ```
 
-Replay uses recorded fixtures by default. Live target details and authorization flags come from the engine's help output. The skill reuses existing session authorization rather than asking for it again, while respecting explicit no-push/no-publish instructions.
+Replay uses recorded fixtures by default. A live target needs `remote=True`, and the function's docstring says what it sends. The skill reuses existing session authorization rather than asking for it again, while respecting explicit no-push/no-publish instructions.
 
 ## Verification and release inputs
 
 ```sh
-npm --prefix harness-js run build
-npm --prefix harness-js test
 npm --prefix npm test
-python3 -m unittest tests.test_packaging
+python3 -m unittest tests.test_packaging tests.test_api
 ```
 
-Tests use synthetic Python entry points and temporary skill destinations. They verify exact argument forwarding, engine exit codes, missing-engine errors, POSIX signal forwarding, installer idempotency/errors, synchronized skill copies, and `npm pack` contents. Packaging runs offline with scripts disabled and writes tarballs to temporary directories.
+Tests use temporary skill destinations. They verify installer idempotency and errors, synchronized skill copies, `npm pack` contents, and the public API surface. Packaging runs offline with scripts disabled and writes tarballs to temporary directories. The skill installer tarball contains its installer, skills, and metadata only.
 
-The Node launcher tarball must include its bins, bridge library, skill, and metadata. It must exclude the retired TypeScript implementation, generated replay state, tests, and personal traces. The skill installer tarball contains its installer, skill, and metadata only.
-
-Before a real release, the release controller must additionally verify the actual installed Python engine through the launcher, the newly documented CLI interfaces, version metadata consistency, and the intended publication/deployment destinations. Package names and local source metadata are not proof of publication. Changes here are prepared locally; these instructions do not perform or authorize a release.
+Before a real release, the release controller must additionally verify the installed library, version metadata consistency, and the intended publication destinations. Package names and local source metadata are not proof of publication. Changes here are prepared locally; these instructions do not perform or authorize a release.

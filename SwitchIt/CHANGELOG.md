@@ -4,6 +4,21 @@ All notable changes to SwitchIt! are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- SwitchIt and SwitchUp are now a library with one documented entry point, `switchit.api`: keyword
+  arguments, plain data back, exceptions instead of exit codes, nothing printed, and the safety
+  switches (`remote`, `live`, `allow_*`, spend caps) explicit and off by default. Reference in
+  `docs/api-reference.md`, generated from the docstrings.
+- The agent skills (`skills/switchit`, `skills/pellet`, `skills/perch`) call `switchit.api` in Python.
+
+### Removed
+- The command line: `switchit/cli.py`, `python -m switchit`, the `switchit`, `switchup` and `sova`
+  console scripts, every module's `register()` and `cmd_*` printers, `switchup improve`, and the
+  Node launcher in `harness-js/`. Each old command's function is in `docs/api-migration.md`. Training
+  job internals (`prepare.py`, the Retraining workers, Hideout's scripts) stay runnable.
+
 ## [0.3.0] - 2026-11-25
 
 - Added SwitchUP Traces for capture, corrections, and session-level holdout suites.

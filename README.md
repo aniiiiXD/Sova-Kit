@@ -8,7 +8,7 @@ Sova-Kit is a toolkit for teams building agents. Inspect how an agent handled a 
 
 <img src="docs/brand/loop.svg" alt="The Sova-Kit loop. A run is traced by SwitchIt. SwitchUp proposes one change from a reviewed correction, replays the active and proposed versions on the same pinned cases, and you activate it. The next run carries the new version." width="100%">
 
-A change has to earn its place. It must repair a failure you observed and pass every required check, on cases that were pinned before the change was written. You decide when it goes live, and `switchup improve rollback` takes it back.
+A change has to earn its place. It must repair a failure you observed and pass every required check, on cases that were pinned before the change was written. You decide when it goes live, and `api.rollback_update` takes it back.
 
 ## Modules
 
@@ -30,14 +30,22 @@ A change has to earn its place. It must repair a failure you observed and pass e
 
 ## Try it
 
-These commands need Python 3.10 or later and no other packages. Run them from the kit root.
+These need Python 3.10 or later and no other packages. Run them from the kit root.
 
 ```sh
 python -m pip install ./SwitchIt
-switchit --version
 ```
 
-The SwitchIt package provides both `switchit` and `switchup`.
+SwitchIt and SwitchUp are a Python library with no command line; coding agents call `switchit.api`, and a UI will build on the same functions. This runs the whole SwitchIt pipeline offline on synthetic data:
+
+```python
+from switchit import api
+
+result = api.run_pipeline(demo=True, state_dir="/tmp/switchit-demo")
+print(result["report"]["html"])
+```
+
+[API reference](SwitchIt/docs/api-reference.md) · [From the old commands](SwitchIt/docs/api-migration.md)
 
 ```sh
 python -m pip install ./sova-cache-handoff

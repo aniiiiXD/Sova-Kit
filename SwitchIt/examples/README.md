@@ -7,30 +7,32 @@ derived from any assessment or third-party dataset.
 
 | File | What it is | Importer |
 |---|---|---|
-| `traces.jsonl` | 16 calls across 6 traces / 3 workflows, mixed usage provenance (`source_reported`, `estimated`, `unknown`), one failed call, one message with a fake email + phone so redaction is visible | `--jsonl` |
-| `otlp_traces.json` | OTLP JSON with two `gen_ai` LLM spans and one plain HTTP span (the importer must skip the non-LLM span) | `--otlp` |
-| `langfuse_export.json` | Langfuse-style export: two GENERATION observations (one ERROR level) on one trace | `--langfuse` |
-| `app_config.json` | The app-configuration input: system prompt, three tool schemas, current provider options | `--app-config` |
+| `traces.jsonl` | 16 calls across 6 traces / 3 workflows, mixed usage provenance (`source_reported`, `estimated`, `unknown`), one failed call, one message with a fake email + phone so redaction is visible | `jsonl=[...]` |
+| `otlp_traces.json` | OTLP JSON with two `gen_ai` LLM spans and one plain HTTP span (the importer must skip the non-LLM span) | `otlp=[...]` |
+| `langfuse_export.json` | Langfuse-style export: two GENERATION observations (one ERROR level) on one trace | `langfuse=[...]` |
+| `app_config.json` | The app-configuration input: system prompt, three tool schemas, current provider options | `app_config=` |
 
 ## Try them
 
-```sh
-python3 -m switchit.cli import --jsonl examples/traces.jsonl --app-config examples/app_config.json --state-dir /tmp/switchit-example
-python3 -m switchit.cli map --state-dir /tmp/switchit-example
-python3 -m switchit.cli cases --state-dir /tmp/switchit-example
-python3 -m switchit.cli replay --state-dir /tmp/switchit-example            # offline: recorded baseline vs mock target
-python3 -m switchit.cli report --state-dir /tmp/switchit-example
-open /tmp/switchit-example/run/report.html
+```python
+from switchit import api
+
+state = "/tmp/switchit-example"
+api.import_sessions(jsonl=["examples/traces.jsonl"], app_config="examples/app_config.json", state_dir=state)
+api.map_workflows(state_dir=state)
+api.select_cases(state_dir=state)
+api.replay_cases(state_dir=state)          # offline: recorded baseline vs mock target
+api.write_report(state_dir=state)["html"]  # /tmp/switchit-example/run/report.html
 ```
 
-Or the one-command version:
+Or the one-call version:
 
-```sh
-python3 -m switchit.cli run --jsonl examples/traces.jsonl --app-config examples/app_config.json --state-dir /tmp/switchit-example
+```python
+api.run_pipeline(jsonl=["examples/traces.jsonl"], app_config="examples/app_config.json", state_dir=state)
 ```
 
-The other importers work the same way: add `--otlp examples/otlp_traces.json`
-and/or `--langfuse examples/langfuse_export.json` to the `import` command.
+The other importers work the same way: add `otlp=["examples/otlp_traces.json"]`
+and/or `langfuse=["examples/langfuse_export.json"]` to the `import_sessions` call.
 
-Live providers are covered in the top-level README; they require `--remote`
+Live providers are covered in the top-level README; they require `remote=True`
 and an environment key, and are never exercised by these examples.
