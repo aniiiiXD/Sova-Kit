@@ -1,4 +1,4 @@
-"""Prepare a local SageMaker bundle for the supervised pilot, a Deep Dream or a Forge disciple."""
+"""Prepare a local SageMaker bundle for the supervised pilot, a Deep Dream or a Forge disciple (SFT or DPO)."""
 from argparse import ArgumentParser
 from itertools import product
 from pathlib import Path
@@ -143,6 +143,8 @@ def main():
     parser.add_argument('--parent-artifact', type=Path, help='Extracted artifacts from a Deep Dream that passed replay')
     parser.add_argument('--forge', type=Path, metavar='DATASET_DIR',
                         help="Train a clan's disciple on a 'sova forge dataset' folder, gated on its shuriken drills")
+    parser.add_argument('--method', choices=('sft', 'dpo'), default='sft',
+                        help="With --forge: 'sft' learns the examples, 'dpo' the preference pairs (default: sft)")
     args = parser.parse_args()
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,61}[a-z0-9]', args.job_name):
         parser.error('job name must be lowercase alphanumeric with internal hyphens')
@@ -154,6 +156,8 @@ def main():
         parser.error('--dream and --round must be supplied together; --parent-artifact requires both')
     if args.forge and args.dream:
         parser.error('--forge and --dream are separate training methods')
+    if args.method == 'dpo' and not args.forge:
+        parser.error('--method dpo needs --forge DATASET_DIR with preference pairs')
 
     config = {'model': MODEL, 'revision': REVISION, 'seed': 814, 'epochs': 4, 'batch_size': 4,
               'rank': 8, 'alpha': 16, 'learning_rate': 0.0004, 'system_prompt': SYSTEM}
@@ -163,19 +167,35 @@ def main():
         try:
             dataset = forge.load_dataset(args.forge)
             drills = forge.check_drills(dataset)
-            seconds = forge.estimate_seconds(dataset['tokens']['train'], dataset['tokens']['validation'],
-                                             len(drills['cases']))
+            if args.method == 'dpo':
+                pairs = dataset['counts'].get('pairs') or {}
+                require('pairs.jsonl' in dataset['files'] and pairs.get('train', 0) >= forge.MIN_DPO_PAIRS,
+                        f"--method dpo needs a dataset with pairs.jsonl and at least {forge.MIN_DPO_PAIRS} train "
+                        f"preference pairs (this one has {pairs.get('train', 0)}); run 'sova forge bestofn' first")
+                tokens = dataset['tokens']['pairs']
+                seconds = forge.estimate_seconds(tokens['train'] * forge.DPO_COMPUTE_FACTOR,
+                                                 tokens['validation'] * forge.DPO_COMPUTE_FACTOR,
+                                                 len(drills['cases']), epochs=forge.DPO_EPOCHS)
+            else:
+                seconds = forge.estimate_seconds(dataset['tokens']['train'], dataset['tokens']['validation'],
+                                                 len(drills['cases']))
             runtime = forge.runtime_cap(seconds['total'])
         except (KeyError, OSError, ValueError) as error:
             parser.error(str(error))
         config.pop('system_prompt')
-        config.update(training_method='forge-sft', epochs=forge.SFT_EPOCHS, batch_size=8, learning_rate=0.0002,
-                      max_context_tokens=dataset['settings']['max_tokens'], replay_tokens=forge.REPLAY_TOKENS,
+        config.update(max_context_tokens=dataset['settings']['max_tokens'], replay_tokens=forge.REPLAY_TOKENS,
                       replay_context_tokens=forge.REPLAY_CONTEXT_TOKENS, min_gate_cases=10,
                       clan=dataset['clan'], dataset_digest=dataset['dataset_digest'], drills_digest=drills['digest'])
-        copies = {'forge-train.jsonl': args.forge / 'train.jsonl',
-                  'forge-validation.jsonl': args.forge / 'validation.jsonl',
-                  'forge-dataset.json': args.forge / 'manifest.json'}
+        if args.method == 'dpo':
+            config.update(training_method='forge-dpo', beta=0.1, epochs=forge.DPO_EPOCHS, batch_size=1,
+                          learning_rate=0.00005)
+            copies = {'forge-pairs.jsonl': args.forge / 'pairs.jsonl',
+                      'forge-dataset.json': args.forge / 'manifest.json'}
+        else:
+            config.update(training_method='forge-sft', epochs=forge.SFT_EPOCHS, batch_size=8, learning_rate=0.0002)
+            copies = {'forge-train.jsonl': args.forge / 'train.jsonl',
+                      'forge-validation.jsonl': args.forge / 'validation.jsonl',
+                      'forge-dataset.json': args.forge / 'manifest.json'}
         staged = {'drills.json': drills}
     elif args.dream:
         if not (args.state_dir / 'switchup.sqlite3').is_file():
@@ -208,6 +228,8 @@ def main():
             shutil.copyfile(parent, payload / 'parent-adapter.safetensors')
     if args.forge:
         shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'forge_sft.py', payload / 'forge_sft.py')
+    if args.method == 'dpo':
+        shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'forge_dpo.py', payload / 'forge_dpo.py')
     for name, source in copies.items():
         shutil.copyfile(source, payload / name)
     with zipfile.ZipFile(payload / 'switchit.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
@@ -229,7 +251,7 @@ def main():
         'EnableNetworkIsolation': False,
         'Environment': {'HF_HUB_DISABLE_TELEMETRY': '1', 'TOKENIZERS_PARALLELISM': 'false', 'HF_HOME': '/tmp/switchup-hf'},
         'Tags': [{'Key': 'Project', 'Value': 'SwitchUP'},
-                 {'Key': 'Scope', 'Value': 'forge-sft' if args.forge else
+                 {'Key': 'Scope', 'Value': config['training_method'] if args.forge else
                   'deep-dream' if args.dream else 'synthetic-weights-pilot'}],
     }
     request = local / 'training-job.json'
@@ -239,7 +261,10 @@ def main():
     launch = local / 'launch.sh'
     launch.write_text(f'#!/bin/bash\nset -euo pipefail\n{stage}\n{submit}\n', encoding='utf-8')
     launch.chmod(0o700)
-    if args.forge:
+    if args.forge and args.method == 'dpo':
+        counts = {'clan': dataset['clan'], 'training_pairs': dataset['counts']['pairs']['train'],
+                  'validation_pairs': dataset['counts']['pairs']['validation'], 'drill_cases': len(drills['cases'])}
+    elif args.forge:
         counts = {'clan': dataset['clan'], 'training_examples': dataset['counts']['examples']['train'],
                   'validation_examples': dataset['counts']['examples']['validation'],
                   'drill_cases': len(drills['cases'])}
