@@ -14,6 +14,11 @@ Boundaries kept honest throughout:
 
 __version__ = "0.3.0"
 
+import logging as _logging
+
+# A library prints nothing: warnings go to the "switchit" logger, silent until the caller configures logging.
+_logging.getLogger(__name__).addHandler(_logging.NullHandler())
+
 USAGE_BASES = ("recorded", "estimated", "unknown")
 
 __all__ = ["__version__", "core", "providers", "runner", "USAGE_BASES"]

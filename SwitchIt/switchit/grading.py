@@ -3,15 +3,15 @@
 The method is written in docs/testing-methodology.md; this module is the part
 that runs offline, with the standard library only.
 
-`grading clans` has two modes. With `--planted` it builds a deterministic corpus
+`api.grade_job_types` has two modes. With `planted=True` it builds a deterministic corpus
 of five kinds of coding work (distinct words, actions and file types, plus
 noise, near-duplicate retries and forked sessions), runs the real pipeline
 (trajectories, Roost, the split, the classifier) and scores what comes back
-against the kinds that were planted. Without it, it reads a store in
-`--state-dir` and reports only what needs no answer key: counts and scores,
+against the kinds that were planted. Without it, it reads the store in
+`state_dir` and reports only what needs no answer key: counts and scores,
 never content, names or ids.
 
-`grading retrain` compares two per-case result files, one from the base model
+`api.retrain_gate` compares two per-case result files, one from the base model
 and one from the candidate, on the same cases. It reports repaired and
 regressed cases, a paired bootstrap interval for the difference, the exact
 McNemar p-value, and a gate verdict with reasons.
@@ -25,7 +25,6 @@ import json
 import math
 from pathlib import Path
 import random
-import sys
 
 from switchit import roost, storage
 from switchit.contracts import fingerprint
@@ -857,140 +856,3 @@ def read_digests(path) -> list:
         document = document.get("digests", document.get("cases", []))
     return [d if isinstance(d, str) else d.get("digest") for d in document if isinstance(d, (str, dict))
             and (isinstance(d, str) or isinstance(d.get("digest"), str))]
-
-
-# --- Command line -------------------------------------------------------------------------------------
-
-def _pct(value) -> str:
-    return "-" if value is None else f"{value:.2f}"
-
-
-def print_clans(report: dict, planted: bool) -> None:
-    t = report["trajectories"]
-    print(f"Grading clans ({'planted corpus' if planted else 'your store, counts and scores only'}), seed {report['seed']}")
-    print(f"  trajectories: {t['built']} built, {t['usable']} usable; {report['clans']['found']} clans, sizes {report['clans']['sizes']}")
-    checks = report["trajectory_checks"]
-    print("  structure: " + ", ".join(f"{k} {v}" for k, v in checks.items() if k != "trajectories"))
-    if "trajectory_vs_key" in report:
-        print("  against the answer key: " + ", ".join(f"{k} {v}" for k, v in report["trajectory_vs_key"].items()))
-    if "recovery" in report:
-        r = report["recovery"]
-        print(f"  recovery of {r['kinds']} planted kinds: purity {_pct(r['purity'])}  NMI {_pct(r['nmi'])}  ARI {_pct(r['ari'])}")
-        for kind, row in r["per_kind"].items():
-            print(f"    {kind:10s} items {row['items']:3d}  spread over {row['clans']} clans  "
-                  f"best clan precision {_pct(row['precision'])} recall {_pct(row['recall'])}")
-        names = report.get("naming", {})
-        print(f"  naming: {names.get('named_from_signature')} of {names.get('clans')} clan names use a planted word or file type")
-        sensitivity = report.get("k_sensitivity")
-        if sensitivity:
-            print(f"  forced k (Roost chose {sensitivity['chosen_k']}): " + "  ".join(
-                f"k={k} ARI {_pct(v['ari'])}" for k, v in sensitivity["forced"].items()))
-    s = report["stability"]
-    print(f"  stability: ARI across {s['seeds']} seeds mean {_pct(s['seed_pair_ari_mean'])} min {_pct(s['seed_pair_ari_min'])}; "
-          f"across {s['resamples']} resamples at {int(s['keep'] * 100)}% mean {_pct(s['resample_ari_mean'])} min {_pct(s['resample_ari_min'])}")
-    sp = report["split"]
-    print(f"  split: {sp['summary']['trajectories']} trajectories; shared across sides: "
-          + ", ".join(f"{k} {v}" for k, v in sp["leaks"].items()))
-    if "planted_retries" in sp:
-        print(f"    planted retries separated: exact {sp['planted_retries_across']['exact']} of {sp['planted_retries']['exact']}, "
-              f"near-duplicate {sp['planted_retries_across']['near']} of {sp['planted_retries']['near']}")
-    c = report["classifier"]
-    warning = "" if c["enough_held_back"] else f"  (fewer than {MIN_HELD_BACK} held back: read with care)"
-    print(f"  classifier, {c['held_back']} held-back vs labels {c['labels']}{warning}")
-    for name in ("whole_session", "first_request"):
-        v = c[name]
-        print(f"    {name:14s} accuracy {_pct(v['accuracy'])}  when answered {_pct(v['answered_accuracy'])}  "
-              f"unsure {_pct(v['unsure_rate'])} {v['unsure_reasons'] or ''}")
-    d = report.get("drift")
-    if d and "unsure_rate" in d:
-        extra = ""
-        if "novel_unsure_rate" in d:
-            extra = (f"; familiar work unsure {_pct(d['familiar_unsure_rate'])} ({d['familiar_items']}), "
-                     f"new kind unsure {_pct(d['novel_unsure_rate'])} ({d['novel_items']})")
-        print(f"  drift: later work unsure {_pct(d['unsure_rate'])} over {d['later']}{extra}")
-    elif d:
-        print(f"  drift: {d['note']}")
-
-
-def print_retrain(result: dict) -> None:
-    s, gate = result["summary"], result["gate"]
-    print(f"Grading retraining ({gate['mode']}): {s['paired_cases']} paired cases")
-    print(f"  pass rate {_pct(s['base_pass_rate'])} -> {_pct(s['candidate_pass_rate'])}; repaired {s['repaired']}, "
-          f"regressed {s['regressed']}, kept passing {s['unchanged_pass']}, still failing {s['unchanged_fail']}")
-    d = s["difference"]
-    print(f"  difference {d['mean']} (95% paired bootstrap {d['low']} to {d['high']}); exact McNemar p = {s['mcnemar_p']}")
-    if "score_difference" in s:
-        d = s["score_difference"]
-        print(f"  score difference {d['mean']} (95% {d['low']} to {d['high']})")
-    print(f"  regression set: {s['regression_set']['regressed']} of {s['regression_set']['cases']} regressed; "
-          f"cost ratio {s['cost_ratio']['ratio']}, latency ratio {s['latency_ratio']['ratio']}")
-    print("  gate: " + ("PASS" if gate["passed"] else "FAIL"))
-    for reason in gate["reasons"]:
-        print(f"    - {reason}")
-
-
-def cmd_clans(args) -> int:
-    options = {"stability_seeds": args.seeds, "resamples": args.resamples}
-    if args.planted:
-        report = grade_planted(args.seed, args.per_kind, **options)
-    else:
-        path = Path(args.state_dir) / storage.STORE_FILE
-        if not path.exists():
-            sys.exit(f"No store at {path}. Import sessions first, or use --planted for the planted corpus.")
-        report = grade_store(path, seed=f"grading-{args.seed}", **options)
-    if args.out:
-        Path(args.out).write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
-    if args.json:
-        print(json.dumps(report, indent=1))
-    else:
-        print_clans(report, args.planted)
-    return 0
-
-
-def cmd_retrain(args) -> int:
-    try:
-        base, candidate = read_results(args.base), read_results(args.candidate)
-        digests = read_digests(args.train_digests) if args.train_digests else None
-    except (OSError, ValueError) as error:
-        sys.exit(f"grading retrain: {error}")
-    result = compare_results(base, candidate, digests, mode=args.mode, min_cases=args.min_cases, alpha=args.alpha,
-                             margin=args.margin, max_cost_ratio=args.max_cost_ratio,
-                             max_latency_ratio=args.max_latency_ratio, pass_threshold=args.pass_threshold,
-                             max_regression_set_regressions=args.max_regression_set_regressions)
-    if args.out:
-        Path(args.out).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
-    if args.json:
-        print(json.dumps(result, indent=1))
-    else:
-        print_retrain(result)
-    return 0 if result["gate"]["passed"] else 1
-
-
-def register(subparsers, add_state_args) -> None:
-    grading = subparsers.add_parser("grading", help="Grading: score trajectory building, clans and retraining (offline)")
-    actions = grading.add_subparsers(dest="grading_command", required=True)
-    sub = actions.add_parser("clans", help="Score trajectories, clans, the split and the classifier, on a planted corpus or your store")
-    add_state_args(sub)
-    sub.add_argument("--planted", action="store_true", help="Use the deterministic planted corpus instead of the store")
-    sub.add_argument("--seed", type=int, default=0, help="Corpus and clustering seed (default: %(default)s)")
-    sub.add_argument("--per-kind", type=int, default=30, help="Planted sessions per kind (default: %(default)s)")
-    sub.add_argument("--seeds", type=int, default=4, help="Seeds compared for stability (default: %(default)s)")
-    sub.add_argument("--resamples", type=int, default=4, help="80%% resamples compared for stability (default: %(default)s)")
-    sub.add_argument("--json", action="store_true", help="Print the report as JSON")
-    sub.add_argument("--out", help="Also write the JSON report here")
-    sub.set_defaults(func=cmd_clans)
-    sub = actions.add_parser("retrain", help="Compare a base and a candidate on the same cases and give a gate verdict (exit 1 on fail)")
-    sub.add_argument("--base", required=True, help="Per-case results of the base model (JSON or JSON lines)")
-    sub.add_argument("--candidate", required=True, help="Per-case results of the candidate, same case ids")
-    sub.add_argument("--mode", choices=("improve", "noninferior"), default=GATE_DEFAULTS["mode"])
-    sub.add_argument("--min-cases", type=int, default=GATE_DEFAULTS["min_cases"])
-    sub.add_argument("--alpha", type=float, default=GATE_DEFAULTS["alpha"])
-    sub.add_argument("--margin", type=float, default=GATE_DEFAULTS["margin"], help="Non-inferiority margin on the pass rate")
-    sub.add_argument("--pass-threshold", type=float, default=GATE_DEFAULTS["pass_threshold"], help="Score that counts as a pass when a case has only a score")
-    sub.add_argument("--max-regression-set-regressions", type=int, default=GATE_DEFAULTS["max_regression_set_regressions"])
-    sub.add_argument("--max-cost-ratio", type=float, default=None, help="Candidate/base cost limit (needs cost_usd per case)")
-    sub.add_argument("--max-latency-ratio", type=float, default=None, help="Candidate/base latency limit (needs latency_ms per case)")
-    sub.add_argument("--train-digests", help="Digests of the training cases; any shared with an evaluation case fails the gate")
-    sub.add_argument("--json", action="store_true", help="Print the result as JSON")
-    sub.add_argument("--out", help="Also write the JSON result here")
-    sub.set_defaults(func=cmd_retrain)

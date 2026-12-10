@@ -1,6 +1,6 @@
 """Forge: raise your own model (a disciple) for one clan, from that clan's train kata.
 
-`dataset` turns the clan's TRAIN kata into chat examples: the whole conversation
+`build_dataset` (api.build_dataset) turns the clan's TRAIN kata into chat examples: the whole conversation
 (system, user turns, assistant replies with their tool calls, tool results) with
 the indexes of the assistant messages to learn from. The conversation is built
 the way Shuriken builds a drill's context, so a disciple trains on the same shape
@@ -14,11 +14,11 @@ decision point (the conversation so far and the action taken) with the sealed
 holdout or the clan's shuriken drills: those decide whether the disciple earns
 its belt, so it must never have seen them.
 
-`plan` writes two files: `spec-METHOD.json`, a portable training spec any GPU or
+`write_spec_and_plan` (api.training_plan) writes two files: `spec-METHOD.json`, a portable training spec any GPU or
 provider can run (docs/training-spec.md: the data and its digests, the base model,
 the method and its settings, the expected output, the drills and the gate rule,
 and the leakage guarantees), and `plan-METHOD.json`, what the run would take. A
-runner is optional: `--runner sagemaker` adds the exact command that stages it on
+runner is optional: `runner="sagemaker"` adds the exact command that stages it on
 Amazon SageMaker through the reference runner (`SwitchUp/LoRA-Route/prepare.py
 --forge SPEC`) and its cost. It never launches a job and never calls AWS.
 """
@@ -264,7 +264,7 @@ def resolve_clan(state_dir, clan: str) -> tuple:
     try:
         index = bench.load_index(bench_dir)
     except ContractError:
-        raise ContractError(f"no shuriken drills in {bench_dir}. Run 'sova shuriken' first: Forge checks "
+        raise ContractError(f"no shuriken drills in {bench_dir}. Run api.make_tests() first: Forge checks "
                             "every example against the clan's drills and gates the disciple on them") from None
     names = index["categories"]
     found = clan if clan in names else next((name for name, entry in names.items()
@@ -342,7 +342,7 @@ def build_dataset(state_dir, clan: str, finished_only: bool = False, max_tokens:
     holdout_path = state_dir / "trajectories" / "holdout.jsonl"
     taxonomy_path = state_dir / "taxonomy.json"
     for path in (train_path, holdout_path):
-        require(path.is_file(), f"no kata at {path}. Run 'sova trajectories' first")
+        require(path.is_file(), f"no kata at {path}. Run api.build_trajectories() first")
     clan, drills_path, drills = resolve_clan(state_dir, clan)
     taxonomy = roost.load(taxonomy_path)
     categories = roost.categories(taxonomy) if taxonomy and taxonomy.get("groups") else None
@@ -391,8 +391,8 @@ def build_dataset(state_dir, clan: str, finished_only: bool = False, max_tokens:
                                                      if len(leaks) > LEAK_EXAMPLES else "")
         raise ContractError(f"forge refused: {len(leaks)} train kata of clan {clan!r} share a session, opening "
                             f"request or decision point with the sealed holdout or its shuriken drills: {shown}. "
-                            "Nothing was written. Re-run 'sova trajectories' and 'sova shuriken' with the same "
-                            "seed so the split and the drills agree")
+                            "Nothing was written. Re-run api.build_trajectories() and api.make_tests() with the "
+                            "same seed so the split and the drills agree")
     tools = bench._tools(shapes)
     for entry, example in candidates:
         example["messages"], example["targets"], cut = _fit(example["messages"], example["targets"],
@@ -469,7 +469,7 @@ def load_dataset(dataset_dir) -> dict:
     """A dataset manifest, refused when a file changed since it was built."""
     dataset_dir = Path(dataset_dir)
     path = dataset_dir / "manifest.json"
-    require(path.is_file(), f"no Forge dataset at {dataset_dir}. Run 'sova forge dataset' first")
+    require(path.is_file(), f"no Forge dataset at {dataset_dir}. Run api.build_dataset(category) first")
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as error:
@@ -477,7 +477,7 @@ def load_dataset(dataset_dir) -> dict:
     version(manifest, "forge_version", FORGE_VERSION)
     for name, expected in manifest["files"].items():
         require((dataset_dir / name).is_file() and digest_file(dataset_dir / name) == expected,
-                f"{dataset_dir / name} changed since the dataset was built; run 'sova forge dataset' again")
+                f"{dataset_dir / name} changed since the dataset was built; run api.build_dataset(category) again")
     return manifest
 
 
@@ -485,8 +485,8 @@ def check_drills(manifest: dict) -> dict:
     """The drills the dataset was checked against, refused if they were rebuilt since."""
     drills = bench.load_tests(manifest["sources"]["drills"]["path"])
     require(drills["digest"] == manifest["sources"]["drills"]["digest"],
-            "the clan's shuriken drills changed since the dataset was built; run 'sova forge dataset' again "
-            "so the leakage check covers the drills the disciple is gated on")
+            "the clan's shuriken drills changed since the dataset was built; run api.build_dataset(category) "
+            "again so the leakage check covers the drills the disciple is gated on")
     return drills
 
 
@@ -509,7 +509,7 @@ def runtime_cap(total_seconds: int) -> int:
     padded = math.ceil(1.5 * total_seconds / 900) * 900
     require(padded <= MAX_RUNTIME_SECONDS,
             f"the run is estimated at {total_seconds // 60} minutes, above the {MAX_RUNTIME_SECONDS // 3600}-hour "
-            "cap; build a smaller dataset (--max-tokens, --finished-only) or split the clan")
+            "cap; build a smaller dataset (max_tokens=, finished_only=True) or split the clan")
     return max(MIN_RUNTIME_SECONDS, padded)
 
 
@@ -539,12 +539,12 @@ def _command(prepare_path: Path, flags: list, variables: str = "") -> str:
             ' --role-arn "$SAGEMAKER_ROLE_ARN" --profile "$AWS_PROFILE"')
 
 
-GATE_RULE = ("keep or discard is decided by 'sova forge round results' (switchit.grading.compare_results) on a paired "
+GATE_RULE = ("keep or discard is decided by api.round_results (switchit.grading.compare_results) on a paired "
              "replay of the trained model and the base on the clan's shuriken drills, case by case; with the defaults it keeps the "
              "round only when more drills were repaired than regressed, exact McNemar p <= 0.05, the 95% range of "
              "the pass-rate gain is above zero, the paired score gain's 95% range is above zero, none of the drills "
-             "the base passed regressed, and at least 30 drills were paired. Then duel the served disciple against "
-             "the sensei under the belt.")
+             "the base passed regressed, and at least 30 drills were paired. Then compare the served disciple "
+             "against the reference model under the bar (api.compare_models).")
 APPROVAL_NONE = ("Nothing was launched. The spec is portable: run it on any GPU or provider you choose "
                  f"({SPEC_DOC}); approve the machine, the duration and the cost where you run it.")
 APPROVAL_SAGEMAKER = ("Nothing was launched and no AWS API was called. Running launch.sh starts billable SageMaker "
@@ -600,8 +600,8 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
             "approval": APPROVAL_SAGEMAKER if amazon else APPROVAL_NONE}
     forge_input = str(Path(spec_path).resolve()) if spec_path else None
     if method == "distill" and not (dataset_dir / "manifest.json").is_file():
-        plan.update(runnable=False, requires=["run 'sova forge distill' first"],
-                    note="No teacher data yet: 'sova forge distill' asks a teacher model at your decision points "
+        plan.update(runnable=False, requires=["run api.distill(category, teacher) first"],
+                    note="No teacher data yet: api.distill asks a teacher model at your decision points "
                          "and builds the dataset this plan stages.")
         if amazon:
             plan["runner"] = _runner(runner, prepare, prepare_path, [], None)
@@ -612,7 +612,7 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
         plan.update(runnable=False, runtime_cap_seconds=prepare.RUNTIME_SECONDS,
                     requires=["a SwitchUp project for this clan's work, connected to the pinned model",
                               "at least one recorded correction or tool result with an outcome",
-                              "a prepared round ('switchup improve prepare --project PROJECT')"],
+                              "a prepared round (api.prepare_update(project))"],
                     note="Deep Dream reads a SwitchUp project's corrections, not Dojo kata, and gates on that "
                          "project's pinned suite rather than the clan's shuriken drills. Forge does not feed it yet, "
                          "and its only runner today is the SageMaker reference runner.")
@@ -633,10 +633,10 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
         if manifest is None or "pairs.jsonl" not in manifest["files"] or pairs["train"] < MIN_DPO_PAIRS:
             plan.update(runnable=False,
                         requires=[f"a dataset with pairs.jsonl and at least {MIN_DPO_PAIRS} train preference pairs "
-                                  f"(this one has {pairs['train']}): run 'sova forge bestofn' first, or pass "
-                                  "--dataset"],
+                                  f"(this one has {pairs['train']}): run api.best_of_n(category, student) "
+                                  "first, or pass dataset="],
                         note="Preference training learns from pairs of a better and a worse reply in the same "
-                             "context. 'sova forge bestofn' makes them from the student's own tries.")
+                             "context. api.best_of_n makes them from the student's own tries.")
             return plan
         drills = check_drills(manifest)
         tokens = manifest["tokens"]["pairs"]
@@ -675,7 +675,7 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
     if method == "distill":
         # SFT on the teacher's answers, planned and gated exactly like sft
         require(manifest.get("method") == "distill",
-                f"{dataset_dir} is not teacher data; build it with 'sova forge distill'")
+                f"{dataset_dir} is not teacher data; build it with api.distill(category, teacher)")
     cap = runtime_cap(seconds["total"])
     plan.update(runnable=True, training_method="forge-sft", estimate_seconds=seconds, runtime_cap_seconds=cap,
                 **_gpu_hours(seconds, cap), gate=GATE_RULE)
@@ -724,14 +724,14 @@ def _spec_files(dataset_dir: Path, manifest: dict, method: str) -> dict:
 
 
 def _decisive_gate() -> dict:
-    """The gate that keeps or discards a round: `sova forge round results` (grading.compare_results with the
-    CLI's defaults, after rounds.read_replay turns each drill's score into pass or fail)."""
+    """The gate that keeps or discards a round: `api.round_results` (grading.compare_results with its
+    defaults, after rounds.read_replay turns each drill's score into pass or fail)."""
     from switchit import grading
     d = grading.GATE_DEFAULTS
     return {
         "decides": True,
         "rule": GATE_RULE,
-        "command": "sova forge round results --round ID --evaluated (or --replay replay.json from the reference runner)",
+        "command": "api.round_results(round_id, evaluated=True) (or replay=\"replay.json\" from the reference runner)",
         "implementation": "switchit.rounds.read_replay, then switchit.grading.compare_results, then the score check",
         "inputs": "one line per drill: {case_id, base: {score, kind, outcome}, adapter: {score, kind, outcome}}; "
                   "a drill either side errored on, or that did not fit the context, is not in it",
@@ -753,10 +753,10 @@ def _decisive_gate() -> dict:
             f"score_difference_holds: the 95% range (seed '{d['seed']}:score') of the paired score gain has its low "
             "end above 0",
         ],
-        "noninferior_mode": f"with --mode noninferior the three improvement checks become one: the pass-rate "
+        "noninferior_mode": f"with mode=\"noninferior\" the three improvement checks become one: the pass-rate "
                             f"gain's low end is at least -{d['margin']} (and the score gain's low end too)",
-        "options": "--min-cases, --alpha, --pass-threshold, --max-regression-set-regressions, --mode, --margin, "
-                   "--train-digests change these; the values above are the defaults",
+        "options": "api.round_results keywords min_cases, alpha, pass_threshold, max_regression_set_regressions, "
+                   "mode, margin and train_digests change these; the values above are the defaults",
     }
 
 
@@ -795,7 +795,8 @@ def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path =
                  f"vllm serve {prepare.MODEL} --revision {prepare.REVISION} --enable-lora "
                  "--lora-modules disciple=ADAPTER_DIR --max-lora-rank 8 --enable-auto-tool-choice "
                  "--tool-call-parser hermes",
-        "then": "sova endpoint add --name NAME --base-url URL/v1 --model disciple [--key-env ENV_NAME]",
+        "then": "api.register_endpoint(NAME, base_url=\"URL/v1\", model=\"disciple\", key_env=\"ENV_NAME\") "
+                "(leave out key_env for a server with no key)",
     }
     spec["evaluation"] = {
         "drills": {"path": str(drills_path.resolve()), "format": "sova-drills-v1"},
@@ -810,13 +811,13 @@ def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path =
             "decides": False,
             "what": "the reference runner's own check (SwitchUp/Retraining/forge_sft.py paired_gate), written to its "
                     "report.json as candidate_passed_gate. Advisory: it does not keep or discard the round; "
-                    "'sova forge round results' does (see gate)",
+                    "api.round_results does (see gate)",
             "statistic": "mean per-case gain (trained score minus base score) over drills both sides scored",
             "interval": f"bootstrap, {GATE_BOOTSTRAP_ROUNDS} resamples, seeded with the drills digest; the 2.5th and "
                         "97.5th percentiles",
             "passes_when": "the 2.5th percentile is above 0", "min_cases": MIN_GATE_CASES},
-        "from_anywhere": "serve the result, then: sova forge round evaluate --round ID --endpoint NAME "
-                         "--base-endpoint BASE --remote, and sova forge round results --round ID --evaluated",
+        "from_anywhere": "serve the result, then: api.evaluate_round(round_id, NAME, base_endpoint=BASE, "
+                         "remote=True), and api.round_results(round_id, evaluated=True)",
     }
     spec["leakage"] = {
         "guarantees": [
@@ -835,8 +836,9 @@ def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path =
         spec["dataset"] = None
         return spec
     if not (dataset_dir / "manifest.json").is_file():
-        build = {"sft": "sova forge dataset", "distill": "sova forge distill", "dpo": "sova forge bestofn"}[method]
-        spec["requires"] = [f"a dataset at {dataset_dir}: run '{build}' first, or pass --dataset"]
+        build = {"sft": "api.build_dataset(category)", "distill": "api.distill(category, teacher)",
+                 "dpo": "api.best_of_n(category, student)"}[method]
+        spec["requires"] = [f"a dataset at {dataset_dir}: run {build} first, or pass dataset="]
         spec["dataset"] = {"path": str(dataset_dir.resolve())}
         return spec
     manifest = load_dataset(dataset_dir)
@@ -850,14 +852,14 @@ def build_spec(state_dir, clan: str, method: str, dataset_dir=None, root: Path =
     spec["leakage"]["check"] = manifest["leakage_check"]
     if method == "distill":
         if manifest.get("method") != "distill":
-            spec["requires"] = [f"{dataset_dir} is not teacher data; build it with 'sova forge distill'"]
+            spec["requires"] = [f"{dataset_dir} is not teacher data; build it with api.distill(category, teacher)"]
             return spec
         spec["teacher"] = (manifest.get("distill") or {}).get("teacher")
     if method == "dpo":
         pairs = manifest["counts"].get("pairs") or {"train": 0, "validation": 0}
         if "pairs.jsonl" not in manifest["files"] or pairs.get("train", 0) < MIN_DPO_PAIRS:
             spec["requires"] = [f"at least {MIN_DPO_PAIRS} train preference pairs in pairs.jsonl (this dataset has "
-                                f"{pairs.get('train', 0)}): run 'sova forge bestofn' first"]
+                                f"{pairs.get('train', 0)}): run api.best_of_n(category, student) first"]
             spec["dataset"]["files"].pop("pairs.jsonl", None)
             return spec
         spec["training"] = {
@@ -929,99 +931,3 @@ def load_spec(path) -> dict:
         require(file.is_file() and digest_file(file) == entry["sha256"],
                 f"{file} changed since the spec was written; plan again")
     return spec
-
-
-# ---------------------------------------------------------------------------
-# Command line (registered by cli._register_switchup_v1)
-# ---------------------------------------------------------------------------
-
-
-def cmd_dataset(args) -> int:
-    manifest = build_dataset(args.state_dir, args.clan, finished_only=args.finished_only,
-                             max_tokens=args.max_tokens, seed=args.seed, validation_fraction=args.validation,
-                             out_dir=args.out)
-    out = Path(args.out) if args.out else forge_dir(args.state_dir, manifest["clan"]) / "dataset"
-    counts = manifest["counts"]
-    print(f"Forge dataset for clan {manifest['clan']!r} written to {out}")
-    print(f"  examples: train {counts['examples']['train']}, validation {counts['examples']['validation']}"
-          f"  (assistant turns to learn: {counts['target_turns']['train']} + {counts['target_turns']['validation']})")
-    print(f"  tokens (estimate): train {manifest['tokens']['train']}, validation {manifest['tokens']['validation']},"
-          f" largest example {manifest['tokens']['max_example']}")
-    print(f"  from {counts['kata']} train kata; set aside: unfinished {counts['unfinished']}, duplicates "
-          f"{counts['duplicate_examples']}, over budget {counts['over_max_tokens']}, no targets "
-          f"{counts['no_targets']}; truncated {counts['truncated']}")
-    check = manifest["leakage_check"]
-    print(f"  leakage check: 0 shared with {check['holdout_trajectories']} sealed kata and "
-          f"{check['drill_cases']} drills ({check['decision_points']} decision points)")
-    if manifest["tools_only_in_drills"]:
-        print(f"  note: tools in the drills but never in train kata: {', '.join(manifest['tools_only_in_drills'])}")
-    print(f"  Next: 'sova forge plan --clan {shlex.quote(manifest['clan'])} --method sft'")
-    return 0
-
-
-def print_plan(plan: dict, spec_path) -> None:
-    """The plan's lines for a person: the spec, the estimate, and the runner's command and cost if there is one."""
-    runner = plan.get("runner") or {}
-    print(f"  runnable now: {'yes' if plan['runnable'] else 'no'}")
-    print(f"  spec (portable, any GPU or provider): {spec_path}  ({SPEC_DOC})")
-    if "estimate_seconds" in plan:
-        print(f"  estimate: {plan['estimate_seconds']['total'] // 60} minutes on one A10G-class GPU"
-              + (f", about ${runner['expected_cost_usd']} on {runner['name']}" if "expected_cost_usd" in runner else ""))
-    if "runtime_cap_seconds" in plan:
-        print(f"  duration cap: {plan['runtime_cap_seconds'] // 60} minutes"
-              + (f", at most ${runner['cost_at_cap_usd']} of instance time" if "cost_at_cap_usd" in runner else ""))
-    for need in plan.get("requires", []):
-        print(f"  needs: {need}")
-    if plan.get("note"):
-        print(f"  {plan['note']}")
-    if runner:
-        print(f"  runner: {runner['name']}, {runner['instance']} at ${runner['rate_usd_per_hour']}/hour "
-              "(on-demand, us-east-1)")
-        if runner.get("command"):
-            print(f"  stage the bundle (local files only):\n    {runner['command']}")
-        if plan.get("runnable") and runner.get("launch"):
-            print(f"  after approval, launch:\n    {runner['launch']}")
-    else:
-        print("  runner: none (add --runner sagemaker for an Amazon SageMaker launch)")
-    print(f"  {plan['approval']}")
-
-
-def cmd_plan(args) -> int:
-    clan, _, _ = resolve_clan(args.state_dir, args.clan)
-    folder = forge_dir(args.state_dir, clan)
-    _, plan, spec_path, path = write_spec_and_plan(
-        args.state_dir, clan, args.method, folder, f"spec-{args.method}.json", f"plan-{args.method}.json",
-        dataset_dir=args.dataset, job_name=args.job_name, runner=args.runner)
-    print(f"Forge plan ({args.method}) for clan {plan['clan']!r}; NOT launched. Saved to {path}")
-    print_plan(plan, spec_path)
-    return 0
-
-
-def register(subparsers, add_state_args) -> None:
-    forge = subparsers.add_parser("forge", help="Forge: raise your own disciple model for a clan from its train kata")
-    actions = forge.add_subparsers(dest="forge_command", required=True)
-    sub = actions.add_parser("dataset", help="Chat examples from a clan's train kata, checked against the sealed kata")
-    add_state_args(sub)
-    sub.add_argument("--clan", required=True, help="The clan (category) name or its file slug")
-    sub.add_argument("--finished-only", action="store_true", help="Only kata that ended with a reply")
-    sub.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
-                     help="Token budget per example, estimated; longer ones are cut at an assistant turn "
-                          "(default: %(default)s)")
-    sub.add_argument("--validation", type=float, default=DEFAULT_VALIDATION,
-                     help="Share of session groups kept for validation (default: %(default)s)")
-    sub.add_argument("--seed", default="switchit", help="Changes which groups are kept for validation")
-    sub.add_argument("--out", default=None, help="Output folder (default: <state-dir>/forge/<clan>/dataset)")
-    sub.set_defaults(func=cmd_dataset)
-    sub = actions.add_parser("plan", help="A portable training spec and what the run would take; never launches")
-    add_state_args(sub)
-    sub.add_argument("--clan", required=True, help="The clan (category) name or its file slug")
-    sub.add_argument("--method", required=True, choices=METHODS)
-    sub.add_argument("--dataset", default=None,
-                     help="Dataset folder. Default by method, under <state-dir>/forge/<clan>/: sft dataset, "
-                          "distill distill/dataset, dpo bestofn/dataset; deepdream reads a SwitchUp project, "
-                          "not a dataset")
-    sub.add_argument("--runner", default="none", choices=RUNNERS,
-                     help="Who runs the spec: none (default; run spec-METHOD.json on any GPU, see "
-                          "docs/training-spec.md) or sagemaker (adds the Amazon SageMaker command and cost)")
-    sub.add_argument("--job-name", default=None, help="Job name for a runner (default: forge-METHOD-CLAN)")
-    sub.set_defaults(func=cmd_plan)

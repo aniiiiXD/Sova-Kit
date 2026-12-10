@@ -19,7 +19,7 @@ Adapter kinds:
 Remote safety rules:
 
 - Live adapters are inert unless constructed with ``remote=True``, which the
-  CLI only sets from the explicit ``--remote`` flag. Local import, mapping,
+  API only sets from the caller's explicit ``remote=True``. Local import, mapping,
   case selection, and offline replay never construct a remote adapter.
 - Credentials come from environment variables only and are never written to
   files, results, or logs.
@@ -483,13 +483,13 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         if not self.remote:
             raise RemoteDisabledError(
                 f"The '{self.label}' adapter is a live provider. It is disabled by default; "
-                "re-run the replay command with --remote to enable data transfer to this provider."
+                "pass remote=True to enable data transfer to this provider."
             )
         if self.api_key_required and not self.api_key:
             env_hint = " or ".join(self.key_envs)
             raise ProviderError(
                 f"Missing API key for '{self.label}'. Set {env_hint} in the environment; "
-                "keys are never accepted on the command line."
+                "keys are never accepted as arguments."
             )
 
     def replay(self, request: dict, case: dict | None = None) -> dict:
@@ -612,12 +612,12 @@ class AnthropicAdapter(ProviderAdapter):
         if not self.remote:
             raise RemoteDisabledError(
                 f"The '{self.name}' adapter is a live provider. It is disabled by default; "
-                "re-run the replay command with --remote to enable data transfer to this provider."
+                "pass remote=True to enable data transfer to this provider."
             )
         if not self.api_key:
             raise ProviderError(
                 f"Missing API key for '{self.name}'. Set SWITCHIT_ANTHROPIC_API_KEY or "
-                "ANTHROPIC_API_KEY in the environment; keys are never accepted on the command line."
+                "ANTHROPIC_API_KEY in the environment; keys are never accepted as arguments."
             )
 
     def replay(self, request: dict, case: dict | None = None) -> dict:
@@ -741,7 +741,7 @@ class BedrockConverseAdapter(ProviderAdapter):
         if not self.remote:
             raise RemoteDisabledError(
                 f"The '{self.name}' adapter is a live provider. It is disabled by default; "
-                "re-run the replay command with --remote to enable data transfer to this provider."
+                "pass remote=True to enable data transfer to this provider."
             )
 
     def _get_client(self):
@@ -886,7 +886,7 @@ LIVE_ADAPTERS = ("openai", "anthropic", "bedrock", "sagemaker", "endpoint")
 
 # ---------------------------------------------------------------------------
 # Provider presets — OpenAI-compatible endpoints with the details filled in,
-# so `--target grok` works without the user having to know base URLs.
+# so `target="grok"` works without the user having to know base URLs.
 #
 # Meta Llama is a model family, not an endpoint: it is reachable through
 # `ollama` or `vllm` (local, free), `together` / `fireworks` (hosted), or
@@ -948,13 +948,13 @@ PROVIDER_PRESETS = {
         "base_url": "http://localhost:8000/v1",
         "default_model": None,
         "key_envs": (),
-        "note": "Local vLLM server; pass --target-model (it serves whatever you loaded).",
+        "note": "Local vLLM server; pass target_model (it serves whatever you loaded).",
     },
 }
 
 
 def list_presets() -> dict:
-    """The preset registry, for display in the CLI, MCP, and docs."""
+    """The preset registry, for display in a UI and the docs."""
     return {
         name: {"base_url": spec["base_url"], "default_model": spec["default_model"],
                "key_envs": list(spec["key_envs"]), "note": spec["note"]}
@@ -990,7 +990,7 @@ def resolve_preset(name: str, overrides: dict | None = None) -> dict:
     if config["model"] is None:
         raise ProviderError(
             f"The '{name}' preset serves whatever model you loaded; pass one with "
-            "--target-model (CLI) or target_model (MCP)."
+            "target_model."
         )
     return config
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import defaultdict
 import hashlib
 import json
+import logging
 import sqlite3
-import sys
 
 from switchit.importers.aider import import_aider
 from switchit.importers.claude_code import import_claude_code
@@ -20,6 +20,8 @@ from switchit.importers.grok_build import import_grok_build
 from switchit.importers.muse import import_muse_tree
 from switchit.importers.openclaw import import_openclaw
 from switchit.importers.opencode import import_opencode
+
+log = logging.getLogger("switchit.import")
 
 IMPORTERS_BY_AGENT = {
     "codex": import_codex,
@@ -49,8 +51,7 @@ def iter_agent_sessions(sessions: list, *, importers=None):
             yield importer(entry["path"])
         except (OSError, sqlite3.Error) as error:
             # One unreadable session must not sink the import.
-            print(f"switchit: skipping unreadable {kind} session {entry['path']}: {error}",
-                  file=sys.stderr)
+            log.warning(f"skipping unreadable {kind} session {entry['path']}: {error}")
 
 
 def import_agent_sessions(sessions: list, *, importers=None) -> list:
@@ -74,7 +75,7 @@ def drop_imported_copies(raw_calls: list) -> list:
     copies.observe(raw_calls)
     dropped = copies.imported_copies(set())
     if dropped:
-        print(f"switchit: skipped {len(dropped)} imported session(s) whose original was read too", file=sys.stderr)
+        log.warning(f"skipped {len(dropped)} imported session(s) whose original was read too")
     return [call for call in raw_calls if call.get("trace_id") not in dropped] if dropped else raw_calls
 
 
@@ -151,11 +152,10 @@ class CopyFinder:
         """Copies first, then imported copies of sessions still present; both reported once."""
         copies = self.copied_traces()
         if copies:
-            print(f"switchit: skipped {len(copies)} session(s) stored twice under another id", file=sys.stderr)
+            log.warning(f"skipped {len(copies)} session(s) stored twice under another id")
         imported = self.imported_copies(copies)
         if imported:
-            print(f"switchit: skipped {len(imported)} imported session(s) whose original was read too",
-                  file=sys.stderr)
+            log.warning(f"skipped {len(imported)} imported session(s) whose original was read too")
         return copies | imported
 
 
@@ -172,5 +172,5 @@ def drop_copied_traces(raw_calls: list) -> list:
     dropped = copies.copied_traces()
     if not dropped:
         return raw_calls
-    print(f"switchit: skipped {len(dropped)} session(s) stored twice under another id", file=sys.stderr)
+    log.warning(f"skipped {len(dropped)} session(s) stored twice under another id")
     return [call for call in raw_calls if call.get("trace_id") not in dropped]

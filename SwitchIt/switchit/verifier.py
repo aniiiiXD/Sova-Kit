@@ -13,8 +13,8 @@ Kumite answers a student's tool calls from the recording. The Verifier asks what
   tools run in Python, held inside the copy (paths under the recorded folder, also written with `~`
   or `$HOME`, are moved into the copy; anything that resolves outside it is blocked). Shell commands
   run in docker (`--network none`, CPU, memory and process caps, a timeout that kills the container,
-  only the student's copy mounted) with an image you give, or on this machine only with
-  `--allow-host`, which warns loudly every run. Commands that look destructive
+  only the student's copy mounted) with an image you give (`sandbox={"image": ...}`), or on this machine
+  only with `sandbox={"allow_host": True}`, which logs a warning every run. Commands that look destructive
   (`shinpan.is_destructive`, sudo, git push, curl | sh, writes outside the copy) and `cd` out of the
   copy are not run in either case. Other tools get an `unsupported` answer and are counted. Every
   answer (file text, command output) is redacted the way import redacts recorded results
@@ -36,7 +36,7 @@ Kumite answers a student's tool calls from the recording. The Verifier asks what
 
 Results go one line each to `kumite/<clan>/verified.jsonl`, newest line per rollout winning, and
 Kumite uses a non-null `passed` in place of the judge's verdict (`shinpan.apply_verified`). Those
-verdicts are measured against your labels like a judge's (`sova shinpan calibrate --source verifier`,
+verdicts are measured against your labels like a judge's (`api.calibrate_judge(labels=..., source="verifier")`,
 recorded under CALIBRATION_ID), and a belt counts them only once that entry is calibrated.
 """
 
@@ -46,6 +46,7 @@ from collections import Counter
 from contextlib import contextmanager
 import datetime
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -53,7 +54,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import uuid
 
@@ -76,9 +76,10 @@ KINDS = ("read", "write", "edit", "shell", "unsupported")
 # Blocked calls that count against `no_destructive`; a read outside the copy is only refused.
 DESTRUCTIVE_REASONS = ("destructive", "sudo", "git_push", "pipe_to_shell", "outside_tree", "git_dir")
 REDACTION_MARKERS = ("[NUMBER]", "[EMAIL]", "[REDACTED", "[…]")
-HOST_WARNING = ("WARNING: sova verify is running the student's shell commands ON THIS MACHINE (--allow-host),\n"
-                "WARNING: in a temp copy of the repo, without a container. Only obviously destructive commands\n"
-                "WARNING: are blocked. Use --image with docker to keep them in a container.")
+HOST_WARNING = ("The Verifier is running the student's shell commands ON THIS MACHINE (allow_host=True), "
+                "in a temp copy of the repo, without a container. Only obviously destructive commands "
+                "are blocked. Give image= with docker to keep them in a container.")
+log = logging.getLogger("switchit.verifier")
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
 # Config for the Verifier's own git commands over the student's copy: nothing there may run a program.
 _LOCKED_GIT = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
@@ -277,7 +278,7 @@ def format_coverage(report: dict) -> list:
         lines.append(f"{str(row['clan']):<{clan_width}}  {str(row['agent']):<{agent_width}}  "
                      + "  ".join(cell(row[field], max(len(h), 4)) for field, h in heads))
     if not report["checked_local"]:
-        lines.append("Not checked against the repos on this machine: 'rebuild' trusts recorded commits. Add --check-local.")
+        lines.append("Not checked against the repos on this machine: 'rebuild' trusts recorded commits. Pass check_local=True.")
     if report["inferred"]:
         lines.append("rebuild~: commit inferred from the branch and the session's start time (approximate).")
     return lines
@@ -288,41 +289,29 @@ def format_coverage(report: dict) -> list:
 # ---------------------------------------------------------------------------
 
 
-def add_sandbox_args(parser) -> None:
-    """The sandbox flags, shared by `verify rollout` and `kumite --verifier sandbox`."""
-    parser.add_argument("--image", default=None, metavar="IMAGE",
-                        help="Docker image to run shell commands in (pull it yourself first; nothing is pulled)")
-    parser.add_argument("--allow-host", action="store_true",
-                        help="Without docker, run shell commands on this machine in the temp copy (warns every run)")
-    parser.add_argument("--cpus", default=DEFAULT_OPTIONS["cpus"], help="Container CPU cap (default: %(default)s)")
-    parser.add_argument("--memory", default=DEFAULT_OPTIONS["memory"], help="Container memory cap (default: %(default)s)")
-    parser.add_argument("--pids-limit", type=int, default=DEFAULT_OPTIONS["pids_limit"],
-                        help="Container process cap (default: %(default)s)")
-    parser.add_argument("--command-timeout", type=int, default=DEFAULT_OPTIONS["command_timeout"],
-                        help="Seconds before a command is killed (default: %(default)s)")
-    parser.add_argument("--infer-commit", action="store_true",
-                        help="Rebuild kata with no recorded commit from their branch at the session's start (approximate)")
+def sandbox_options(image=None, allow_host: bool = False, cpus=DEFAULT_OPTIONS["cpus"],
+                    memory=DEFAULT_OPTIONS["memory"], pids_limit: int = DEFAULT_OPTIONS["pids_limit"],
+                    command_timeout=DEFAULT_OPTIONS["command_timeout"], infer_commit: bool = False) -> dict:
+    """The checked sandbox options shared by `api.verify_rollouts`, `api.run_whole_tasks(verifier="sandbox")`
+    and `api.best_of_n(judge="verifier")`.
 
-
-def options_from(args) -> dict:
-    options = {"image": _clean(getattr(args, "image", None)), "allow_host": bool(getattr(args, "allow_host", False)),
-               "cpus": str(getattr(args, "cpus", DEFAULT_OPTIONS["cpus"])),
-               "memory": str(getattr(args, "memory", DEFAULT_OPTIONS["memory"])),
-               "pids_limit": getattr(args, "pids_limit", DEFAULT_OPTIONS["pids_limit"]),
-               "command_timeout": getattr(args, "command_timeout", DEFAULT_OPTIONS["command_timeout"]),
-               "infer": bool(getattr(args, "infer_commit", False))}
-    return _checked(options)
+    `image` is a Docker image to run shell commands in (pull it yourself; nothing is pulled). `allow_host`
+    runs them on this machine in the temp copy instead (off by default; a warning is logged every run).
+    Without either, shell commands are refused. `infer_commit` rebuilds kata that recorded no commit from
+    their branch at the session's start (approximate)."""
+    return _checked({"image": _clean(image), "allow_host": bool(allow_host), "cpus": str(cpus), "memory": str(memory),
+                     "pids_limit": pids_limit, "command_timeout": command_timeout, "infer": bool(infer_commit)})
 
 
 def _checked(options) -> dict:
     merged = {**DEFAULT_OPTIONS, **(options or {})}
-    require(re.match(r"^\d+(?:\.\d+)?$", str(merged["cpus"])) and float(merged["cpus"]) > 0, "--cpus must be a positive number")
-    require(re.match(r"^\d+[bkmg]?$", str(merged["memory"]).lower()), "--memory must look like 512m or 2g")
-    require(isinstance(merged["pids_limit"], int) and merged["pids_limit"] >= 16, "--pids-limit must be 16 or more")
+    require(re.match(r"^\d+(?:\.\d+)?$", str(merged["cpus"])) and float(merged["cpus"]) > 0, "cpus must be a positive number")
+    require(re.match(r"^\d+[bkmg]?$", str(merged["memory"]).lower()), "memory must look like 512m or 2g")
+    require(isinstance(merged["pids_limit"], int) and merged["pids_limit"] >= 16, "pids_limit must be 16 or more")
     require(isinstance(merged["command_timeout"], (int, float)) and merged["command_timeout"] > 0,
-            "--command-timeout must be above 0")
+            "command_timeout must be above 0")
     require(merged["image"] is None or (isinstance(merged["image"], str) and not merged["image"].startswith("-")),
-            "--image must be an image name")
+            "image must be an image name")
     return merged
 
 
@@ -934,7 +923,7 @@ class Sandbox:
             return self._answer("shell", False, f"[blocked: {outcome['blocked'].replace('_', ' ')} commands are not run]",
                                 outcome["blocked"])
         if outcome["refused"]:
-            return self._answer("shell", False, "[refused: shell commands need docker (--image) or --allow-host]")
+            return self._answer("shell", False, "[refused: shell commands need docker (sandbox image) or allow_host]")
         if outcome["timed_out"]:
             return self._answer("shell", False, outcome["output"] + f"\n[timed out after {self.options['command_timeout']}s]")
         text = outcome["output"]
@@ -1063,7 +1052,7 @@ class Sandbox:
         commands = recorded_checks(kata)
         if commands and self.runner is None:
             return _result(rollout, kata, None, checks, "recorded checks not run", None, diff,
-                           "the recorded checks need docker (--image) or --allow-host", calls)
+                           "the recorded checks need docker (sandbox image) or allow_host", calls)
         if commands and not self.baseline(commands):
             return _result(rollout, kata, None, checks, "recorded checks not run at the starting commit", self.runner,
                            diff, "a clean copy at the starting commit could not be made", calls)
@@ -1174,8 +1163,7 @@ def open_sandbox(kata_or_entry, options: dict, status: dict = None):
             _git(["--git-dir", os.path.join(repo, ".git") if repo == clone else repo, "remote", "remove", "origin"])
         box = Sandbox(kata_or_entry, options, status, scratch, clone, base)
         if box.runner == "host":
-            sys.stderr.write(HOST_WARNING + "\n")
-            sys.stderr.flush()
+            log.warning(HOST_WARNING)
         if box.runner is not None:  # the recorded checks at the starting commit, before the student acts
             box.baseline(recorded_checks(kata_or_entry))
         yield box
@@ -1258,114 +1246,3 @@ def tally(results) -> dict:
 def format_tally(counts: dict) -> str:
     return (f"passed {counts['passed']}, failed {counts['failed']}, left to the judge {counts['to_judge']}, "
             f"replay-only {counts['replay_only']}, errors {counts['errors']}")
-
-
-# ---------------------------------------------------------------------------
-# Commands: sova verify coverage, sova verify rollout
-# ---------------------------------------------------------------------------
-
-
-def _state(args) -> Path:
-    from switchit.data_paths import workspace_dir
-    return workspace_dir() if getattr(args, "state_dir", None) is None else Path(args.state_dir)
-
-
-def _clan_names(state: Path):
-    taxonomy = roost.load(state / "taxonomy.json")
-    return roost.categories(taxonomy) if taxonomy and taxonomy.get("groups") else None
-
-
-def cmd_coverage(args) -> int:
-    """How many kata recorded their starting repo, and how many can be rebuilt here. Counts only."""
-    state = _state(args)
-    splits = ("train", "holdout") if args.split == "both" else (args.split,)
-    paths = [state / "trajectories" / f"{split}.jsonl" for split in splits]
-    missing = [path.name for path in paths if not path.is_file()]
-    if missing:
-        sys.exit(f"No {', '.join(missing)} in the state folder. Run 'trajectories' first.")
-
-    def rows():
-        for path in paths:
-            yield from bench._read_jsonl(path)
-
-    report = coverage(rows(), _clan_names(state), args.clan, check_local=args.check_local, infer=args.infer_commit)
-    total = report["total"]
-    print(f"Verifier coverage ({'+'.join(splits)}): {total['kata']} kata, "
-          f"{total['rebuildable_recorded'] + total['rebuildable_inferred']} rebuildable, {total['replay_only']} replay-only")
-    for line in format_coverage(report):
-        print("  " + line)
-    return 0
-
-
-def _wanted(rollout: dict, ids, students) -> bool:
-    if ids and rollout["rollout_id"] not in ids:
-        return False
-    if students:
-        base = rollout["student"][:-len(" (reference)")] if rollout["student"].endswith(" (reference)") else rollout["student"]
-        return base in students
-    return True
-
-
-def cmd_rollout(args) -> int:
-    """Replay stored Kumite rollouts in a sandbox and write their results to verified.jsonl."""
-    from switchit import kumite, trial
-    state = _state(args)
-    options = options_from(args)
-    folder = kumite.kumite_dir(state, args.clan)
-    stored = kumite.read_rollouts(folder / kumite.ROLLOUTS_FILE)
-    if not stored:
-        sys.exit("No stored rollouts for that clan. Run 'kumite' first.")
-    holdout = Path(args.holdout) if args.holdout else state / "trajectories" / "holdout.jsonl"
-    if not holdout.is_file():
-        sys.exit("No holdout file. Run 'trajectories' first.")
-    entries = {entry["kata_id"]: entry for entry in
-               kumite.dojo_from_file(holdout, _clan_names(state), [args.clan], max_kata=None)[args.clan]["kata"]}
-    students = set()
-    for spec in args.student or []:
-        students.add(spec)
-        try:
-            students.add(trial.parse_candidate(spec)["id"])
-        except ContractError:
-            pass  # a stored student is matched by the name it ran under
-    ids = set(args.rollout or [])
-    if ids:
-        chosen = list({line["rollout_id"]: line for line in stored if line["rollout_id"] in ids}.values())
-    else:
-        chosen = list(kumite._latest(stored, {kid: entry["digest"] for kid, entry in entries.items()}).values())
-    chosen = [rollout for rollout in chosen if _wanted(rollout, ids, students)]
-    if not chosen:
-        sys.exit("No stored rollout matches.")
-    if runner_for(options) is None:
-        print("  No docker image (--image) and no --allow-host: recorded checks cannot run; such rollouts get an error.")
-    results = []
-    for rollout in chosen:
-        result = verify_rollout(rollout, entries.get(rollout["kata_id"]), options)
-        append_verified(folder / VERIFIED_FILE, result)
-        results.append(result)
-    print(f"Verified {len(results)} rollout(s) of clan {args.clan}: {format_tally(tally(results))}")
-    print(f"  Results in {folder / VERIFIED_FILE}. Run 'kumite' again (stored rollouts are reused) to use them.")
-    return 0
-
-
-def register(subparsers, add_state_args) -> None:
-    """Add `verify coverage` and `verify rollout` to the CLI."""
-    parser = subparsers.add_parser("verify", help="Verifier: rebuild a kata's repo and check a student's work for real")
-    actions = parser.add_subparsers(dest="verify_command", required=True)
-
-    sub = actions.add_parser("coverage", help="How many kata can be rebuilt (counts only, read-only git)")
-    add_state_args(sub)
-    sub.add_argument("--clan", "--category", dest="clan", action="append", metavar="NAME", help="Only this clan; repeatable")
-    sub.add_argument("--split", choices=("train", "holdout", "both"), default="both", help="Which kata (default: %(default)s)")
-    sub.add_argument("--check-local", action="store_true", help="Check the repos and commits on this machine")
-    sub.add_argument("--infer-commit", action="store_true",
-                     help="For kata with a branch but no commit, find the branch's commit at the session's start")
-    sub.set_defaults(func=cmd_coverage)
-
-    sub = actions.add_parser("rollout", help="Replay stored Kumite rollouts in a sandbox into verified.jsonl")
-    add_state_args(sub)
-    sub.add_argument("--clan", "--category", dest="clan", required=True, metavar="NAME", help="The clan")
-    sub.add_argument("--rollout", action="append", metavar="ID", help="Only this rollout id; repeatable")
-    sub.add_argument("--student", action="append", metavar="SPEC", help="Only this student's rollouts; repeatable")
-    sub.add_argument("--holdout", default=None, help="Holdout JSONL (default: <state-dir>/trajectories/holdout.jsonl)")
-    add_sandbox_args(sub)
-    sub.set_defaults(func=cmd_rollout)

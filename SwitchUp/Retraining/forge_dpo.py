@@ -3,7 +3,7 @@
 The worker dispatches here when the manifest's training_method is 'forge-dpo' and passes
 itself in, so the adapter layers, checkpoint save and artifact writing are the worker's own.
 
-Each pair from 'sova forge bestofn' is the conversation two tries shared (the prompt), then
+Each pair from switchit.api.best_of_n is the conversation two tries shared (the prompt), then
 the winning try's next message (chosen) and a failed try's (rejected). DPO
 (arXiv 2305.18290) moves the policy towards the chosen reply and away from the rejected one,
 measured against a frozen reference. The reference here is the same base weights with the
@@ -272,7 +272,8 @@ def run(model, tokenizer, config, source, output, worker):
                                 for side in results},
               'trainable_parameters': sum(p.numel() for p in model.parameters() if p.requires_grad),
               'peak_gpu_bytes': torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0,
-              'next': 'serve the adapter (e.g. vLLM --enable-lora) and duel it against the sensei under the belt'}
+              'next': 'serve the adapter (e.g. vLLM --enable-lora), register it (switchit.api.register_endpoint) '
+                      'and compare it against the reference under the bar (switchit.api.compare_models)'}
     worker._write(output / 'replay.json', lines)
     worker._write(output / 'manifest.json', config)
     worker._write(output / 'report.json', report)

@@ -1,17 +1,19 @@
 """Perch, the drop-in capture proxy: point an agent's base URL here and every model call
 becomes a trace, while requests and answers pass through unchanged.
 
-    switchit perch                        # listens on 127.0.0.1:8788
+    from switchit import api
+    relay = api.start_relay()             # listens on 127.0.0.1:8788 in a background thread
     OPENAI_BASE_URL=http://127.0.0.1:8788/v1
     ANTHROPIC_BASE_URL=http://127.0.0.1:8788
-    any OpenAI-style server:  --route vllm=http://localhost:8000
+    any OpenAI-style server:  api.start_relay(routes={"vllm": "http://localhost:8000"})
                               base URL http://127.0.0.1:8788/u/vllm/v1
-    switchit perch --status               # JSON: is it up, what was captured today
-    switchit perch --watch                # also log the model Glide would choose (the Glide log)
-    switchit perch --live                 # and send it, for categories with an accepted route
+    api.relay_status()                    # is it up, what was captured today
+    api.start_relay(watch=True)           # also log the model Glide would choose (the Glide log)
+    api.start_relay(live=True)            # and send it, for categories with an accepted route
+    relay.stop()
 
 The client's own key is forwarded and never written down. Recorded calls are
-one JSON line each, in the shape `switchit import --jsonl` reads, with secrets
+one JSON line each, in the shape `api.import_sessions(jsonl=[...])` reads, with secrets
 and contact details scrubbed but whitespace and length kept, because the full
 text is what later training needs.
 """
@@ -22,7 +24,6 @@ import hashlib
 import http.client
 import json
 import ssl
-import signal
 import sys
 import threading
 import time
@@ -33,6 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from switchit.contracts import ContractError
 from switchit.importers.common import _content_text, _openai_usage, _usage_recorded
 from switchit.redaction import redact_literal
 
@@ -512,11 +514,11 @@ def default_hosted(timeout=None, state_dir=None):
     """How Perch reaches a model you host: built per call from the endpoint registry (`switchit.endpoints`).
 
     `endpoint:NAME` builds that endpoint's adapter: OpenAI-compatible, its key read from its env var at call
-    time, or SageMaker for `--kind sagemaker`. A bare name is a route written before the registry: a SageMaker
+    time, or SageMaker for `kind="sagemaker"`. A bare name is a route written before the registry: a SageMaker
     endpoint, with its registered region when one is registered, credentials from the environment.
 
-    Built only for `--strike`. `remote=True` is the user's own explicit act here: they promoted a route to
-    this endpoint and started Perch in strike mode. A missing key or endpoint fails the call, and the call then
+    Built only for `live=True`. `remote=True` is the user's own explicit act here: they promoted a route to
+    this endpoint and started the relay with live routing. A missing key or endpoint fails the call, and the call then
     goes to the model the client asked for. The client's own key is never given to the builder."""
     def build(target):
         from switchit import endpoints
@@ -532,14 +534,22 @@ def default_hosted(timeout=None, state_dir=None):
     return build
 
 
-def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, router=None, hosted=None):
+def _stderr_line(text: str) -> None:
+    sys.stderr.write(text + "\n")
+
+
+def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, router=None, hosted=None, log=None):
+    """The request handler class. `log(text)` receives each line about a request or a problem; without it
+    lines go to stderr. `quiet` drops the per-request lines but never the problems."""
+    emit = log or _stderr_line
+
     class ProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "switchit-proxy"
 
         def log_message(self, fmt, *args):
             if not quiet:
-                sys.stderr.write("switchit perch: " + (fmt % args) + "\n")
+                emit("switchit perch: " + (fmt % args))
 
         def do_GET(self):
             if self.path.split("?")[0] == STATUS_PATH:
@@ -581,8 +591,8 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                 try:
                     body = json.loads(decode_body(raw_body, encoding) or b"{}")
                 except (ValueError, OSError, LookupError) as failure:
-                    sys.stderr.write(f"switchit perch: not recording {path}: could not read the request body"
-                                     f" (Content-Encoding: {encoding or 'none'}): {type(failure).__name__}\n")
+                    emit(f"switchit perch: not recording {path}: could not read the request body"
+                         f" (Content-Encoding: {encoding or 'none'}): {type(failure).__name__}")
                     kind = None
             if router is not None and kind and isinstance(body, dict) and isinstance(body.get("model"), str):
                 body, raw_body = self._glide(provider, kind, body, raw_body, out_headers)
@@ -611,16 +621,16 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                     isinstance(body, dict) and bool(body.get("stream")) and answer.status < 400
                     and answer.getheader("Content-Length") is None)
                 if not quiet and kind:
-                    sys.stderr.write(f"switchit perch: answer {answer.status} content-type={content_type or 'none'}"
-                                     f" encoding={answer.getheader('Content-Encoding') or 'none'}"
-                                     f" streaming={streaming}\n")
+                    emit(f"switchit perch: answer {answer.status} content-type={content_type or 'none'}"
+                         f" encoding={answer.getheader('Content-Encoding') or 'none'}"
+                         f" streaming={streaming}")
                 self.send_response(answer.status, answer.reason)
                 for key, value in answer.getheaders():
                     if key.lower() not in _HOP_HEADERS:
                         self.send_header(key, value)  # a compressed answer stays compressed for the client
                 answer_encoding = answer.getheader("Content-Encoding")
                 if streaming and answer_encoding and answer_encoding.lower() != "identity" and kind:
-                    sys.stderr.write(f"switchit perch: not recording {path}: compressed stream ({answer_encoding})\n")
+                    emit(f"switchit perch: not recording {path}: compressed stream ({answer_encoding})")
                     kind = None
                 if streaming:
                     self._relay_stream(answer, provider, kind, path, body, started, started_at)
@@ -666,7 +676,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                 data = json.dumps(sent, ensure_ascii=False).encode("utf-8")
             except Exception as failure:  # routing must never break the agent's call
                 self.glide = None
-                sys.stderr.write(f"switchit perch: Glide could not decide: {type(failure).__name__}: {failure}\n")
+                emit(f"switchit perch: Glide could not decide: {type(failure).__name__}: {failure}")
                 return body, raw_body
             for key in [key for key in out_headers if key.lower() == "content-encoding"]:
                 del out_headers[key]
@@ -696,8 +706,8 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                     reason += f" {failure.code}"
                 elif isinstance(failure, LookupError):
                     reason += f" ({kind})"
-                sys.stderr.write(f"switchit perch: hosted model {self.hosted_target} failed ({reason}); "
-                                 "sending the call to the original provider\n")
+                emit(f"switchit perch: hosted model {self.hosted_target} failed ({reason}); "
+                     "sending the call to the original provider")
             if reason is not None:
                 try:
                     trace = scrub(trace_id_of({k.lower(): v for k, v in self.headers.items()}, REQUESTS[kind](body)))
@@ -750,13 +760,13 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                              started, started_at, error)
             if finished:
                 try:
-                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.write(b"0\r\n\r")
                     self.wfile.flush()
                 except OSError:
                     self.close_connection = True
 
         def _dump(self, path, body, answer_text):
-            """--dump-raw: the decoded request and the raw answer, scrubbed, for
+            """dump_raw: the decoded request and the raw answer, scrubbed, for
             working out a new agent's API shapes. Off by default."""
             try:
                 folder = Path(dump_dir)
@@ -765,14 +775,14 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                 (folder / f"{name}.request.json").write_text(json.dumps(scrub(body), indent=1, ensure_ascii=False))
                 (folder / f"{name}.answer.txt").write_text(scrub(answer_text))
             except OSError as failure:
-                sys.stderr.write(f"switchit perch: could not write raw dump: {failure}\n")
+                emit(f"switchit perch: could not write raw dump: {failure}")
 
         def _record_buffered(self, provider, kind, path, body, status, data, started, started_at):
             if dump_dir:
                 self._dump(path, body, data.decode("utf-8", "replace"))
             if data.lstrip()[:6] in (b"event:", b"data: ") or data.lstrip()[:5] == b"data:":
                 assembler = StreamAssembler(kind)
-                assembler.feed_line(data if data.endswith(b"\n") else data + b"\n")
+                assembler.feed_line(data if data.endswith(b"") else data + b"")
                 meta, response, usage = assembler.result()
                 self._record(provider, kind, path, body, status, True, meta, response, usage, started, started_at,
                              None if status < 400 else f"HTTP {status}")
@@ -802,10 +812,10 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
                 writer.write(record)
                 if not quiet:
                     usage_note = "no token counts" if not usage else f"{usage.get('input_tokens')} in / {usage.get('output_tokens')} out"
-                    sys.stderr.write(f"switchit perch: recorded {provider}/{record['model']} -> {routes.get(provider)}"
-                                     f" status {status}, {usage_note}{', error' if error else ''}\n")
+                    emit(f"switchit perch: recorded {provider}/{record['model']} -> {routes.get(provider)}"
+                         f" status {status}, {usage_note}{', error' if error else ''}")
             except Exception as failure:  # capture must never break the agent's call
-                sys.stderr.write(f"switchit perch: could not record a call: {type(failure).__name__}: {failure}\n")
+                emit(f"switchit perch: could not record a call: {type(failure).__name__}: {failure}")
 
         def _reply(self, status, payload):
             data = json.dumps(payload).encode("utf-8")
@@ -819,7 +829,7 @@ def make_handler(routes, writer, *, timeout=600, quiet=False, dump_dir=None, rou
 
 
 def serve(host="127.0.0.1", port=DEFAULT_PORT, routes=None, out_dir=None, quiet=False, dump_dir=None,
-          router=None, hosted=None):
+          router=None, hosted=None, log=None):
     """Build the server without starting it; call serve_forever() on the result.
 
     With a Glide `router` (a `switchit.router.Router`) every captured model call is sorted and
@@ -833,7 +843,8 @@ def serve(host="127.0.0.1", port=DEFAULT_PORT, routes=None, out_dir=None, quiet=
     if hosted is None and router is not None and getattr(router, "mode", None) == "live":
         routes_path = getattr(router, "routes_path", None)
         hosted = default_hosted(state_dir=Path(routes_path).parent if routes_path else None)
-    handler = make_handler(all_routes, writer, quiet=quiet, dump_dir=dump_dir, router=router, hosted=hosted)
+    handler = make_handler(all_routes, writer, quiet=quiet, dump_dir=dump_dir, router=router, hosted=hosted,
+                           log=log)
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     server.writer = writer
@@ -843,17 +854,8 @@ def serve(host="127.0.0.1", port=DEFAULT_PORT, routes=None, out_dir=None, quiet=
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# Status
 # ---------------------------------------------------------------------------
-
-def _parse_routes(values):
-    routes = {}
-    for value in values or []:
-        name, sep, url = value.partition("=")
-        if not sep or not name or not url.startswith(("http://", "https://")):
-            raise SystemExit(f"--route needs NAME=URL, got {value!r}")
-        routes[name] = url.rstrip("/")
-    return routes
 
 
 def summarize(out_dir, day=None):
@@ -908,94 +910,7 @@ def glide_router(state_dir, mode):
     path = state_dir / "taxonomy.json"
     classifier = roost.Classifier(roost.load(path) or {})
     if not classifier.ready:
-        raise SystemExit(f"No Roost classifier in {path}, so Perch cannot sort calls for Glide. "
-                         "Run 'switchit trajectories' first.")
+        raise ContractError(f"No Roost classifier in {path}, so Perch cannot sort calls for Glide. "
+                            "Build trajectories first (switchit.api.build_trajectories).")
     return glide.Router(classifier, state_dir / "routes.json",
                         log=routelog.RouteLog(routelog.default_dir(state_dir)), mode=mode)
-
-
-def _router_from_args(args):
-    if not (args.watch or args.live):
-        return None
-    from switchit.data_paths import workspace_dir
-    state_dir = Path(args.state_dir) if args.state_dir else workspace_dir()
-    return glide_router(state_dir, "live" if args.live else "watch")
-
-
-def _print_glide(router):
-    if router.mode == "live":
-        print(f"  Glide: live, calls in a routed category go to the accepted model (routes: {router.routes_path})")
-        print("         a route to endpoint:NAME is answered by that endpoint (its key from its env var, never the "
-              "client's); if it fails the call goes to the model the client asked for")
-    else:
-        print("  Glide: watch only, every call still goes to the model the client asked for")
-    print(f"  Glide log: {router.log.out_dir}/<date>.jsonl  (summary: sova katana log)")
-
-
-def cmd_proxy(args) -> int:
-    if args.status:
-        running = server_status(args.host, args.port)
-        out_dir = args.out or (running or {}).get("trace_dir") or default_out_dir()
-        print(json.dumps({"running": running is not None, "url": f"http://{args.host}:{args.port}",
-                          "server": running, "today": summarize(out_dir)}, indent=2))
-        return 0 if running else 1
-    routes = _parse_routes(args.route)
-    if args.openai:
-        routes["openai"] = args.openai.rstrip("/")
-    if args.anthropic:
-        routes["anthropic"] = args.anthropic.rstrip("/")
-    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.allow_remote:
-        raise SystemExit("Refusing to listen beyond this machine. Pass --allow-remote to accept other hosts.")
-    router = _router_from_args(args)
-    server = serve(args.host, args.port, routes, args.out, quiet=args.quiet, dump_dir=args.dump_raw, router=router)
-    base = f"http://{args.host}:{server.server_address[1]}"
-    print(f"Perch on {base}")
-    print(f"  OpenAI-style:    OPENAI_BASE_URL={base}/v1")
-    print(f"  Anthropic-style: ANTHROPIC_BASE_URL={base}")
-    for name, url in server.routes.items():
-        if name not in DEFAULT_UPSTREAMS:
-            print(f"  {name}: {base}/u/{name}/v1  ->  {url}")
-    print(f"  traces: {server.writer.out_dir}/<date>.jsonl  (import with: switchit import --jsonl <file>)")
-    print(f"  check:  switchit perch --status --port {server.server_address[1]}")
-    if router is not None:
-        _print_glide(router)
-    sys.stdout.flush()
-    def stop(signum, frame):
-        raise KeyboardInterrupt  # a plain kill also prints the summary below
-    signal.signal(signal.SIGTERM, stop)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-        print(f"\nPerch stopped; {server.writer.written} calls recorded")
-    return 0
-
-
-def register(subparsers):
-    sub = subparsers.add_parser("perch", aliases=["proxy"],
-                                help="Perch, the drop-in capture proxy: point an agent's base URL here to record every model call")
-    sub.add_argument("--status", action="store_true",
-                     help="Print JSON on whether Perch is running and what today's trace file holds, then exit")
-    sub.add_argument("--host", default="127.0.0.1", help="Address to listen on (default: %(default)s)")
-    sub.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port (default: %(default)s)")
-    sub.add_argument("--openai", default=None, help=f"OpenAI-style upstream (default: {DEFAULT_UPSTREAMS['openai']})")
-    sub.add_argument("--anthropic", default=None, help=f"Anthropic upstream (default: {DEFAULT_UPSTREAMS['anthropic']})")
-    sub.add_argument("--route", action="append", metavar="NAME=URL",
-                     help="Extra OpenAI-style upstream, reached at /u/NAME/... (repeatable)")
-    sub.add_argument("--out", default=None, help="Folder for trace files (default: Sova-Kit-data/traces/proxy)")
-    sub.add_argument("--allow-remote", action="store_true", help="Allow listening on a non-local address")
-    sub.add_argument("--quiet", action="store_true", help="Do not log each request")
-    sub.add_argument("--dump-raw", default=None, metavar="DIR",
-                     help="Also save each captured call's decoded request and raw answer (scrubbed) to DIR, "
-                          "to work out an unfamiliar agent's API shapes")
-    sub.add_argument("--shadow", "--watch", dest="watch", action="store_true",
-                     help="Shadow (watch-only): sort each call with Roost and log the model Glide would choose "
-                          "in the Glide log; the call still goes to the model the client asked for")
-    sub.add_argument("--strike", "--live", dest="live", action="store_true",
-                     help="Strike (live): like --shadow, and calls in a category with an accepted route are sent "
-                          "to that route's model. Off by default")
-    sub.add_argument("--state-dir", default=None,
-                     help="Where taxonomy.json, routes.json and the Glide log are (default: the workspace)")
-    sub.set_defaults(func=cmd_proxy)

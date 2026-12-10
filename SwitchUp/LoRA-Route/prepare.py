@@ -2,7 +2,11 @@
 
 This is the kit's reference runner for a training spec (SwitchIt/docs/training-spec.md): `--forge SPEC.json`
 stages exactly what the spec says (its dataset, checked against the spec's digests, its method and settings) for
-one SageMaker training job. `--forge DATASET_DIR` still works and uses the same settings."""
+one SageMaker training job. `--forge DATASET_DIR` still works and uses the same settings.
+
+It is a training job's internal, run as a script by the command a plan prints (`python3 prepare.py --forge ...`),
+and callable from Python as `prepare(job_name, bucket, prefix, role_arn, profile, forge=...)`, which returns the
+same summary the script prints and raises ValueError where the script stops with a usage error."""
 from argparse import ArgumentParser
 from itertools import product
 from pathlib import Path
@@ -133,71 +137,58 @@ def _parent_adapter(directory, dream, config):
     return path, digest
 
 
-def main():
-    parser = ArgumentParser(description=__doc__)
-    parser.add_argument('--job-name', required=True)
-    parser.add_argument('--bucket', required=True)
-    parser.add_argument('--prefix', required=True)
-    parser.add_argument('--role-arn', required=True)
-    parser.add_argument('--profile', required=True)
-    parser.add_argument('--dream', metavar='PROJECT', help='Distill hindsight from a prepared SwitchUp round')
-    parser.add_argument('--round', help='Prepared round ID for Deep Dream')
-    parser.add_argument('--state-dir', type=Path, default=workspace_dir() / 'platform' / 'switchup',
-                        help='SwitchUp workspace directory for Deep Dream')
-    parser.add_argument('--parent-artifact', type=Path, help='Extracted artifacts from a Deep Dream that passed replay')
-    parser.add_argument('--forge', type=Path, metavar='SPEC_OR_DATASET_DIR',
-                        help="Train a clan's disciple from a training spec ('sova forge plan' writes spec-METHOD.json) "
-                             "or a 'sova forge dataset' folder, gated on its shuriken drills")
-    parser.add_argument('--method', choices=('sft', 'dpo'), default=None,
-                        help="With --forge: 'sft' learns the examples, 'dpo' the preference pairs (default: the "
-                             "spec's method, else sft)")
-    args = parser.parse_args()
+def prepare(job_name, bucket, prefix, role_arn, profile, *, dream=None, round_id=None, state_dir=None,
+            parent_artifact=None, forge=None, method=None, data_root=None) -> dict:
+    """Stage one SageMaker training job's bundle locally and return what it is and how to launch it.
+
+    `forge` is a training spec (spec-METHOD.json from `switchit.api.training_plan`) or a dataset folder from
+    `switchit.api.build_dataset` / `best_of_n`; `dream` with `round_id` is a prepared SwitchUp round for Deep
+    Dream; with neither, the synthetic supervised pilot. Writes Sova-Kit-data/runs/sagemaker/JOB_NAME
+    (payload, training-job.json, launch.sh) and contacts nothing: launching is `bash launch.sh`, yours to run
+    after approval. A bad input raises ValueError and writes nothing."""
+    state_dir = Path(state_dir) if state_dir is not None else workspace_dir() / 'platform' / 'switchup'
+    forge_path = Path(forge) if forge is not None else None
+    parent_path = Path(parent_artifact) if parent_artifact is not None else None
     spec = None
-    if args.forge and args.forge.is_file():
-        from switchit import forge
-        try:
-            spec = forge.load_spec(args.forge)
-        except ValueError as error:
-            parser.error(str(error))
+    if forge_path and forge_path.is_file():
+        from switchit import forge as forge_module
+        spec = forge_module.load_spec(forge_path)
         wanted = 'dpo' if spec['method'] == 'dpo' else 'sft'
-        if args.method and args.method != wanted:
-            parser.error(f"--method {args.method} disagrees with the spec's method ({spec['method']})")
-        if (spec['base_model']['name'], spec['base_model']['revision']) != (MODEL, REVISION):
-            parser.error(f'this reference runner trains only the pinned {MODEL} at {REVISION}; '
-                         'run the spec on another runner for another base model')
-        problems = forge.reference_runner_mismatches(spec)
-        if problems:
-            parser.error('this reference runner cannot follow the spec as written: ' + '; '.join(problems)
-                         + '. Run it on another runner, or keep these settings as Forge wrote them')
-        args.method = wanted
-        args.forge = Path(spec['dataset']['path'])
-    args.method = args.method or 'sft'
-    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,61}[a-z0-9]', args.job_name):
-        parser.error('job name must be lowercase alphanumeric with internal hyphens')
-    if not re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]', args.bucket):
-        parser.error('bucket must be an S3 bucket name')
-    if not re.fullmatch(r'[A-Za-z0-9_/-]+', args.prefix.strip('/')):
-        parser.error('prefix must be a nonempty S3 path')
-    if bool(args.dream) != bool(args.round) or (args.parent_artifact and not args.dream):
-        parser.error('--dream and --round must be supplied together; --parent-artifact requires both')
-    if args.forge and args.dream:
-        parser.error('--forge and --dream are separate training methods')
-    if args.method == 'dpo' and not args.forge:
-        parser.error('--method dpo needs --forge DATASET_DIR with preference pairs')
+        require(not method or method == wanted, f"--method {method} disagrees with the spec's method ({spec['method']})")
+        require((spec['base_model']['name'], spec['base_model']['revision']) == (MODEL, REVISION),
+                f'this reference runner trains only the pinned {MODEL} at {REVISION}; '
+                'run the spec on another runner for another base model')
+        problems = forge_module.reference_runner_mismatches(spec)
+        require(not problems, 'this reference runner cannot follow the spec as written: ' + '; '.join(problems)
+                + '. Run it on another runner, or keep these settings as Forge wrote them')
+        method = wanted
+        forge_path = Path(spec['dataset']['path'])
+    method = method or 'sft'
+    require(method in ('sft', 'dpo'), "method must be 'sft' or 'dpo'")
+    require(isinstance(job_name, str) and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,61}[a-z0-9]', job_name),
+            'job name must be lowercase alphanumeric with internal hyphens')
+    require(isinstance(bucket, str) and re.fullmatch(r'[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]', bucket),
+            'bucket must be an S3 bucket name')
+    require(isinstance(prefix, str) and re.fullmatch(r'[A-Za-z0-9_/-]+', prefix.strip('/')),
+            'prefix must be a nonempty S3 path')
+    require(bool(dream) == bool(round_id) and not (parent_path and not dream),
+            '--dream and --round must be supplied together; --parent-artifact requires both')
+    require(not (forge_path and dream), '--forge and --dream are separate training methods')
+    require(not (method == 'dpo' and not forge_path), '--method dpo needs --forge DATASET_DIR with preference pairs')
 
     config = {'model': MODEL, 'revision': REVISION, 'seed': 814, 'epochs': 4, 'batch_size': 4,
               'rank': 8, 'alpha': 16, 'learning_rate': 0.0004, 'system_prompt': SYSTEM}
     parent, copies, runtime = None, {}, RUNTIME_SECONDS
-    if args.forge:
+    if forge_path:
         from switchit import forge
         try:
-            dataset = forge.load_dataset(args.forge)
+            dataset = forge.load_dataset(forge_path)
             drills = forge.check_drills(dataset)
-            if args.method == 'dpo':
+            if method == 'dpo':
                 pairs = dataset['counts'].get('pairs') or {}
                 require('pairs.jsonl' in dataset['files'] and pairs.get('train', 0) >= forge.MIN_DPO_PAIRS,
                         f"--method dpo needs a dataset with pairs.jsonl and at least {forge.MIN_DPO_PAIRS} train "
-                        f"preference pairs (this one has {pairs.get('train', 0)}); run 'sova forge bestofn' first")
+                        f"preference pairs (this one has {pairs.get('train', 0)}); run switchit.api.best_of_n first")
                 tokens = dataset['tokens']['pairs']
                 seconds = forge.estimate_seconds(tokens['train'] * forge.DPO_COMPUTE_FACTOR,
                                                  tokens['validation'] * forge.DPO_COMPUTE_FACTOR,
@@ -206,8 +197,8 @@ def main():
                 seconds = forge.estimate_seconds(dataset['tokens']['train'], dataset['tokens']['validation'],
                                                  len(drills['cases']))
             runtime = forge.runtime_cap(seconds['total'])
-        except (KeyError, OSError, ValueError) as error:
-            parser.error(str(error))
+        except (KeyError, OSError) as error:
+            raise ValueError(str(error)) from None
         config.pop('system_prompt')
         config.update(max_context_tokens=dataset['settings']['max_tokens'], replay_tokens=forge.REPLAY_TOKENS,
                       replay_context_tokens=forge.REPLAY_CONTEXT_TOKENS, min_gate_cases=10,
@@ -217,51 +208,51 @@ def main():
             require(spec['dataset']['digest'] == dataset['dataset_digest'], 'the dataset differs from the spec')
             config.update(seed=spec['seed'], rank=spec['lora']['rank'], alpha=spec['lora']['alpha'],
                           min_gate_cases=spec['evaluation']['worker_check']['min_cases'])
-        settings = (spec or {}).get('training') or (forge.DPO_SETTINGS if args.method == 'dpo' else forge.SFT_SETTINGS)
-        if args.method == 'dpo':
+        settings = (spec or {}).get('training') or (forge.DPO_SETTINGS if method == 'dpo' else forge.SFT_SETTINGS)
+        if method == 'dpo':
             config.update(training_method='forge-dpo', beta=settings['beta'], epochs=settings['epochs'],
                           batch_size=settings['batch_size'], learning_rate=settings['learning_rate'])
-            copies = {'forge-pairs.jsonl': args.forge / 'pairs.jsonl',
-                      'forge-dataset.json': args.forge / 'manifest.json'}
+            copies = {'forge-pairs.jsonl': forge_path / 'pairs.jsonl',
+                      'forge-dataset.json': forge_path / 'manifest.json'}
         else:
             config.update(training_method='forge-sft', epochs=settings['epochs'], batch_size=settings['batch_size'],
                           learning_rate=settings['learning_rate'])
-            copies = {'forge-train.jsonl': args.forge / 'train.jsonl',
-                      'forge-validation.jsonl': args.forge / 'validation.jsonl',
-                      'forge-dataset.json': args.forge / 'manifest.json'}
+            copies = {'forge-train.jsonl': forge_path / 'train.jsonl',
+                      'forge-validation.jsonl': forge_path / 'validation.jsonl',
+                      'forge-dataset.json': forge_path / 'manifest.json'}
         staged = {'drills.json': drills}
-    elif args.dream:
-        if not (args.state_dir / 'switchup.sqlite3').is_file():
-            parser.error('the specified SwitchUp workspace does not exist')
+    elif dream:
+        if not (state_dir / 'switchup.sqlite3').is_file():
+            raise ValueError('the specified SwitchUp workspace does not exist')
         try:
-            dream = deep_dream_inputs(Workspace(args.state_dir), args.dream, args.round)
+            dream = deep_dream_inputs(Workspace(state_dir), dream, round_id)
             require(dream.pop('model') == MODEL, f'Deep Dream currently supports the pinned {MODEL} checkpoint')
             workflow, suite, lessons = dream.pop('workflow'), dream.pop('suite'), dream.pop('lessons')
             config.update(system_prompt=dream.pop('system_prompt'), dream=dream,
                           training_method='on-policy-self-distillation', epochs=2, learning_rate=0.0001,
                           rollout_tokens=64, replay_tokens=256, max_context_tokens=2048)
-            if args.parent_artifact:
-                parent, config['parent_adapter_sha256'] = _parent_adapter(args.parent_artifact, dream, config)
-        except (KeyError, OSError, ValueError) as error:
-            parser.error(str(error))
+            if parent_path:
+                parent, config['parent_adapter_sha256'] = _parent_adapter(parent_path, dream, config)
+        except (KeyError, OSError) as error:
+            raise ValueError(str(error)) from None
         staged = {'lessons.json': lessons, 'workflow.json': workflow, 'suite.json': suite}
     else:
         training_rows, workflow, suite = documents()
         staged = {'training.json': training_rows, 'workflow.json': workflow, 'suite.json': suite}
         config['training_method'] = 'supervised-lora'
 
-    local = kit_data_dir(SWITCHUP_ROOT.parent) / 'runs' / 'sagemaker' / args.job_name
+    local = Path(data_root or kit_data_dir(SWITCHUP_ROOT.parent)) / 'runs' / 'sagemaker' / job_name
     payload = local / 'payload'
     payload.mkdir(parents=True, exist_ok=False)
-    root = f's3://{args.bucket}/{args.prefix.strip("/")}/{args.job_name}'
+    root = f's3://{bucket}/{prefix.strip("/")}/{job_name}'
     shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'worker.py', payload / 'worker.py')
-    if args.dream:
+    if dream:
         shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'distillation.py', payload / 'distillation.py')
         if parent:
             shutil.copyfile(parent, payload / 'parent-adapter.safetensors')
-    if args.forge:
+    if forge_path:
         shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'forge_sft.py', payload / 'forge_sft.py')
-    if args.method == 'dpo':
+    if method == 'dpo':
         shutil.copyfile(SWITCHUP_ROOT / 'Retraining' / 'forge_dpo.py', payload / 'forge_dpo.py')
     for name, source in copies.items():
         shutil.copyfile(source, payload / name)
@@ -273,7 +264,7 @@ def main():
     config['files'] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(payload.iterdir())}
     _write(payload / 'manifest.json', config)
     job = {
-        'TrainingJobName': args.job_name, 'RoleArn': args.role_arn,
+        'TrainingJobName': job_name, 'RoleArn': role_arn,
         'AlgorithmSpecification': {'TrainingImage': IMAGE, 'TrainingInputMode': 'File',
                                    'ContainerEntrypoint': ['python3', '/opt/ml/input/data/payload/worker.py']},
         'InputDataConfig': [{'ChannelName': 'payload', 'DataSource': {'S3DataSource': {
@@ -284,31 +275,59 @@ def main():
         'EnableNetworkIsolation': False,
         'Environment': {'HF_HUB_DISABLE_TELEMETRY': '1', 'TOKENIZERS_PARALLELISM': 'false', 'HF_HOME': '/tmp/switchup-hf'},
         'Tags': [{'Key': 'Project', 'Value': 'SwitchUP'},
-                 {'Key': 'Scope', 'Value': config['training_method'] if args.forge else
-                  'deep-dream' if args.dream else 'synthetic-weights-pilot'}],
+                 {'Key': 'Scope', 'Value': config['training_method'] if forge_path else
+                  'deep-dream' if dream else 'synthetic-weights-pilot'}],
     }
     request = local / 'training-job.json'
     _write(request, job)
-    stage = _aws_command(args.profile, 's3', 'cp', f'{payload}/', f'{root}/input/', '--recursive', '--only-show-errors')
-    submit = _aws_command(args.profile, 'sagemaker', 'create-training-job', '--cli-input-json', f'file://{request}', '--no-cli-pager')
+    stage = _aws_command(profile, 's3', 'cp', f'{payload}/', f'{root}/input/', '--recursive', '--only-show-errors')
+    submit = _aws_command(profile, 'sagemaker', 'create-training-job', '--cli-input-json', f'file://{request}', '--no-cli-pager')
     launch = local / 'launch.sh'
     launch.write_text(f'#!/bin/bash\nset -euo pipefail\n{stage}\n{submit}\n', encoding='utf-8')
     launch.chmod(0o700)
-    if args.forge and args.method == 'dpo':
+    if forge_path and method == 'dpo':
         counts = {'clan': dataset['clan'], 'training_pairs': dataset['counts']['pairs']['train'],
                   'validation_pairs': dataset['counts']['pairs']['validation'], 'drill_cases': len(drills['cases'])}
-    elif args.forge:
+    elif forge_path:
         counts = {'clan': dataset['clan'], 'training_examples': dataset['counts']['examples']['train'],
                   'validation_examples': dataset['counts']['examples']['validation'],
                   'drill_cases': len(drills['cases'])}
     else:
-        counts = {'lesson_sources' if args.dream else 'training_rows': len(lessons if args.dream else training_rows),
+        counts = {'lesson_sources' if dream else 'training_rows': len(lessons if dream else training_rows),
                   'heldout_cases': sum(case['split'] == 'holdout' for case in suite['cases'])}
-    print(json.dumps({'model': MODEL, 'revision': REVISION, 'job': args.job_name,
+    return {'model': MODEL, 'revision': REVISION, 'job': job_name,
           'training_method': config['training_method'], **counts,
           'runtime_minutes': runtime // 60, 'compute_at_runtime_limit_usd': round(RATE * runtime / 3600, 3),
           'launch': shlex.join(['bash', str(launch)]), 'submit': submit,
-          'results': f'{root}/output/{args.job_name}/output/model.tar.gz'}, indent=2))
+          'results': f'{root}/output/{job_name}/output/model.tar.gz'}
+
+
+def main():
+    """The training job's own entry point: the bundle's launch command runs this file with flags."""
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('--job-name', required=True)
+    parser.add_argument('--bucket', required=True)
+    parser.add_argument('--prefix', required=True)
+    parser.add_argument('--role-arn', required=True)
+    parser.add_argument('--profile', required=True)
+    parser.add_argument('--dream', metavar='PROJECT', help='Distill hindsight from a prepared SwitchUp round')
+    parser.add_argument('--round', help='Prepared round ID for Deep Dream')
+    parser.add_argument('--state-dir', type=Path, default=None, help='SwitchUp workspace directory for Deep Dream')
+    parser.add_argument('--parent-artifact', type=Path, help='Extracted artifacts from a Deep Dream that passed replay')
+    parser.add_argument('--forge', type=Path, metavar='SPEC_OR_DATASET_DIR',
+                        help="Train a clan's disciple from a training spec (switchit.api.training_plan writes "
+                             "spec-METHOD.json) or a switchit.api.build_dataset folder, gated on its tests")
+    parser.add_argument('--method', choices=('sft', 'dpo'), default=None,
+                        help="With --forge: 'sft' learns the examples, 'dpo' the preference pairs (default: the "
+                             "spec's method, else sft)")
+    args = parser.parse_args()
+    try:
+        result = prepare(args.job_name, args.bucket, args.prefix, args.role_arn, args.profile, dream=args.dream,
+                         round_id=args.round, state_dir=args.state_dir, parent_artifact=args.parent_artifact,
+                         forge=args.forge, method=args.method)
+    except ValueError as error:
+        parser.error(str(error))
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == '__main__':

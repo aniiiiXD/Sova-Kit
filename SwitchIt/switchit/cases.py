@@ -154,7 +154,7 @@ def select_cases(store: dict, workflow_map: dict, max_cases: int = 24) -> dict:
         if tool_fixtures:
             case["notes"].append(
                 "Recorded tool fixtures are attached (tool_fixtures). A chained replay "
-                "(replay --chain) can use them to complete the workflow offline — the "
+                "(api.replay_cases(chain=True)) can use them to complete the workflow offline — the "
                 "harness never executes a real business tool."
             )
         return case

@@ -160,7 +160,7 @@ def route_accept(routes_path, results_path, bar: dict, candidate: str = None, no
     category = results["category"]
     rule = barmod.resolve(bar, category)
     require(rule["reviewed"], f"the bar for {category!r} is still a draft; review it and set reviewed "
-                              "(switchit bar --approve) before accepting a route")
+                              "(api.approve_bar) before accepting a route")
     row = _chosen_row(results, candidate)
     if row.get("provider") == "endpoint":
         # The route is bound to the endpoint record the duel measured; `endpoint_fingerprint(name)` gives the

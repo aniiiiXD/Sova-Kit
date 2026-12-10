@@ -14,12 +14,12 @@ messages and the clan's tools, and then its own conversation:
 Each finished rollout is one line of `rollouts.jsonl` (steps, tool calls, matched and off-script,
 tokens, turns, stop reason), so a run resumes where it stopped. Rollouts are graded by a Shinpan
 judge (`shinpan.py`) into `verdicts.jsonl`, and a new judge grades the stored rollouts without
-running them again (`--rejudge`). The sensei runs the same kata, as in a duel, for the gap.
+running them again (`api.judge_rollouts`, or `rejudge=True`). The sensei runs the same kata, as in a duel, for the gap.
 
 `results.json` has one row per student: task success rate and the low end of its 95% range, the
 gap to the sensei, off-script rate and dollars per kata. When the duel results for the same clan
 exist, their rows carry these numbers (`attach`), so a belt with `min_success` or
-`max_success_gap` is checked again by `katana promote`.
+`max_success_gap` is checked again by `api.promote_route`.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ import contextlib
 import copy
 import json
 from pathlib import Path
-import sys
 
 from switchit import bar as bar_rules
 from switchit import bench, redaction, shinpan, trial, verifier
@@ -167,7 +166,7 @@ def build_dojo(rows, categories: dict = None, only=None, max_kata: int = DEFAULT
                     found[bench._shape(bench._arguments(raw.get("arguments")))] += 1
     missing = sorted((only or set()) - set(order))
     require(not missing, f"no sealed kata in clans: {', '.join(missing)}")
-    require(order, "no kata in any clan; run 'trajectories' (with clans) first")
+    require(order, "no kata in any clan; build trajectories with job types first (api.build_trajectories)")
     tools = {name: bench._tools(shapes[name]) for name in order}
     ranked = {name: sorted(ids, key=lambda tid: (fingerprint([seed, tid]), tid)) for name, ids in order.items()}
     entries = {name: {} for name in order}
@@ -234,7 +233,7 @@ def run_kata(candidate: dict, entry: dict, tools: list, executor=None, transcrip
     of the recorded result (the sandbox redacts it first); `matched` is still worked out against the
     recording. A `transcript` list receives the whole conversation at the end, redacted. The stored
     step texts and final reply are redacted too; the rollout's tool-call arguments are kept exactly,
-    since `verify rollout` runs them again."""
+    since `api.verify_rollouts` runs them again."""
     found = entry["script"]
     pairs, actions = found["pairs"], found["actions"]
     messages, later = copy.deepcopy(found["opening"]), list(found["later_users"])
@@ -527,7 +526,7 @@ def run_kumite(dojo: dict, candidates: list, out_dir, judge=None, rule: dict = N
 
 def load_results(path) -> dict:
     path = Path(path)
-    require(path.is_file(), f"no kumite results at {path}. Run 'kumite' first")
+    require(path.is_file(), f"no kumite results at {path}. Run whole tasks first (api.run_whole_tasks)")
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as error:
@@ -626,205 +625,11 @@ def format_table(results: dict) -> list:
             f"{_number(row.get('success_rate'), 4):>7}  {_number(row.get('success_low'), 4):>6}  "
             f"{_number(row.get('success_gap'), 4):>6}  {_number(row.get('off_script_rate'), 4):>10}  "
             f"{_number(row.get('mean_turns'), 1):>5}  {_number(row.get('cost_usd'), 6):>10}  {_verdict(row)}")
-    state = "calibrated" if results.get("judge_calibrated") else "NOT calibrated: run 'shinpan calibrate'"
+    state = "calibrated" if results.get("judge_calibrated") else "NOT calibrated: run api.calibrate_judge(labels=...)"
     lines.append(f"judge: {results.get('judge')} ({state})")
     verified = sum((row.get("decided_by") or {}).get("verifier") or 0 for row in rows)
     if verified:
         state = ("calibrated" if results.get("verifier_calibrated")
-                 else "NOT calibrated: run 'shinpan calibrate --source verifier'")
+                 else "NOT calibrated: run api.calibrate_judge(labels=..., source='verifier')")
         lines.append(f"verifier: decided {verified} verdict(s) ({state})")
     return lines
-
-
-# ---------------------------------------------------------------------------
-# Commands: sova kumite, sova shinpan calibrate, and belt --min-success
-# ---------------------------------------------------------------------------
-
-
-def _state(args) -> Path:
-    from switchit.data_paths import workspace_dir
-    return workspace_dir() if getattr(args, "state_dir", None) is None else Path(args.state_dir)
-
-
-def _progress(candidate_id, done, total) -> None:
-    if sys.stderr.isatty():
-        sys.stderr.write(f"\r  {candidate_id}: {done}/{total}" + ("\n" if done == total else ""))
-        sys.stderr.flush()
-
-
-def _stored_candidate(spec: str, reference: bool = False) -> dict:
-    """A student known only by its spec, to judge stored rollouts without building an adapter."""
-    parsed = trial.parse_candidate(spec)
-    name = f"{parsed['id']} (reference)" if reference else parsed["id"]
-    return {"id": name, "provider": parsed["provider"], "model": parsed["model"], "reference": reference}
-
-
-def _candidates(args) -> list:
-    if args.rejudge:
-        made = [_stored_candidate(spec) for spec in args.student]
-        sensei = _stored_candidate(args.sensei, reference=True) if args.sensei else None
-    else:
-        made = [trial.build_candidate(spec, remote=args.remote, timeout=args.timeout, base_url=args.base_url)
-                for spec in args.student]
-        sensei = (trial.build_candidate(args.sensei, remote=args.remote, timeout=args.timeout,
-                                        base_url=args.base_url, reference=True) if args.sensei else None)
-    return ([sensei] if sensei else []) + made
-
-
-def cmd_kumite(args) -> int:
-    """Kumite: students (and the sensei) run whole sealed kata; Shinpan judges whether each finished."""
-    from switchit import roost
-    state = _state(args)
-    holdout = Path(args.holdout) if args.holdout else state / "trajectories" / "holdout.jsonl"
-    if not holdout.is_file():
-        sys.exit(f"No holdout at {holdout}. Run 'trajectories' first.")
-    taxonomy = roost.load(state / "taxonomy.json")
-    names = roost.categories(taxonomy) if taxonomy and taxonomy.get("groups") else None
-    dojo = dojo_from_file(holdout, names, args.clan, args.max_kata, args.seed)
-    judge = shinpan.build_judge(args.judge, remote=args.remote, timeout=args.timeout)
-    calibrated = shinpan.is_calibrated(state, judge.id)
-    verifier_calibrated = shinpan.is_calibrated(state, verifier.CALIBRATION_ID)
-    belt = bar_rules.load(state / "bar.json")
-    prices = bar_rules.load_prices(args.prices) if args.prices else None
-    candidates = _candidates(args)
-    options = verifier.options_from(args) if getattr(args, "verifier", "replay") == "sandbox" else None
-    if options and verifier.runner_for(options) is None:
-        print("No docker image (--image) and no --allow-host: shell commands are refused in the sandbox.")
-    for name, clan in dojo.items():
-        rule = bar_rules.resolve(belt, name) if belt is not None else None
-        out_dir = kumite_dir(state, name)
-        results = run_kumite(clan, candidates, out_dir, judge, rule=rule, prices=prices, resume=not args.fresh,
-                             calibrated=calibrated, rejudge=args.rejudge, progress=_progress,
-                             verifier_options=options, verifier_calibrated=verifier_calibrated)
-        print(f"\nKumite: {name}  ({results['kata']} kata, results in {out_dir / RESULTS_FILE})")
-        for line in format_table(results):
-            print("  " + line)
-        if options:
-            found = verifier.load_verified(out_dir / verifier.VERIFIED_FILE)
-            ids = {line["rollout_id"] for line in read_rollouts(out_dir / ROLLOUTS_FILE)
-                   if line.get("verifier") == "sandbox"}
-            print("  verifier: " + verifier.format_tally(verifier.tally(r for i, r in found.items() if i in ids)))
-        pushed = push_to_duel(state, name, results)
-        if pushed:
-            print(f"  The duel rows in {pushed} now carry these numbers for 'katana promote'.")
-    if not args.sensei:
-        print("\nNo --sensei given: a belt with max_success_gap fails every student until the sensei runs the same kata.")
-    return 0
-
-
-def cmd_shinpan_calibrate(args) -> int:
-    """Compare a judge's verdicts (or, with --source verifier, the Verifier's) on stored rollouts with your
-    yes/no labels, and record whether it is calibrated. Same rule for both: MIN_LABELS labels, false-pass
-    at most MAX_FALSE_PASS. The Verifier is measured on the labelled rollouts it decided; the rest were
-    left to the judge and are reported as not found."""
-    state = _state(args)
-    labels = shinpan.read_labels(args.labels)
-    source = getattr(args, "source", "judge")
-    if source == "verifier" and args.judge != shinpan.RULES_JUDGE:
-        sys.exit("--judge is for --source judge; the Verifier is calibrated on its own verified.jsonl.")
-    folders = ([kumite_dir(state, name) for name in args.clan] if args.clan
-               else sorted(path for path in (state / "kumite").glob("*") if path.is_dir()))
-    verdicts = {}
-    if source == "verifier":
-        judge_id = verifier.CALIBRATION_ID
-        for folder in folders:
-            found = verifier.load_verified(folder / verifier.VERIFIED_FILE)
-            verdicts.update(shinpan.verifier_verdicts({k: v for k, v in found.items() if k in labels}, judge_id))
-    else:
-        judge = shinpan.build_judge(args.judge, remote=args.remote, timeout=args.timeout)
-        judge_id = judge.id
-        for folder in folders:
-            rollouts = {line["rollout_id"]: line for line in read_rollouts(folder / ROLLOUTS_FILE)
-                        if line["rollout_id"] in labels}
-            verdicts.update(shinpan.judge_rollouts(judge, list(rollouts.values()), folder / shinpan.VERDICTS_FILE))
-    report = shinpan.calibrate(judge_id, verdicts, labels)
-    shinpan.save_calibration(state, report)
-    for line in shinpan.format_calibration(report):
-        print(line)
-    if source == "verifier" and report["unmatched"]:
-        print(f"  {report['unmatched']} labelled rollout(s) were not decided by the Verifier (left to the judge).")
-    print(f"  Recorded in {shinpan.calibration_path(state)}. Run 'kumite' again (stored rollouts are reused) "
-          "to carry it into the results.")
-    return 0
-
-
-def _extend_belt(subparsers) -> None:
-    """Add --min-success and --max-success-gap to `belt --approve` without touching its own code."""
-    belt = subparsers.choices.get("belt")
-    if belt is None:
-        return
-    belt.add_argument("--min-success", type=float, default=None,
-                      help="With --approve: lowest kumite task success rate (its 95%% low end), 0 to 1")
-    belt.add_argument("--max-success-gap", type=float, default=None,
-                      help="With --approve: how far below the sensei's kumite success rate a student may be, 0 to 1")
-    original = belt.get_default("func")
-
-    def run(args) -> int:
-        fields = {name: getattr(args, name, None) for name in bar_rules.SUCCESS_FIELDS}
-        fields = {name: value for name, value in fields.items() if value is not None}
-        if fields and not args.approve:
-            sys.exit("--min-success and --max-success-gap are set with --approve CLAN.")
-        for name, value in fields.items():
-            require(0 <= value <= 1, f"--{name.replace('_', '-')} must be from 0 to 1")
-        code = original(args)
-        if fields:
-            path = _state(args) / "bar.json"
-            belt_doc = bar_rules.load(path)
-            bar_rules.set_rule(belt_doc, args.approve, reviewed=True, **fields)
-            bar_rules.save(belt_doc, path)
-            print("  kumite: " + "  ".join(f"{name} {value}" for name, value in fields.items())
-                  + " (needs a calibrated Shinpan judge, and a calibrated Verifier where it decides)")
-        return code
-
-    belt.set_defaults(func=run)
-
-
-def register(subparsers, add_state_args) -> None:
-    """Add `kumite` and `shinpan calibrate` to the CLI, and the kumite fields to `belt --approve`."""
-    sub = subparsers.add_parser("kumite", help="Kumite: students run whole sealed kata; Shinpan judges if they finished")
-    add_state_args(sub)
-    sub.add_argument("--student", "--candidate", dest="student", action="append", required=True, metavar="SPEC",
-                     help="A cheaper model: KIND or KIND:MODEL, e.g. mock:mirror, fireworks:MODEL; repeatable")
-    sub.add_argument("--sensei", "--reference", dest="sensei", metavar="SPEC", default=None,
-                     help="The model you use now, run on the same kata for the success gap")
-    sub.add_argument("--clan", "--category", dest="clan", action="append", metavar="NAME",
-                     help="Only this clan; repeatable (default: every clan with sealed kata)")
-    sub.add_argument("--judge", default=shinpan.RULES_JUDGE, metavar="rules|SPEC",
-                     help="Shinpan judge: rules (offline, default) or a model, e.g. fireworks:MODEL (needs --remote)")
-    sub.add_argument("--prices", metavar="FILE",
-                     help='JSON prices, {"model": {"input": 3.0, "output": 15.0}} in dollars per million tokens')
-    sub.add_argument("--remote", action="store_true",
-                     help="EXPLICIT opt-in to send kata conversations to live models; keys come from the environment")
-    sub.add_argument("--max-kata", type=int, default=DEFAULT_MAX_KATA,
-                     help="Most kata per clan (default: %(default)s)")
-    sub.add_argument("--rejudge", action="store_true",
-                     help="Judge the stored rollouts again (e.g. with a new --judge); no student is contacted")
-    sub.add_argument("--fresh", action="store_true", help="Start over instead of resuming earlier rollouts")
-    sub.add_argument("--holdout", default=None, help="Holdout JSONL (default: <state-dir>/trajectories/holdout.jsonl)")
-    sub.add_argument("--seed", default="switchit", help="Changes which kata are chosen (default: %(default)s)")
-    sub.add_argument("--timeout", type=int, default=None, help="HTTP timeout seconds for live models")
-    sub.add_argument("--base-url", default=None, help="Override the live students' endpoint")
-    sub.add_argument("--verifier", choices=verifier.MODES, default="replay",
-                     help="replay: answer tool calls from the recording (default); sandbox: run them for real in "
-                          "a temp copy of the kata's repo and check the recorded tests (see 'verify')")
-    verifier.add_sandbox_args(sub)
-    sub.set_defaults(func=cmd_kumite)
-
-    shinpan_parser = subparsers.add_parser("shinpan", help="Shinpan: the kumite judge; calibrate it against your labels")
-    actions = shinpan_parser.add_subparsers(dest="shinpan_command", required=True)
-    sub = actions.add_parser("calibrate", help="Agreement, false-pass and false-fail of a judge (or the Verifier) "
-                                               "against your yes/no labels")
-    add_state_args(sub)
-    sub.add_argument("--labels", required=True, metavar="FILE",
-                     help='JSONL, one {"rollout_id": "r...", "label": "yes"|"no"} per line')
-    sub.add_argument("--source", choices=("judge", "verifier"), default="judge",
-                     help="What to calibrate: the judge given by --judge (default), or the Verifier's verdicts in "
-                          "verified.jsonl, measured on the labelled rollouts it decided")
-    sub.add_argument("--judge", default=shinpan.RULES_JUDGE, metavar="rules|SPEC",
-                     help="The judge to calibrate (default: %(default)s)")
-    sub.add_argument("--clan", "--category", dest="clan", action="append", metavar="NAME",
-                     help="Only rollouts of this clan; repeatable")
-    sub.add_argument("--remote", action="store_true", help="EXPLICIT opt-in for a live judge model")
-    sub.add_argument("--timeout", type=int, default=None, help="HTTP timeout seconds for a live judge")
-    sub.set_defaults(func=cmd_shinpan_calibrate)
-    _extend_belt(subparsers)

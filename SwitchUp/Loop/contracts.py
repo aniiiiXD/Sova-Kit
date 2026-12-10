@@ -101,7 +101,7 @@ def model_adapter(settings, *, allow_live, timeout):
         elif not base_url and kind in providers.PROVIDER_PRESETS:
             config['api_key'] = providers.read_preset_key(kind)
         elif not base_url:
-            from switchit.cli import _live_key
+            from switchit.api import _live_key
             config['api_key'] = _live_key(kind)
         if kind != 'anthropic' and urlsplit(endpoint).hostname in LOOPBACK and not key_env:
             config['api_key_required'] = False

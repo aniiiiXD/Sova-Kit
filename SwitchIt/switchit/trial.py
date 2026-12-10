@@ -105,17 +105,17 @@ def build_candidate(spec: str, remote: bool = False, timeout: int = None, base_u
                     reference: bool = False, state_dir=None) -> dict:
     """A runnable candidate: the parsed spec plus its adapter and a key-free description of it.
 
-    A live kind without `remote` raises `providers.ProviderError` before any adapter exists. The key
+    A live kind without `remote` raises `providers.RemoteDisabledError` before any adapter exists. The key
     is passed to the adapter only; the returned `spec` is `providers.adapter_spec`, which holds none.
-    `endpoint:NAME` is looked up in `state_dir`'s endpoints.json (default: the CLI's --state-dir); its
+    `endpoint:NAME` is looked up in `state_dir`'s endpoints.json (default: the state folder the API call was given); its
     address comes from there, so `base_url` does not apply to it."""
     parsed = parse_candidate(spec)
     kind = parsed["provider"]
     if kind != "mock" and not remote:
-        raise providers.ProviderError(
+        raise providers.RemoteDisabledError(
             f"Refusing to contact the live '{kind}' provider for candidate {parsed['id']!r}. "
-            "Trying a live model sends your test conversations to it: re-run with --remote "
-            "(and the provider's key in the environment) to allow that. Offline: --candidate mock.")
+            "Trying a live model sends your test conversations to it: pass remote=True "
+            "(with the provider's key in the environment) to allow that. Offline: a mock candidate.")
     config = dict(parsed["config"])
     if timeout is not None:
         config["timeout"] = timeout
@@ -252,7 +252,7 @@ def _read_lines(path: Path, digest: str) -> dict:
 def _check_inputs(tests: dict, candidates: list) -> None:
     require(isinstance(tests, dict) and isinstance(tests.get("cases"), list),
             "tests must be a Talon test document with a cases list")
-    require(isinstance(tests.get("digest"), str) and tests["digest"], "tests have no digest; run 'shuriken' (talon) again")
+    require(isinstance(tests.get("digest"), str) and tests["digest"], "tests have no digest; make the tests again (api.make_tests)")
     ids = [candidate.get("id") for candidate in candidates]
     require(all(isinstance(name, str) and name for name in ids), "every candidate needs an id")
     require(len(ids) == len(set(ids)), "each candidate may be given only once")
@@ -448,7 +448,7 @@ def run_trial(tests: dict, candidates: list, out_dir, rule: dict = None, prices:
 def load_results(path) -> dict:
     """A results file, refused when it is missing, not JSON, or of another trial version."""
     path = Path(path)
-    require(path.is_file(), f"no duel results at {path}. Run 'duel' (fledge) first")
+    require(path.is_file(), f"no duel results at {path}. Compare models first (api.compare_models)")
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as error:

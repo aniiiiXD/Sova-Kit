@@ -188,13 +188,13 @@ class SageMakerAdapter(OpenAICompatibleAdapter):
         if not self.remote:
             raise providers.RemoteDisabledError(
                 "The 'sagemaker' adapter is a live provider. It is disabled by default; "
-                "re-run with --remote to enable data transfer to your SageMaker endpoint.")
+                "pass remote=True to enable data transfer to your SageMaker endpoint.")
         key, secret, _ = self._credentials()
         if not key or not secret:
             raise ProviderError(
                 "Missing AWS credentials for 'sagemaker'. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY "
                 "(and AWS_SESSION_TOKEN for temporary credentials) in the environment; "
-                "they are never accepted on the command line.")
+                "they are never accepted as arguments.")
 
     def url(self) -> str:
         endpoint, _ = split_target(self.model)

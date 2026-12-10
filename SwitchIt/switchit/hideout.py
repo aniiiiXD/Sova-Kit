@@ -3,16 +3,17 @@
 Your own model can run anywhere that serves OpenAI chat completions (see `switchit.endpoints` and
 docs/training-spec.md); this module is the Amazon option.
 
-`hideout plan` writes a reviewable bundle and contacts nothing: no AWS call, no credentials read. The bundle
+`api.plan_hosting` writes a reviewable bundle and contacts nothing: no AWS call, no credentials read. The bundle
 holds the request JSON for a Model, an EndpointConfig and an Endpoint for an OpenAI-chat-compatible LMI or
 vLLM container, a `deploy.sh` that refuses to run unless `HIDEOUT_APPROVED=yes`, a `teardown.sh`, a cost
 estimate and a README. You read it, approve the exact commands and cost, and run `deploy.sh` yourself.
 
-`hideout status` only prints the `aws` command that would ask for the endpoint's state.
+`api.hosting_status` only returns the `aws` command that would ask for the endpoint's state; it never runs it.
 
-Once the endpoint is up, `hideout status --name NAME --register` records it in the endpoint registry (no AWS
-call), so `endpoint:NAME` is a duel student and, after it earns its belt, a katana route that Perch `--strike`
-answers from your endpoint. `sagemaker:NAME` still works as a student too.
+Once the endpoint is up, `api.register_hosted_endpoint(NAME)` records it in the endpoint registry (no AWS
+call), so `endpoint:NAME` is a candidate for `api.compare_models` and, after it meets its bar, a route
+(`api.promote_route`) that the relay answers from your endpoint when started with `live=True`.
+`sagemaker:NAME` still works as a candidate too.
 
 Nothing here guesses a container image, reads a secret, or starts anything that bills.
 """
@@ -86,15 +87,15 @@ def parse_env(pairs) -> dict:
     for pair in pairs or []:
         name, separator, value = str(pair).partition("=")
         if not separator or not _ENV_NAME.match(name):
-            raise ContractError(f"--env wants NAME=VALUE with a plain name, not {pair!r}")
+            raise ContractError(f"env wants NAME=VALUE with a plain name, not {pair!r}")
         upper = name.upper()
         if any(word in upper for word in _SECRET_WORDS):
             raise ContractError(
-                f"--env {name}: this name looks like a secret (it contains one of "
+                f"env {name}: this name looks like a secret (it contains one of "
                 f"{', '.join(_SECRET_WORDS)}). A hideout bundle is plain text and is never given secrets; "
                 "for a gated model, put the credential where the container reads it from AWS, not here.")
         if _SECRET_VALUE.match(value):
-            raise ContractError(f"--env {name}: the value looks like an access token or key; it is not written to the bundle.")
+            raise ContractError(f"env {name}: the value looks like an access token or key; it is not written to the bundle.")
         env[name] = value
     return env
 
@@ -212,8 +213,8 @@ def deploy_script(name, region, profile, role_arn, adapter, cost: dict) -> str:
             cli("create-inference-component", "--cli-input-json", "file://inference-component-adapter.json"),
             f'wait_component "{name}-adapter"',
         ]
-    lines.append(f'echo "{name} is up. Register it: sova hideout status --name {name} --register; '
-                 f'then try it: sova duel --student endpoint:{name} --remote ..."')
+    lines.append(f'echo "{name} is up. Register it: api.register_hosted_endpoint(\'{name}\'); '
+                 f'then try it: api.compare_models([\'endpoint:{name}\'], remote=True, ...)"')
     return "\n".join(lines) + "\n"
 
 
@@ -264,7 +265,7 @@ def _readme(manifest: dict) -> str:
             f"The container image `{manifest['image']}` was given by you and is not checked here. Confirm it is an "
             f"LMI or vLLM image that serves OpenAI-style chat completions and exists in `{manifest['region']}` "
             f"(AWS lists available images at {IMAGES_URL}). Review `Environment` in the JSON: it holds only what you "
-            "passed with `--env`, and nothing secret.", "",
+            "passed as `env`, and nothing secret.", "",
             "Deploying creates billable resources, so it needs your explicit approval of the exact commands, the "
             "instance, the region and the cost above. Then:", "",
             "```sh", f"{APPROVAL_VARIABLE}=yes bash {manifest['bundle']}/deploy.sh", "```", ""]
@@ -274,17 +275,18 @@ def _readme(manifest: dict) -> str:
     text += ["## Use it", "",
              f"Credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) and "
              f"`AWS_REGION={manifest['region']}` in the environment, never from files in this folder.", "",
-             "```sh", f"sova hideout status --name {name} --register   # records it as endpoint:{name}; no AWS call",
-             f"sova duel --student endpoint:{name} --sensei KIND:MODEL --prices prices.json --remote"
-             f"   # or --student {target}",
-             "sova katana promote --clan CLAN      # only if the student earned the belt",
-             "sova perch --strike                  # calls in that clan are answered by your endpoint", "```", "",
-             "If the endpoint fails, Perch sends the call to the model the client asked for and says so in the "
-             "mission log.", "",
+             "```python", "from switchit import api", "",
+             f"api.register_hosted_endpoint({name!r})   # records it as endpoint:{name}; no AWS call",
+             f"api.compare_models([{('endpoint:' + name)!r}], reference='KIND:MODEL', prices='prices.json',"
+             f" remote=True)   # or [{target!r}]",
+             "api.promote_route('CATEGORY')   # only if it met the bar for that kind of work",
+             "relay = api.start_relay(live=True)   # calls of that kind are answered by your endpoint", "```", "",
+             "If the endpoint fails, the relay sends the call to the model the client asked for and says so in "
+             "the route log.", "",
              "## Check and tear down", "", "```sh", manifest["status_command"], f"bash {manifest['bundle']}/teardown.sh", "```", ""]
     if adapter is not None:
         text += ["## The LoRA adapter part is unverified", "",
-                 f"`--adapter {adapter}` is served as an inference component on top of a base component "
+                 f"`adapter={adapter!r}` is served as an inference component on top of a base component "
                  f"(`{name}-base`, then `{name}-adapter`). That wiring (the request bodies, `OPTION_ENABLE_LORA`, "
                  "and the `X-Amzn-SageMaker-Inference-Component` header the adapter sends) was written from "
                  "AWS's documentation and has **not been run against live AWS**. Read each "
@@ -311,30 +313,30 @@ def plan(model, name, image, instance=DEFAULT_INSTANCE, region=None, adapter=Non
     """Write the bundle for hosting `model` as endpoint `name`; return the manifest. No AWS call, no credentials."""
     _check_name(name)
     if not isinstance(model, str) or not model.strip() or any(c.isspace() for c in model):
-        raise ContractError("--model is the Hugging Face model id to host, e.g. Qwen/Qwen2.5-1.5B-Instruct")
+        raise ContractError("model is the Hugging Face model id to host, e.g. Qwen/Qwen2.5-1.5B-Instruct")
     if not image or not str(image).strip():
         raise ContractError(
-            "--image is required and is never guessed: the container image decides what serves your model. "
-            f"AWS lists the images it publishes at {IMAGES_URL}; pick an LMI or vLLM image for your region and pass its URI.")
+            "image is required and is never guessed: the container image decides what serves your model. "
+            f"AWS lists the images it publishes at {IMAGES_URL}; pick an LMI or vLLM image for your region and give its URI.")
     image = str(image).strip()
     if any(c.isspace() for c in image):
-        raise ContractError(f"--image {image!r} is not an image URI")
+        raise ContractError(f"image {image!r} is not an image URI")
     if not _INSTANCE.match(instance or ""):
-        raise ContractError(f"--instance {instance!r} should look like ml.g5.xlarge")
+        raise ContractError(f"instance {instance!r} should look like ml.g5.xlarge")
     region = region or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or DEFAULT_REGION
     if not _REGION.match(region):
-        raise ContractError(f"--region {region!r} does not look like an AWS region name")
+        raise ContractError(f"region {region!r} does not look like an AWS region name")
     if adapter is not None and not _ADAPTER_URI.match(adapter):
-        raise ContractError(f"--adapter {adapter!r} should be an S3 location such as s3://bucket/path/model.tar.gz")
+        raise ContractError(f"adapter {adapter!r} should be an S3 location such as s3://bucket/path/model.tar.gz")
     if role_arn is not None and not _ROLE_ARN.match(role_arn):
-        raise ContractError(f"--role-arn {role_arn!r} is not an IAM role ARN")
+        raise ContractError(f"role_arn {role_arn!r} is not an IAM role ARN")
     if profile is not None and not _PROFILE.match(profile):
-        raise ContractError(f"--profile {profile!r} is not a usable profile name")
+        raise ContractError(f"profile {profile!r} is not a usable profile name")
     environment = {"HF_MODEL_ID": model, **({"OPTION_ENABLE_LORA": "true"} if adapter else {}), **parse_env(env)}
 
     folder = bundle_root(root) / name
     if folder.exists():
-        raise ContractError(f"{folder} already exists; choose another --name or remove it. Nothing was changed.")
+        raise ContractError(f"{folder} already exists; choose another name or remove it. Nothing was changed.")
     cost = estimate(instance, region)
     documents = build_documents(name, model, instance, image, environment, adapter, role_arn)
     manifest = {
@@ -372,36 +374,16 @@ def status(name, region=None, profile=None, root=None) -> dict:
         or os.environ.get("AWS_DEFAULT_REGION") or DEFAULT_REGION
     profile = profile or (planned or {}).get("profile")
     if not _REGION.match(region):
-        raise ContractError(f"--region {region!r} does not look like an AWS region name")
+        raise ContractError(f"region {region!r} does not look like an AWS region name")
     if profile is not None and not _PROFILE.match(profile):
-        raise ContractError(f"--profile {profile!r} is not a usable profile name")
+        raise ContractError(f"profile {profile!r} is not a usable profile name")
     return {"name": name, "region": region, "planned": planned is not None,
             "command": status_command(name, region, profile)}
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# After deploy: the endpoint registry
 # ---------------------------------------------------------------------------
-
-
-def cmd_plan(args) -> int:
-    manifest = plan(args.model, args.name, args.image, instance=args.instance, region=args.region,
-                    adapter=args.adapter, env=args.env, role_arn=args.role_arn, profile=args.profile, root=args.out)
-    cost = manifest["estimate"]
-    print(f"Hideout planned: {manifest['bundle']}")
-    print("  Nothing was sent to AWS and no credentials were read.")
-    if cost["known"]:
-        print(f"  Estimate: ${cost['usd_per_hour']}/hour, ${cost['usd_per_day']}/day on {cost['instance']} "
-              f"({cost['note']} Check current AWS pricing: {cost['pricing_url']})")
-    else:
-        print(f"  Estimate: none. {cost['note']}")
-    if manifest["adapter"]:
-        print("  The LoRA adapter serving is unverified against live AWS; see README.md.")
-    print(f"  Review it, then (after you approve the commands and cost): {APPROVAL_VARIABLE}=yes bash {manifest['bundle']}/deploy.sh")
-    print(f"  Then try it as a student: sova duel --student {manifest['student']} --remote ...")
-    print(f"  Or register it after deploy (no AWS call): sova hideout status --name {manifest['name']} --register, "
-          f"then use endpoint:{manifest['name']}")
-    return 0
 
 
 def register_endpoint(name, region=None, root=None, state_dir=None, replace=False, force=False) -> dict:
@@ -423,53 +405,3 @@ def register_endpoint(name, region=None, root=None, state_dir=None, replace=Fals
     record = endpoints.make_record(name, kind="sagemaker", sagemaker_endpoint=target, region=region)
     path = endpoints.add(record, state_dir, replace=replace, force=force)
     return {"record": record, "registry": str(path), "planned": planned is not None}
-
-
-def cmd_status(args) -> int:
-    found = status(args.name, region=args.region, profile=args.profile, root=args.out)
-    print(found["command"])
-    print("(printed, not run: this command talks to AWS with your credentials)")
-    if args.register:
-        made = register_endpoint(args.name, region=args.region or found["region"], root=args.out,
-                                 state_dir=args.state_dir, replace=args.replace, force=args.force)
-        print(f"Registered endpoint:{args.name} (SageMaker {made['record']['sagemaker']['endpoint']} in "
-              f"{made['record']['sagemaker']['region'] or 'the AWS_REGION region'}) in {made['registry']}; "
-              "no AWS call was made.")
-        print(f"  Try it: sova endpoint check --name {args.name} --remote, then "
-              f"sova duel --student endpoint:{args.name} --remote ...")
-    return 0
-
-
-def register(subparsers) -> None:
-    hideout = subparsers.add_parser("hideout", help="Hideout: one way to host: Amazon SageMaker (plan an endpoint, "
-                                                    "then register it as endpoint:NAME)")
-    actions = hideout.add_subparsers(dest="hideout_command", required=True)
-    sub = actions.add_parser("plan", help="Write the endpoint bundle and cost estimate; contacts nothing")
-    sub.add_argument("--model", required=True, help="Hugging Face model id to host")
-    sub.add_argument("--name", required=True, help="Name for the model, endpoint config and endpoint")
-    sub.add_argument("--instance", default=DEFAULT_INSTANCE, help="SageMaker instance type (default: %(default)s)")
-    sub.add_argument("--image", default=None,
-                     help="Container image URI of an LMI or vLLM image. Required; never guessed. "
-                          f"AWS lists its images at {IMAGES_URL}")
-    sub.add_argument("--region", default=None, help=f"AWS region (default: AWS_REGION, else {DEFAULT_REGION})")
-    sub.add_argument("--adapter", default=None, help="s3://.../model.tar.gz LoRA adapter, served as an inference component (unverified)")
-    sub.add_argument("--env", action="append", metavar="K=V",
-                     help="Container environment variable (repeatable). Secret-looking names are refused")
-    sub.add_argument("--role-arn", default=None, help="Existing SageMaker execution role ARN (else deploy.sh reads "
-                                                       f"{ROLE_VARIABLE})")
-    sub.add_argument("--profile", default=None, help="AWS CLI profile for the generated commands")
-    sub.add_argument("--out", default=None, help="Folder to hold bundles (default: Sova-Kit-data/runs/hideout)")
-    sub.set_defaults(func=cmd_plan)
-    sub = actions.add_parser("status", help="Print the aws command that shows an endpoint's state; does not run it. "
-                                            "--register records it as endpoint:NAME")
-    sub.add_argument("--name", required=True)
-    sub.add_argument("--region", default=None)
-    sub.add_argument("--profile", default=None)
-    sub.add_argument("--out", default=None, help="Folder that holds bundles")
-    sub.add_argument("--register", action="store_true",
-                     help="After deploy: record it in the endpoint registry as endpoint:NAME (no AWS call)")
-    sub.add_argument("--replace", action="store_true", help="With --register: overwrite an endpoint of that name")
-    sub.add_argument("--force", action="store_true",
-                     help="With --replace: even when a route uses the name (its calls fall back until re-promoted)")
-    sub.add_argument("--state-dir", default=None, help="Where endpoints.json is (default: the workspace)")
-    sub.set_defaults(func=cmd_status)

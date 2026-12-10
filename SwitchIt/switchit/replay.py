@@ -162,7 +162,7 @@ def run_replay(cases_doc: dict, baseline_adapter, target_adapter, baseline_spec:
         if state and state.get("fingerprint") != fingerprint:
             raise RuntimeError(
                 "Run state does not match the current cases, adapters, or runner version. "
-                "Use a fresh --run-dir or restore the matching cases.json and adapter settings."
+                "Use a fresh run_dir (or fresh=True) or restore the matching cases.json and adapter settings."
             )
     if not state:
         state = {

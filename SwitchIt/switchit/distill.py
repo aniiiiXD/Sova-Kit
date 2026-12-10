@@ -1,15 +1,15 @@
 """Teacher data: ask a stronger model what to do at your own decision points, and keep its answers.
 
-`sova forge distill` takes one clan's train kata and the decision points Forge would learn
+`api.distill(category, teacher)` takes one clan's train kata and the decision points Forge would learn
 from, asks a teacher model for the next assistant message at each (the recorded answer is
-never shown to it), and writes a dataset in the same shape as `forge dataset`: each example is
+never shown to it), and writes a dataset in the same shape as `api.build_dataset`: each example is
 the conversation up to that point plus the teacher's answer, and only that answer is learned.
-`forge plan --method distill` then stages it through the same bundle builder as plain SFT.
+`api.training_plan(category, "distill")` then stages it through the same bundle builder as plain SFT.
 
 Nothing is asked until the kata are checked against the sealed holdout and the clan's
 shuriken drills. A teacher answer is cached on disk before it is used, so a second run asks
 nothing, and a run stopped by the dollar cap resumes for free. A live teacher needs
-`--remote`, a price and `--max-usd`.
+`remote=True`, a price and `max_usd`.
 """
 
 from __future__ import annotations
@@ -18,8 +18,6 @@ from collections import Counter
 import json
 import math
 from pathlib import Path
-import shlex
-import sys
 
 from switchit import bar as bar_rules
 from switchit import bench, forge, roost, trial
@@ -189,16 +187,16 @@ def build(state_dir, clan: str, teacher: dict, max_usd: float = None, prices: di
     price = None
     if live:
         price = _price_of(teacher, prices)
-        require(price is not None, f"teacher {teacher['id']!r} is live and has no price: give --prices with its "
+        require(price is not None, f"teacher {teacher['id']!r} is live and has no price: give prices= with its "
                 '"input" and "output" dollars per million tokens. Nothing was asked')
         require(isinstance(max_usd, (int, float)) and not isinstance(max_usd, bool) and 0 < max_usd < float("inf"),
-                f"teacher {teacher['id']!r} is live: give --max-usd, the most you will spend on it. Nothing was asked")
+                f"teacher {teacher['id']!r} is live: give max_usd, the most you will spend on it. Nothing was asked")
     state_dir = Path(state_dir)
     train_path = state_dir / "trajectories" / "train.jsonl"
     holdout_path = state_dir / "trajectories" / "holdout.jsonl"
     taxonomy_path = state_dir / "taxonomy.json"
     for path in (train_path, holdout_path):
-        require(path.is_file(), f"no kata at {path}. Run 'sova trajectories' first")
+        require(path.is_file(), f"no kata at {path}. Run api.build_trajectories() first")
     clan, drills_path, drills = forge.resolve_clan(state_dir, clan)
     taxonomy = roost.load(taxonomy_path)
     categories = roost.categories(taxonomy) if taxonomy and taxonomy.get("groups") else None
@@ -236,8 +234,8 @@ def build(state_dir, clan: str, teacher: dict, max_usd: float = None, prices: di
             f"; and {len(leaks) - forge.LEAK_EXAMPLES} more" if len(leaks) > forge.LEAK_EXAMPLES else "")
         raise ContractError(f"forge refused: {len(leaks)} train kata of clan {clan!r} share a session, opening "
                             f"request or decision point with the sealed holdout or its shuriken drills: {shown}. "
-                            "Nothing was written and no teacher was asked. Re-run 'sova trajectories' and "
-                            "'sova shuriken' with the same seed so the split and the drills agree")
+                            "Nothing was written and no teacher was asked. Re-run api.build_trajectories() and "
+                            "api.make_tests() with the same seed so the split and the drills agree")
     tools = bench._tools(shapes)
     tools_digest = fingerprint(tools)
 
@@ -305,10 +303,10 @@ def build(state_dir, clan: str, teacher: dict, max_usd: float = None, prices: di
     remaining = [point for point in points if point["digest"] not in answered]
     if remaining and not partial:
         why = (stopped + "; " if stopped else "") + (f"{errors} answers failed or were empty; " if errors else "")
-        raise ContractError(f"forge distill stopped with {len(remaining)} of {len(points)} decision points "
+        raise ContractError(f"distill stopped with {len(remaining)} of {len(points)} decision points "
                             f"unanswered ({why}{len(answered)} answered are kept in the cache). Nothing was "
-                            "written. Run it again (answered points cost nothing), raise --max-usd, or add "
-                            "--partial to build from what is answered")
+                            "written. Run it again (answered points cost nothing), raise max_usd, or pass "
+                            "partial=True to build from what is answered")
     require(answered, "the teacher answered no decision point; nothing was written")
 
     # 6. examples
@@ -401,69 +399,3 @@ def build(state_dir, clan: str, teacher: dict, max_usd: float = None, prices: di
                                               ("clan", "settings", "tools", "files", "kata")})
     atomic_write_json(out / "manifest.json", manifest)
     return manifest
-
-
-# ---------------------------------------------------------------------------
-# Command line (registered by cli._register_switchup_v1)
-# ---------------------------------------------------------------------------
-
-
-def cmd_distill(args) -> int:
-    teacher = trial.build_candidate(args.teacher, remote=args.remote, timeout=args.timeout)
-    prices = bar_rules.load_prices(args.prices) if args.prices else None
-    manifest = build(args.state_dir, args.clan, teacher, max_usd=args.max_usd, prices=prices,
-                     max_tokens=args.max_tokens, max_points_per_kata=args.max_points_per_kata,
-                     validation_fraction=args.validation, seed=args.seed, partial=args.partial, out_dir=args.out)
-    stopped = manifest["distill"]["stopped"]
-    out = Path(args.out) if args.out else distill_dir(args.state_dir, manifest["clan"]) / "dataset"
-    counts, block, spend = manifest["counts"], manifest["distill"], manifest["spend"]
-    print(f"Teacher data for clan {manifest['clan']!r} written to {out}")
-    print(f"  teacher: {block['teacher']}; decision points {block['points_chosen']}: answered {block['answered']} "
-          f"({block['from_cache']} from the cache), failed {block['errors']}, unanswered {block['unanswered']}")
-    print(f"  examples: train {counts['examples']['train']}, validation {counts['examples']['validation']}"
-          f"; tokens (estimate): train {manifest['tokens']['train']}, validation {manifest['tokens']['validation']}")
-    print(f"  not asked: over budget {counts['over_max_tokens']}, repeated {counts['duplicate_targets']}")
-    cap = f" of a ${spend['cap_usd']} cap" if spend["cap_usd"] is not None else ""
-    print(f"  spent so far: ${spend['usd']}{cap}, {spend['calls']} live calls (token counts: {spend['basis']})")
-    if block["unanswered"]:
-        print(f"  --partial: {block['unanswered']} points are not in this dataset" + (f" ({stopped})" if stopped else ""),
-              file=sys.stderr)
-    check = manifest["leakage_check"]
-    print(f"  leakage check: 0 shared with {check['holdout_trajectories']} sealed kata and {check['drill_cases']} drills")
-    print(f"  Next: 'sova forge plan --clan {shlex.quote(manifest['clan'])} --method distill'")
-    return 0
-
-
-def _attach(subparsers, add_state_args) -> None:
-    """Add `distill` under `forge` without touching forge.py's own parser code."""
-    import argparse
-    parent = subparsers.choices["forge"]
-    actions = next(a for a in parent._actions if isinstance(a, argparse._SubParsersAction))
-    sub = actions.add_parser("distill", help="Ask a teacher model at your decision points; build a dataset from its answers")
-    add_state_args(sub)
-    sub.add_argument("--clan", "--category", dest="clan", required=True, help="The clan (category) name or its file slug")
-    sub.add_argument("--teacher", required=True, metavar="SPEC",
-                     help="The teacher model: KIND or KIND:MODEL, e.g. mock:canned, fireworks:MODEL (live needs --remote)")
-    sub.add_argument("--max-usd", type=float, default=None,
-                     help="The most to spend on a live teacher, in total for this clan's teacher data (required when live)")
-    sub.add_argument("--prices", metavar="FILE",
-                     help='JSON prices, {"model": {"input": 3.0, "output": 15.0}} in dollars per million tokens')
-    sub.add_argument("--remote", action="store_true",
-                     help="EXPLICIT opt-in to send your kata conversations to a live teacher; keys come from the environment")
-    sub.add_argument("--max-tokens", type=int, default=forge.DEFAULT_MAX_TOKENS,
-                     help="Token budget per example, estimated; also the output size priced in the worst case "
-                          "(default: %(default)s)")
-    sub.add_argument("--max-points-per-kata", type=int, default=DEFAULT_POINTS_PER_KATA,
-                     help="Most decision points asked per kata (default: %(default)s)")
-    sub.add_argument("--validation", type=float, default=forge.DEFAULT_VALIDATION,
-                     help="Share of session groups kept for validation (default: %(default)s)")
-    sub.add_argument("--seed", default="switchit", help="Changes which points are chosen and which groups validate")
-    sub.add_argument("--partial", action="store_true",
-                     help="Build the dataset from the answered points even if some are unanswered")
-    sub.add_argument("--timeout", type=int, default=None, help="HTTP timeout seconds for a live teacher")
-    sub.add_argument("--out", default=None, help="Output folder (default: <state-dir>/forge/<clan>/distill/dataset)")
-    sub.set_defaults(func=cmd_distill)
-
-
-def register(subparsers, add_state_args) -> None:
-    _attach(subparsers, add_state_args)

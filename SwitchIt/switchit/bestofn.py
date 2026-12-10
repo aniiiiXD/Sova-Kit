@@ -20,8 +20,8 @@ checked against it before the student hears anything. Attempts are kept one line
 `forge/<clan>/bestofn/attempts.jsonl`, so a run resumes; a dollar cap stops a run cleanly with
 every attempt kept, and a later run continues. Every live call carries `max_tokens`, the output
 size its worst case was priced with, and a live adapter that cannot cap its output is refused.
-The dataset (`bestofn/dataset/`) has the same files and manifest keys as `forge dataset`, plus
-`pairs.jsonl`, so `forge plan` and the bundle builder take it unchanged.
+The dataset (`bestofn/dataset/`) has the same files and manifest keys as `api.build_dataset`, plus
+`pairs.jsonl`, so `api.training_plan` and the bundle builder take it unchanged.
 """
 
 from __future__ import annotations
@@ -32,8 +32,6 @@ import copy
 import json
 import math
 from pathlib import Path
-import shlex
-import sys
 
 from switchit import bar as bar_rules
 from switchit import bench, forge, kumite, providers, roost, shinpan, trial, verifier
@@ -59,7 +57,7 @@ BOUNDED_ADAPTERS = (providers.OpenAICompatibleAdapter, providers.AnthropicAdapte
 
 
 class SpendCapReached(Exception):
-    """The next live call could take the spend past --max-usd; nothing more is asked."""
+    """The next live call could take the spend past max_usd; nothing more is asked."""
 
 
 def bestofn_dir(state_dir, clan: str) -> Path:
@@ -67,7 +65,7 @@ def bestofn_dir(state_dir, clan: str) -> Path:
 
 
 def attempt_seed(seed: str, kata_id: str, k: int) -> int:
-    """The sampling seed of attempt k of a kata: the same for the same --seed, kata and k."""
+    """The sampling seed of attempt k of a kata: the same for the same seed, kata and k."""
     return int(fingerprint([seed, kata_id, k])[:8], 16)
 
 
@@ -333,7 +331,7 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
     judge from `shinpan.build_judge`. Returns {clan, stopped, manifest, out, attempts, spend}: with
     `stopped` set (the cap, or provider errors in a row) no dataset is written and every attempt so
     far is kept. Refuses (ContractError), asking nothing, when a train kata shares anything with the
-    sealed holdout or the drills, or when a live model has no price or there is no --max-usd."""
+    sealed holdout or the drills, or when a live model has no price or there is no max_usd."""
     require(isinstance(n, int) and n >= 1, "n must be a whole number, 1 or more")
     require(isinstance(temperature, (int, float)) and not isinstance(temperature, bool) and temperature >= 0,
             "temperature must be 0 or more")
@@ -353,10 +351,10 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
     student_price = _price_of(student.get("model"), prices) if student_live else None
     judge_price = _price_of(_judge_model(judge)[1], prices) if judge_live else None
     if student_live:
-        require(student_price is not None, f"student {student['id']!r} is live and has no price: give --prices with "
+        require(student_price is not None, f"student {student['id']!r} is live and has no price: give prices= with "
                 'its "input" and "output" dollars per million tokens. Nothing was asked')
     if judge_live:
-        require(judge_price is not None, f"judge {judge.id!r} is live and has no price: give --prices with its "
+        require(judge_price is not None, f"judge {judge.id!r} is live and has no price: give prices= with its "
                 '"input" and "output" dollars per million tokens. Nothing was asked')
     if student_live:
         require(_bounds_output(student["adapter"]), f"student {student['id']!r} is live and its adapter cannot cap "
@@ -366,7 +364,7 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
                 "length, so the spend cap cannot hold. Nothing was asked")
     if student_live or judge_live:
         require(isinstance(max_usd, (int, float)) and not isinstance(max_usd, bool) and 0 < max_usd < float("inf"),
-                "a live model is used: give --max-usd, the most to spend on this clan's attempts. Nothing was asked")
+                "a live model is used: give max_usd, the most to spend on this clan's attempts. Nothing was asked")
 
     # 1. train kata of the clan, every one checked against the sealed holdout and the drills
     state_dir = Path(state_dir)
@@ -374,7 +372,7 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
     holdout_path = state_dir / "trajectories" / "holdout.jsonl"
     taxonomy_path = state_dir / "taxonomy.json"
     for path in (train_path, holdout_path):
-        require(path.is_file(), f"no kata at {path}. Run 'sova trajectories' first")
+        require(path.is_file(), f"no kata at {path}. Run api.build_trajectories() first")
     clan, drills_path, drills = forge.resolve_clan(state_dir, clan)
     taxonomy = roost.load(taxonomy_path)
     categories = roost.categories(taxonomy) if taxonomy and taxonomy.get("groups") else None
@@ -396,8 +394,8 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
             f"; and {len(leaks) - forge.LEAK_EXAMPLES} more" if len(leaks) > forge.LEAK_EXAMPLES else "")
         raise ContractError(f"forge refused: {len(leaks)} train kata of clan {clan!r} share a session, opening "
                             f"request or decision point with the sealed holdout or its shuriken drills: {shown}. "
-                            "Nothing was written and no student was asked. Re-run 'sova trajectories' and "
-                            "'sova shuriken' with the same seed so the split and the drills agree")
+                            "Nothing was written and no student was asked. Re-run api.build_trajectories() and "
+                            "api.make_tests() with the same seed so the split and the drills agree")
     require(rows, f"clan {clan!r} has no train kata")
     row_of = {row["trajectory_id"]: row for row in rows}
 
@@ -455,7 +453,7 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
 
     def needs_run(line) -> bool:
         """Missing, a provider error, or played from the recording when the sandbox can now open. A
-        sandbox that failed to open is tried again only for a new starting commit (or --fresh)."""
+        sandbox that failed to open is tried again only for a new starting commit (or fresh=True)."""
         if line is None or line["rollout"]["stop"] == "provider_error":
             return True
         if mode != VERIFIER_JUDGE or line.get("sandboxed"):
@@ -708,99 +706,3 @@ def build(state_dir, clan: str, student: dict, n: int = DEFAULT_N, judge="rules"
     atomic_write_json(out / "manifest.json", manifest)
     report.update(manifest=manifest, out=str(out))
     return report
-
-
-# ---------------------------------------------------------------------------
-# Command line: sova forge bestofn (registered by cli._register_switchup_v1)
-# ---------------------------------------------------------------------------
-
-
-def _progress(done, total) -> None:
-    if sys.stderr.isatty():
-        sys.stderr.write(f"\r  attempts: {done}/{total}" + ("\n" if done == total else ""))
-        sys.stderr.flush()
-
-
-def _print_spend(spend: dict) -> None:
-    cap = f" of a ${spend['cap_usd']} cap" if spend.get("cap_usd") is not None else ""
-    print(f"  spent so far: ${spend['usd']}{cap}, {spend['calls']} live calls (token counts: {spend['basis']})")
-
-
-def cmd_bestofn(args) -> int:
-    student = trial.build_candidate(args.student, remote=args.remote, timeout=args.timeout)
-    prices = bar_rules.load_prices(args.prices) if args.prices else None
-    if args.judge in ("rules", VERIFIER_JUDGE):
-        judge = args.judge
-    else:
-        judge = shinpan.build_judge(args.judge, remote=args.remote, timeout=args.timeout)
-    options = verifier.options_from(args) if args.judge == VERIFIER_JUDGE else None
-    if options and verifier.runner_for(options) is None:
-        print("No docker image (--image) and no --allow-host: shell commands are refused in the sandbox, "
-              "and a try with a refused command is not used for training.")
-    report = build(args.state_dir, args.clan, student, n=args.n, judge=judge, temperature=args.temperature,
-                   max_kata=args.max_kata, pairs_per_kata=args.pairs_per_kata, max_usd=args.max_usd,
-                   prices=prices, max_tokens=args.max_tokens, validation_fraction=args.validation, seed=args.seed,
-                   fresh=args.fresh, out_dir=args.out, verifier_options=options, progress=_progress)
-    tally = report["attempts"]
-    print(f"Best-of-{args.n} for clan {report['clan']!r}: {tally['kata_run']} kata, {tally['stored']} of "
-          f"{tally['planned']} attempts kept ({tally['ran_now']} run now, {tally['rejudged']} judged again)")
-    print(f"  finished {tally['finished']} ({tally['distinct']} distinct), successes {tally['successes']}, "
-          f"provider errors {tally['provider_errors']}; judged by: "
-          + (", ".join(f"{name} {count}" for name, count in tally["judged_by"].items()) or "-"))
-    _print_spend(report["spend"])
-    if report["stopped"]:
-        print(f"  STOPPED: {report['stopped']}. No dataset was written; every attempt is kept. Run it again "
-              "(kept attempts cost nothing), or raise --max-usd.", file=sys.stderr)
-        return 1
-    manifest = report["manifest"]
-    counts, block = manifest["counts"], manifest["bestofn"]
-    print(f"  dataset written to {report['out']}")
-    print(f"  kata won {block['kata_won']} of {block['kata_run']}; no winner {counts['no_winner']}, only unclean "
-          f"wins {counts['only_unclean_wins']}, over budget {counts['over_max_tokens']}")
-    print(f"  examples: train {counts['examples']['train']}, validation {counts['examples']['validation']}; pairs: "
-          f"train {counts['pairs']['train']}, validation {counts['pairs']['validation']} (skipped: "
-          + ", ".join(f"{name} {count}" for name, count in block["pairs_skipped"].items()) + ")")
-    check = manifest["leakage_check"]
-    print(f"  leakage check: 0 shared with {check['holdout_trajectories']} sealed kata and {check['drill_cases']} drills")
-    print(f"  Next: 'sova forge plan --clan {shlex.quote(manifest['clan'])} --method sft "
-          f"--dataset {shlex.quote(report['out'])}'")
-    return 0
-
-
-def register(subparsers, add_state_args) -> None:
-    """Add `bestofn` under `forge` without touching forge.py's own parser code."""
-    import argparse
-    parent = subparsers.choices["forge"]
-    actions = next(a for a in parent._actions if isinstance(a, argparse._SubParsersAction))
-    sub = actions.add_parser("bestofn", help="The student tries each train kata N times; its best clean attempts "
-                                             "become examples, its failures preference pairs")
-    add_state_args(sub)
-    sub.add_argument("--clan", "--category", dest="clan", required=True, help="The clan (category) name or its file slug")
-    sub.add_argument("--student", required=True, metavar="SPEC",
-                     help="The model that makes the attempts: KIND or KIND:MODEL (live needs --remote)")
-    sub.add_argument("--n", type=int, default=DEFAULT_N, help="Attempts per kata (default: %(default)s)")
-    sub.add_argument("--judge", default="rules", metavar="rules|verifier|SPEC",
-                     help="rules (offline, default), verifier (run in a sandbox where the repo can be rebuilt, "
-                          "else rules) or a model, e.g. fireworks:MODEL (needs --remote)")
-    sub.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE,
-                     help="Sampling temperature for the attempts (default: %(default)s)")
-    sub.add_argument("--max-kata", type=int, default=None, help="Most train kata to try (default: all)")
-    sub.add_argument("--pairs-per-kata", type=int, default=DEFAULT_PAIRS_PER_KATA,
-                     help="Most preference pairs per kata (default: %(default)s)")
-    sub.add_argument("--max-usd", type=float, default=None,
-                     help="The most to spend on live models for this clan's attempts, in total (required when live)")
-    sub.add_argument("--prices", metavar="FILE",
-                     help='JSON prices, {"model": {"input": 3.0, "output": 15.0}} in dollars per million tokens')
-    sub.add_argument("--remote", action="store_true",
-                     help="EXPLICIT opt-in to send your kata conversations to live models; keys come from the environment")
-    sub.add_argument("--max-tokens", type=int, default=forge.DEFAULT_MAX_TOKENS,
-                     help="Token budget per example, estimated; also the output size priced in the worst case "
-                          "(default: %(default)s)")
-    sub.add_argument("--validation", type=float, default=forge.DEFAULT_VALIDATION,
-                     help="Share of session groups kept for validation (default: %(default)s)")
-    sub.add_argument("--seed", default="switchit", help="Changes the sampling seeds, kata order and validation groups")
-    sub.add_argument("--fresh", action="store_true", help="Start over: drop the kept attempts and the spend tally")
-    sub.add_argument("--timeout", type=int, default=None, help="HTTP timeout seconds for live models")
-    sub.add_argument("--out", default=None, help="Output folder (default: <state-dir>/forge/<clan>/bestofn/dataset)")
-    verifier.add_sandbox_args(sub)
-    sub.set_defaults(func=cmd_bestofn)

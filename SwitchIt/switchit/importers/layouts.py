@@ -85,7 +85,7 @@ def session_files(agent: str, path, limit: int | None = None) -> list:
 
 
 def parse_source(spec: str) -> tuple:
-    """Split an ``AGENT=PATH`` command-line value."""
+    """Split an ``AGENT=PATH`` value (as `api.import_sessions(agents=[...])` takes it)."""
     agent, sep, path = spec.partition("=")
     if not sep or not agent or not path:
         raise ValueError(f"expected AGENT=PATH, got {spec!r}")

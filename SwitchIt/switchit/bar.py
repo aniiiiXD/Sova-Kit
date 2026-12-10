@@ -12,7 +12,7 @@ the sensei's success rate a student may finish, the high end of its range). They
 and kept out of DEFAULTS; once a belt sets either, whatever decided the successes must also be
 calibrated: the Shinpan judge for the rollouts it decided, the Verifier for the ones it decided.
 
-Prices use the `--prices` format: {"model": {"input": dollars per million, "output": ...}}.
+Prices use the `prices` format (a dict or a JSON file): {"model": {"input": dollars per million, "output": ...}}.
 """
 from __future__ import annotations
 
@@ -313,6 +313,11 @@ def load_prices(path) -> dict:
         prices = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise ContractError(f"cannot read prices at {path}: {error}") from error
+    return check_prices(prices)
+
+
+def check_prices(prices) -> dict:
+    """Prices as given in code, {"model": {"input": n, "output": n}}; ContractError when anything else."""
     require(isinstance(prices, dict) and all(isinstance(value, dict) for value in prices.values()),
             'prices must look like {"model": {"input": dollars per million, "output": dollars per million}}')
     for model, price in prices.items():

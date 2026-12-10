@@ -230,7 +230,8 @@ def run(model, tokenizer, config, source, output, worker):
               'output_tokens': {side: _mean(list(results[side].values()), 'output_tokens') for side in results},
               'trainable_parameters': sum(p.numel() for p in model.parameters() if p.requires_grad),
               'peak_gpu_bytes': torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0,
-              'next': 'serve the adapter (e.g. vLLM --enable-lora) and duel it against the sensei under the belt'}
+              'next': 'serve the adapter (e.g. vLLM --enable-lora), register it (switchit.api.register_endpoint) '
+                      'and compare it against the reference under the bar (switchit.api.compare_models)'}
     worker._write(output / 'replay.json', lines)
     worker._write(output / 'manifest.json', config)
     worker._write(output / 'report.json', report)

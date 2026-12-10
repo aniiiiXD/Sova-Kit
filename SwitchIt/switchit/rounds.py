@@ -2,10 +2,10 @@
 
 A round ties together what was trained on (a Forge dataset), how to train it (a portable spec any GPU or
 provider can run, and a plan with an optional runner), and whether the result earned a keep (the paired gate
-of `grading.compare_results`). It never launches anything and never calls AWS: `round new` records the spec
-and the plan, you approve and run it wherever you like, `round evaluate` replays the round's drills against
-the served result at any OpenAI-chat-compatible endpoint (only with --remote), and `round results` reads the
-per-case results.
+of `grading.compare_results`). It never launches anything and never calls AWS: `api.new_round` records the
+spec and the plan, you approve and run it wherever you like, `api.evaluate_round` replays the round's drills
+against the served result at any OpenAI-chat-compatible endpoint (only with remote=True), and
+`api.round_results` reads the per-case results.
 
     <state>/rounds/<round_id>/{round.json, manifest.json, spec.json, plan.json, gate.json, report.md}
     <state>/rounds/<round_id>/evaluate/<endpoint>/{candidate.json, base.json, replay.json}
@@ -20,7 +20,6 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import sys
 
 from switchit import bar as bar_rules
 from switchit import bench, forge, grading
@@ -34,8 +33,8 @@ PLAN_METHOD = {"sft": "sft", "distill": "distill", "bestofn": "sft", "dpo": "dpo
 # Where each method's dataset lives under forge/<clan>/ (dpo reads the bestofn folder).
 DATASET_FOLDER = {"sft": "dataset", "distill": "distill/dataset", "bestofn": "bestofn/dataset",
                   "dpo": "bestofn/dataset"}
-BUILD_COMMAND = {"sft": "sova forge dataset", "distill": "sova forge distill", "bestofn": "sova forge bestofn",
-                 "dpo": "sova forge bestofn"}
+BUILD_COMMAND = {"sft": "api.build_dataset(category)", "distill": "api.distill(category, teacher)",
+                 "bestofn": "api.best_of_n(category, student)", "dpo": "api.best_of_n(category, student)"}
 # The method a dataset's manifest must declare (absent means sft). dpo uses best-of-N pairs.
 MANIFEST_METHOD = {"sft": "sft", "distill": "distill", "bestofn": "bestofn", "dpo": "bestofn"}
 STATUSES = ("planned", "blocked", "kept", "discarded")
@@ -95,11 +94,11 @@ def round_id_for(number: int, clan: str, method: str) -> str:
 
 def load_round(state_dir, round_id: str) -> tuple:
     """(folder, round.json) for an id; a bare `r003` prefix works when only one round has it."""
-    require(isinstance(round_id, str) and round_id, "give a round id (see 'sova forge round list')")
+    require(isinstance(round_id, str) and round_id, "give a round id (see api.list_rounds())")
     folders = {path.name: path for path in _round_folders(state_dir)}
     if round_id not in folders:
         matches = [name for name in folders if name.startswith(round_id + "-")]
-        require(len(matches) == 1, f"no round {round_id!r} in this state folder (see 'sova forge round list')"
+        require(len(matches) == 1, f"no round {round_id!r} in this state folder (see api.list_rounds())"
                 if not matches else f"{round_id!r} matches more than one round; give the full id")
         round_id = matches[0]
     path = folders[round_id] / "round.json"
@@ -132,11 +131,11 @@ def _check_dataset(manifest: dict, method: str, dataset_dir: Path) -> None:
     want = MANIFEST_METHOD[method]
     require(declared == want,
             f"{dataset_dir} holds a {declared!r} dataset, but a {method} round needs a {want!r} one; "
-            f"build it with '{BUILD_COMMAND[method]}' or point --dataset at the right folder")
+            f"build it with {BUILD_COMMAND[method]} or point dataset= at the right folder")
     if method == "dpo":
         require("pairs.jsonl" in manifest.get("files", {}),
                 f"{dataset_dir} has no pairs.jsonl; a dpo round trains on best-of-N pairs. "
-                "Run 'sova forge bestofn' with enough tries to get failed attempts to pair with the winners")
+                "Run api.best_of_n(category, student) with enough tries to get failed attempts to pair with the winners")
 
 
 def _summarise_dataset(manifest: dict, dataset_dir: Path, method: str) -> dict:
@@ -168,7 +167,7 @@ def new_round(state_dir, clan: str, method: str, dataset=None, after: str = None
     require(method in METHODS, f"method must be one of {', '.join(METHODS)}")
     if method == "dpo":
         require("dpo" in forge.METHODS,
-                "this Forge has no dpo method yet, so there is no run to plan; use --method bestofn to train "
+                "this Forge has no dpo method yet, so there is no run to plan; use method='bestofn' to train "
                 "on the winners (SFT), or update Sova Kit")
     clan, _, _ = forge.resolve_clan(state_dir, clan)
     parent = None
@@ -179,8 +178,8 @@ def new_round(state_dir, clan: str, method: str, dataset=None, after: str = None
         parent = parent_round["round_id"]
     dataset_dir = _dataset_dir(state_dir, clan, method, dataset)
     require((dataset_dir / "manifest.json").is_file(),
-            f"no dataset for a {method} round at the expected place; build it with '{BUILD_COMMAND[method]}' "
-            "or give --dataset")
+            f"no dataset for a {method} round at the expected place; build it with {BUILD_COMMAND[method]} "
+            "or give dataset=")
     manifest = forge.load_dataset(dataset_dir)
     require(manifest["clan"] == clan, f"{dataset_dir} holds clan {manifest['clan']!r}, not {clan!r}")
     _check_dataset(manifest, method, dataset_dir)
@@ -258,11 +257,11 @@ def drill_digests(state_dir, round_id: str) -> dict:
     path = source.get("path")
     require(isinstance(path, str) and Path(path).is_file(),
             f"round {folder.name}: its drills file ({path or 'not recorded'}) is not here, so the replay's cases "
-            "cannot be given digests for --train-digests")
+            "cannot be given digests for train_digests")
     drills = bench.load_tests(path)
     require(drills["digest"] == source.get("digest"),
             f"round {folder.name}: the drills at {path} changed since the dataset was built; "
-            "--train-digests cannot be checked against them")
+            "train_digests cannot be checked against them")
     return {str(case["case_id"]): grading.digest(_opening(case)) for case in drills["cases"]}
 
 
@@ -285,7 +284,7 @@ def read_replay(path, pass_threshold=None, digests: dict = None) -> tuple:
     marked suite=regression, so a candidate that breaks one fails the gate; the rest are suite=improve.
 
     The worker's lines carry no digest. With `digests` (`drill_digests`), each record gets its drill's
-    digest so `--train-digests` can be checked; a case that is not one of those drills is refused."""
+    digest so `train_digests` can be checked; a case that is not one of those drills is refused."""
     threshold = grading.GATE_DEFAULTS["pass_threshold"] if pass_threshold is None else pass_threshold
     text = Path(path).read_text(encoding="utf-8")
     try:
@@ -386,7 +385,7 @@ def build_report(document: dict, manifest: dict, comparison: dict, actual_cost_u
                          f"{errored.get('candidate', 0)}, base {errored.get('base', 0)}; skipped for context "
                          f"{counts.get('skipped_context', 0)}")
         if evaluated.get("partial"):
-            lines.append(f"- PARTIAL evaluation, gated with --allow-partial"
+            lines.append("- PARTIAL evaluation, gated with allow_partial=True"
                          + (f"; stopped: {evaluated['stopped']}" if evaluated.get("stopped") else ""))
     for block, fields in (("distill", (("teacher", "Teacher"),)),
                           ("bestofn", (("student", "Student"), ("judge", "Judge")))):
@@ -435,7 +434,7 @@ def _regate(comparison: dict) -> None:
 
 
 def _replay_regression_set(comparison: dict) -> None:
-    """With --replay the regression set is the drills the base passed. When it passed none, the set is
+    """With a replay the regression set is the drills the base passed. When it passed none, the set is
     empty by construction and no drill can regress (a regression needs a base pass), so a missing set is
     marked not applicable instead of failed. Every other check stands; the report says so."""
     summary = comparison["summary"]
@@ -478,7 +477,7 @@ def record_results(state_dir, round_id: str, base: dict, candidate: dict, *, mod
     folder, document = load_round(state_dir, round_id)
     if actual_cost_usd is not None:
         require(isinstance(actual_cost_usd, (int, float)) and actual_cost_usd >= 0,
-                "--actual-cost-usd must be a number of dollars, zero or more")
+                "actual_cost_usd must be a number of dollars, zero or more")
     comparison = grading.compare_results(
         base, candidate, train_digests, mode=mode, min_cases=min_cases, alpha=alpha, margin=margin,
         max_cost_ratio=max_cost_ratio, max_latency_ratio=max_latency_ratio, pass_threshold=pass_threshold,
@@ -546,27 +545,6 @@ def list_rounds(state_dir, clan: str = None) -> dict:
                                        "expected_cost_usd": total("expected_cost_usd"),
                                        "estimate_gpu_hours": total("estimate_gpu_hours"),
                                        "actual_cost_usd": total("actual_cost_usd")}}
-
-
-# ---------------------------------------------------------------------------
-# Command line
-# ---------------------------------------------------------------------------
-
-
-def _print_plan(document: dict, plan: dict, folder: Path) -> None:
-    print(f"Round {document['round_id']} recorded as {document['status']}; NOT launched. Saved to {folder}")
-    print(f"  method: {document['method']} (training run: {plan.get('training_method') or 'none planned'})"
-          + (f"; after {document['parent_round']}" if document.get("parent_round") else ""))
-    dataset = document["dataset"]
-    print(f"  dataset digest: {dataset['digest']}; examples {dataset['examples']}"
-          + (f"; pairs {dataset['pairs']}" if dataset.get("pairs") else ""))
-    forge.print_plan(plan, folder / "spec.json")
-    print(f"  data spend so far: ${document['data_spend_usd']}")
-    print(f"  Next: serve the result, register it ('sova endpoint add'), then 'sova forge round evaluate --round "
-          f"{document['round_id']} --endpoint NAME --base-endpoint BASE --remote' and 'sova forge round results "
-          f"--round {document['round_id']} --evaluated' (or --replay replay.json from the reference runner)")
-    print("  The drills the base already passes are the regression set: by default one of them broken discards "
-          "the round (--max-regression-set-regressions)")
 
 
 # ---------------------------------------------------------------------------
@@ -659,8 +637,8 @@ def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None,
     Needs `remote`. With `max_usd`, each live call's worst case is priced first (a price for the endpoint's
     name or model in `prices`) and the run stops cleanly before it could go over."""
     from switchit import endpoints
-    require(remote, "evaluating sends the round's drills to the endpoint: re-run with --remote to allow that")
-    require(not (base_endpoint and base_results), "give --base-endpoint or --base-results, not both")
+    require(remote, "evaluating sends the round's drills to the endpoint: pass remote=True to allow that")
+    require(not (base_endpoint and base_results), "give base_endpoint or base_results, not both")
     folder, document = load_round(state_dir, round_id)
     drills = round_drills(folder)
     records = {"candidate": endpoints.get(endpoint, state_dir)}
@@ -672,17 +650,17 @@ def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None,
     price = {}
     if max_usd is not None:
         require(isinstance(max_usd, (int, float)) and not isinstance(max_usd, bool) and max_usd > 0,
-                "--max-usd must be a number of dollars above 0")
+                "max_usd must be a number of dollars above 0")
         for side, adapter in sides.items():
             price[side] = _price(adapter, records[side]["name"], prices)
             require(price[side] is not None,
-                    f"--max-usd needs a price for endpoint {records[side]['name']!r}: give --prices with its name or "
+                    f"max_usd needs a price for endpoint {records[side]['name']!r}: give prices= with its name or "
                     "its model. Nothing was sent")
     cases = drills["cases"][:max_cases] if max_cases else drills["cases"]
     results = {side: {} for side in sides}
     spent, stopped, skipped = 0.0, None, []
     if max_cases and max_cases < len(drills["cases"]):
-        stopped = f"--max-cases {max_cases}: the first {max_cases} of {len(drills['cases'])} drills"
+        stopped = f"max_cases={max_cases}: the first {max_cases} of {len(drills['cases'])} drills"
     for case in cases:
         if not _fits(drills, case):  # as the worker: skipped on both sides, never sent
             skipped.append(str(case["case_id"]))
@@ -691,7 +669,7 @@ def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None,
         if max_usd is not None:
             worst = sum(_worst_cost(request, price[side]) for side in sides)
             if spent + worst > max_usd:
-                stopped = (f"--max-usd: the next drill could cost up to ${worst:.4f} and ${spent:.4f} of the "
+                stopped = (f"max_usd: the next drill could cost up to ${worst:.4f} and ${spent:.4f} of the "
                            f"${max_usd} cap is spent")
                 break
         for side, adapter in sides.items():
@@ -758,201 +736,3 @@ def evaluate(state_dir, round_id: str, endpoint: str, base_endpoint: str = None,
 def document_drills_path(folder: Path) -> str:
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     return manifest["sources"]["drills"]["path"]
-
-
-def cmd_evaluate(args) -> int:
-    prices = bar_rules.load_prices(args.prices) if args.prices else None
-    outcome = evaluate(args.state_dir, args.round, args.endpoint, base_endpoint=args.base_endpoint,
-                       base_results=args.base_results, remote=args.remote, max_usd=args.max_usd, prices=prices,
-                       timeout=args.timeout, max_cases=args.max_cases)
-    entry, round_id = outcome["evaluation"], outcome["round"]["round_id"]
-    counts = entry["counts"]
-    print(f"Round {round_id}: {counts['evaluated']} of {counts['total']} drills evaluated at "
-          f"endpoint:{args.endpoint}; results in {outcome['folder']}")
-    print(f"  paired {counts['paired']}; errored (left out) {counts['errored']}; skipped for context "
-          f"{counts['skipped_context']}")
-    for side, summary in entry["summary"].items():
-        print(f"  {side}: score {summary['score']}, same action {summary['same_action_rate']}, "
-              f"errors {summary['errors']}")
-    if entry["spend_usd"] is not None:
-        print(f"  spent about ${entry['spend_usd']} of a ${entry['max_usd']} cap")
-    if entry["stopped"]:
-        print(f"  stopped early: {entry['stopped']}")
-    if "replay" in entry["files"]:
-        print(f"  Next: sova forge round results --round {round_id} --evaluated"
-              + (" --allow-partial (this evaluation is partial)" if entry["partial"] else ""))
-    else:
-        print("  No base results: give --base-endpoint (the base model served the same way) or --base-results "
-              "FILE, then 'sova forge round results --round ID --evaluated'")
-    return 0
-
-
-def cmd_new(args) -> int:
-    result = new_round(args.state_dir, args.clan, args.method, dataset=args.dataset, after=args.after,
-                       note=args.note, job_name=args.job_name, runner=args.runner)
-    _print_plan(result["round"], result["plan"], result["folder"])
-    return 0
-
-
-def cmd_results(args) -> int:
-    _, document = load_round(args.state_dir, args.round)  # an unknown round is refused before any file is read
-    evaluated = None
-    if args.evaluated:
-        require(args.replay is None and args.base is None and args.candidate is None,
-                "--evaluated reads the round's last evaluation; give no other results")
-        evaluated = document.get("evaluation") or {}
-        replay = (evaluated.get("files") or {}).get("replay")
-        require(replay, f"round {document['round_id']} has no evaluation with a base yet: run 'sova forge round "
-                        "evaluate --round ID --endpoint NAME --base-endpoint BASE --remote' first")
-        counts = evaluated.get("counts") or {}
-        require(not evaluated.get("partial") or args.allow_partial,
-                f"round {document['round_id']}'s last evaluation is partial ({counts.get('paired')} of "
-                f"{counts.get('total')} drills paired; errored {counts.get('errored')}; "
-                f"stopped: {evaluated.get('stopped') or 'no'}). Evaluate again, or pass --allow-partial to gate on it")
-        args.replay = replay
-    both = args.base is not None and args.candidate is not None
-    require(both != (args.replay is not None) and (args.base is None) == (args.candidate is None),
-            "give either --base and --candidate, or --replay (or --evaluated), not both")
-    try:
-        if args.replay:
-            # the worker's lines carry no digest: with --train-digests, take each drill's from the round's drills
-            digests = drill_digests(args.state_dir, args.round) if args.train_digests else None
-            base, candidate = read_replay(args.replay, args.pass_threshold, digests)
-        else:
-            base, candidate = grading.read_results(args.base), grading.read_results(args.candidate)
-        digests = grading.read_digests(args.train_digests) if args.train_digests else None
-    except (OSError, ValueError) as error:
-        sys.exit(f"forge round results: {error}")
-    inputs = {"replay": bool(args.replay), "cases": len(base), "train_digests": bool(args.train_digests)}
-    if evaluated:
-        inputs["evaluated"] = {"endpoint": evaluated["endpoint"]["endpoint"],
-                               "fingerprint": evaluated["endpoint"].get("fingerprint"), "time": evaluated["time"],
-                               "base": (evaluated.get("base") or {}).get("endpoint")
-                               or (evaluated.get("base") or {}).get("results"),
-                               "counts": evaluated.get("counts"), "partial": bool(evaluated.get("partial")),
-                               "stopped": evaluated.get("stopped")}
-    outcome = record_results(
-        args.state_dir, args.round, base, candidate, mode=args.mode, min_cases=args.min_cases, alpha=args.alpha,
-        margin=args.margin, train_digests=digests, actual_cost_usd=args.actual_cost_usd,
-        max_cost_ratio=args.max_cost_ratio, max_latency_ratio=args.max_latency_ratio,
-        pass_threshold=args.pass_threshold, max_regression_set_regressions=args.max_regression_set_regressions,
-        inputs=inputs, replay=bool(args.replay))
-    if args.json:
-        print(json.dumps({"round_id": outcome["round"]["round_id"], "status": outcome["round"]["status"],
-                          "gate": outcome["gate"]}, indent=1))
-    else:
-        print(outcome["report"])
-        print(f"Report saved to {outcome['folder'] / 'report.md'}; round is now {outcome['round']['status']}.")
-    return 0 if outcome["gate"]["passed"] else 1
-
-
-def _cell(value, kind="text") -> str:
-    if value is None:
-        return "-"
-    if kind == "money":
-        return f"${value:,.2f}"
-    if kind == "diff":
-        return f"{value:+.3f}"
-    return str(value)
-
-
-def cmd_list(args) -> int:
-    listing = list_rounds(args.state_dir, args.clan)
-    if args.json:
-        print(json.dumps(listing, indent=1))
-        return 0
-    rows = listing["rounds"]
-    if not rows:
-        print("No rounds yet. Start one with 'sova forge round new --clan CLAN --method sft'.")
-        return 0
-    header = ("round", "clan", "method", "status", "examples", "gpu hours", "expected", "actual", "difference")
-    table = [header] + [(r["round_id"], r["clan"], r["method"], r["status"], _cell(r["examples"]),
-                         _cell(r["estimate_gpu_hours"]),
-                         _cell(r["expected_cost_usd"], "money"), _cell(r["actual_cost_usd"], "money"),
-                         _cell(r["difference"], "diff")) for r in rows]
-    widths = [max(len(row[i]) for row in table) for i in range(len(header))]
-    for row in table:
-        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
-    totals = listing["totals"]
-    print(f"{totals['rounds']} rounds; data spend ${totals['data_spend_usd']:,.2f}, expected cost "
-          f"${totals['expected_cost_usd']:,.2f}, actual cost ${totals['actual_cost_usd']:,.2f}, estimated GPU time "
-          f"{totals['estimate_gpu_hours']:,.2f} h")
-    return 0
-
-
-def _forge_actions(subparsers):
-    import argparse
-    parent = subparsers.choices["forge"]
-    return next(a for a in parent._actions if isinstance(a, argparse._SubParsersAction))
-
-
-def register(subparsers, add_state_args) -> None:
-    gate = grading.GATE_DEFAULTS
-    forge_actions = _forge_actions(subparsers)
-    top = forge_actions.add_parser("round", help="Training rounds: plan a run, then keep or discard it on its results")
-    actions = top.add_subparsers(dest="round_command", required=True)
-
-    sub = actions.add_parser("new", help="Record a round and print its plan; launches nothing")
-    add_state_args(sub)
-    sub.add_argument("--clan", "--category", dest="clan", required=True, help="The clan (category) name or its file slug")
-    sub.add_argument("--method", required=True, choices=METHODS,
-                     help="sft, distill (teacher data), bestofn (winners, trained as sft) or dpo (pairs)")
-    sub.add_argument("--dataset", help="Dataset folder (default: the one this method builds for the clan)")
-    sub.add_argument("--after", metavar="ROUND", help="The round this one follows")
-    sub.add_argument("--note", help="A line for the report")
-    sub.add_argument("--runner", default="none", choices=forge.RUNNERS,
-                     help="Who runs the spec: none (default; spec.json runs on any GPU, see docs/training-spec.md) "
-                          "or sagemaker (adds the Amazon SageMaker command and cost)")
-    sub.add_argument("--job-name", help="Name of the training job for a runner (default: from the round id)")
-    sub.set_defaults(func=cmd_new)
-
-    sub = actions.add_parser("evaluate", help="Replay the round's drills against a served model at a registered "
-                                              "endpoint, scored like the gate; needs --remote")
-    add_state_args(sub)
-    sub.add_argument("--round", required=True, help="The round id (or its r003 prefix)")
-    sub.add_argument("--endpoint", required=True, metavar="NAME", help="The trained model, as 'sova endpoint add' named it")
-    sub.add_argument("--base-endpoint", metavar="NAME", help="The base model served the same way, for the paired base side")
-    sub.add_argument("--base-results", metavar="FILE",
-                     help="Base results instead: a reference runner's replay.json or an earlier evaluate's candidate.json")
-    sub.add_argument("--remote", action="store_true",
-                     help="EXPLICIT opt-in to send the round's drills to the endpoint(s); keys come from the environment")
-    sub.add_argument("--max-usd", type=float, default=None,
-                     help="Most to spend, priced with --prices by endpoint name or model; stops before going over")
-    sub.add_argument("--prices", metavar="FILE",
-                     help='JSON prices, {"name-or-model": {"input": 0.2, "output": 0.6}} in dollars per million tokens')
-    sub.add_argument("--max-cases", type=int, default=None, help="Only the first N drills")
-    sub.add_argument("--timeout", type=float, default=None, help="Seconds per request (default: the endpoint's)")
-    sub.set_defaults(func=cmd_evaluate)
-
-    sub = actions.add_parser("results", help="Compare a run's results with its base, keep or discard (exit 1 on discard)")
-    add_state_args(sub)
-    sub.add_argument("--round", required=True, help="The round id (or its r003 prefix)")
-    sub.add_argument("--base", help="Per-case results of the base model (with --candidate)")
-    sub.add_argument("--candidate", help="Per-case results of the trained model, same case ids")
-    sub.add_argument("--replay", help="The worker's replay.json instead of --base and --candidate")
-    sub.add_argument("--evaluated", action="store_true",
-                     help="Use the round's last 'round evaluate' (its replay.json) instead of --replay")
-    sub.add_argument("--allow-partial", action="store_true",
-                     help="With --evaluated: gate on an evaluation that stopped early or left drills out for errors")
-    sub.add_argument("--mode", choices=("improve", "noninferior"), default=gate["mode"])
-    sub.add_argument("--min-cases", type=int, default=gate["min_cases"])
-    sub.add_argument("--alpha", type=float, default=gate["alpha"])
-    sub.add_argument("--margin", type=float, default=gate["margin"], help="Non-inferiority margin on the pass rate")
-    sub.add_argument("--pass-threshold", type=float, default=gate["pass_threshold"],
-                     help="Score that counts as a pass when a case has only a score")
-    sub.add_argument("--max-regression-set-regressions", type=int, default=gate["max_regression_set_regressions"])
-    sub.add_argument("--max-cost-ratio", type=float, default=None, help="Candidate/base cost limit (needs cost_usd per case)")
-    sub.add_argument("--max-latency-ratio", type=float, default=None, help="Candidate/base latency limit")
-    sub.add_argument("--train-digests",
-                     help="Digests of the training cases; any shared with an evaluation case fails the gate. With "
-                          "--replay, each drill's digest is grading.digest of its opening request, taken from the "
-                          "round's drills; give your training cases' digests the same way")
-    sub.add_argument("--actual-cost-usd", type=float, default=None, help="What the run really cost")
-    sub.add_argument("--json", action="store_true", help="Print the gate as JSON")
-    sub.set_defaults(func=cmd_results)
-
-    sub = actions.add_parser("list", help="Rounds with status, cost and difference, and the totals")
-    add_state_args(sub)
-    sub.add_argument("--clan", "--category", dest="clan", help="Only this clan")
-    sub.add_argument("--json", action="store_true", help="Print as JSON")
-    sub.set_defaults(func=cmd_list)

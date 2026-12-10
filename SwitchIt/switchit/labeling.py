@@ -1,17 +1,18 @@
 """Labeling: say yes or no to whole rollouts, so a judge can be calibrated against you.
 
-`sova shinpan label` shows one stored Kumite rollout at a time as a short card and asks y / n / s / q.
-Every y or n is appended to a labels file at once (`{"rollout_id", "label", "clan", "time"}`), so
-quitting or crashing loses nothing, and a rollout you labelled is never shown again. A skip is not
-stored; it is asked again next session. The file is the one `shinpan calibrate --labels` reads.
+`api.label_interactively` shows one stored Kumite rollout at a time as a short card and asks y / n / s / q
+through the callables it is given; `api.label_cards` and `api.add_labels` do the same for a caller that
+shows the cards itself. Every y or n is appended to a labels file at once (`{"rollout_id", "label", "clan",
+"time"}`), so quitting or crashing loses nothing, and a rollout you labelled is never shown again. A skip
+is not stored; it is asked again next session. The file is the one `api.calibrate_judge(labels=...)` reads.
 
-The judge's verdict, if you want to see it, is only read from the stored verdicts file. This tool
-never runs or contacts a judge or a student. Use `--blind` for calibration labels: seeing the verdict
+The judge's verdict, if you want to see it, is only read from the stored verdicts file. This module
+never runs or contacts a judge or a student. Use `blind=True` for calibration labels: seeing the verdict
 anchors your answer.
 
-`--export` writes the same rollouts to a CSV to label in a spreadsheet; `--import` reads it back. An export
-holds real session text, so it refuses a path git would pick up and a file that already exists (unless
-`--overwrite`), which may hold labels not yet imported.
+`api.export_labels` writes the same rollouts to a CSV to label in a spreadsheet; `api.import_labels` reads it
+back. An export holds real session text, so it refuses a path git would pick up and a file that already
+exists (unless `overwrite=True`), which may hold labels not yet imported.
 """
 
 from __future__ import annotations
@@ -20,8 +21,6 @@ import csv
 import json
 import os
 from pathlib import Path
-import shlex
-import sys
 import tempfile
 
 from switchit._run_utils import utc_now_iso
@@ -233,11 +232,12 @@ def label_session(rollouts, labels_path, verdicts, read=input, write=print, blin
 def next_step_lines(total: int, labels_path, judge_spec: str = "rules", clans=None) -> list:
     """How many labels exist and the command to run next. Counts only."""
     from switchit import shinpan
-    command = f"sova shinpan calibrate --labels {shlex.quote(str(labels_path))}"
+    command = f"api.calibrate_judge(labels={str(labels_path)!r}"
     if judge_spec and judge_spec != shinpan.RULES_JUDGE:
-        command += f" --judge {shlex.quote(judge_spec)}"
-    for clan in clans or ():
-        command += f" --clan {shlex.quote(clan)}"
+        command += f", judge={judge_spec!r}"
+    if clans:
+        command += f", categories={list(clans)!r}"
+    command += ")"
     lines = [f"{total} labels in all."]
     if total < shinpan.MIN_LABELS:
         lines.append(f"Calibration needs at least {shinpan.MIN_LABELS} labels with some no's among them.")
@@ -310,7 +310,7 @@ def export_csv(path, rollouts: list, labels: dict, verdicts: dict, blind: bool =
             f"Write it outside the repository, e.g. under <state-dir>/shinpan/.")
     require(overwrite or not path.exists(),
             f"{path} already exists and may hold labels you have not imported. Import it first "
-            f"('sova shinpan label --import {path}'), pick another name, or add --overwrite to replace it.")
+            f"(api.import_labels({str(path)!r})), pick another name, or pass overwrite=True to replace it.")
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = export_rows(rollouts, labels, verdicts, blind)
     with path.open("w", encoding="utf-8", newline="") as stream:
@@ -347,7 +347,7 @@ def import_csv(path, rollouts: list, labels_path, overwrite: bool = False) -> di
             errors.append(f"row {number}: rollout {rollout_id!r} is given two different labels")
         elif rollout_id in stored and not overwrite and _label_value_of(stored[rollout_id]) != value:
             errors.append(f"row {number}: rollout {rollout_id!r} is already labelled "
-                          f"{stored[rollout_id].get('label')!r}; use --overwrite to change it")
+                          f"{stored[rollout_id].get('label')!r}; pass overwrite=True to change it")
         else:
             wanted[rollout_id] = (value, number)
     if errors:
@@ -382,81 +382,25 @@ def _label_value_of(line: dict):
 
 
 # ---------------------------------------------------------------------------
-# Command: sova shinpan label
+# Gathering the stored rollouts
 # ---------------------------------------------------------------------------
 
 
-def _state(args) -> Path:
-    from switchit.data_paths import workspace_dir
-    return workspace_dir() if getattr(args, "state_dir", None) is None else Path(args.state_dir)
-
-
-def _gather(args, state: Path):
-    """(rollouts, verdicts by rollout id, clan folders) for the chosen clans."""
+def gather(state_dir, clans=None, judge: str = "rules", seed: str = "switchit", students=None) -> tuple:
+    """(rollouts in card order, stored verdicts by rollout id) for the chosen clans (default: every clan
+    under kumite/). Reads files only: no judge or student is run."""
     from switchit import kumite, shinpan
-    judge_id = judge_id_for(args.judge)
-    folders = ([kumite.kumite_dir(state, name) for name in args.clan] if args.clan
+    state = Path(state_dir)
+    judge_id = judge_id_for(judge)
+    folders = ([kumite.kumite_dir(state, name) for name in clans] if clans
                else sorted(path for path in (state / "kumite").glob("*") if path.is_dir()))
     rollouts, verdicts = [], {}
     for folder in folders:
         rollouts += kumite.read_rollouts(folder / kumite.ROLLOUTS_FILE)
         verdicts.update(shinpan.load_verdicts(folder / shinpan.VERDICTS_FILE, judge_id))
-    return pick_rollouts(rollouts, args.seed, args.student), verdicts
+    return pick_rollouts(rollouts, seed, students), verdicts
 
 
-def cmd_shinpan_label(args) -> int:
-    """Label stored rollouts yes or no, or export them to CSV and import the edited CSV."""
-    require(not (args.export and args.import_csv), "--export and --import are separate steps; give one.")
-    require(not args.overwrite or args.import_csv or args.export, "--overwrite goes with --import or --export.")
-    require(args.limit is None or args.limit > 0, "--limit must be a positive number.")
-    state = _state(args)
-    labels_path = Path(args.labels) if args.labels else state / "shinpan" / LABELS_NAME
-    rollouts, verdicts = _gather(args, state)
-    if not rollouts:
-        sys.exit("No stored rollouts to label. Run 'kumite' first (rollouts that stopped on a provider error are skipped).")
-    if args.export:
-        count = export_csv(args.export, rollouts[:args.limit], read_existing(labels_path), verdicts, args.blind,
-                           overwrite=args.overwrite)
-        print(f"Exported {count} rollouts to {args.export}. Fill the label column with yes or no, "
-              f"then run 'sova shinpan label --import {args.export}'.")
-        return 0
-    if args.import_csv:
-        result = import_csv(args.import_csv, rollouts, labels_path, overwrite=args.overwrite)
-        print(f"Imported {result['added']} new labels, {result['changed']} changed, "
-              f"{result['unchanged']} already the same.")
-        for line in next_step_lines(len(read_existing(labels_path)), labels_path, args.judge, args.clan):
-            print(line)
-        return 0
-    print(f"{len(rollouts)} rollouts; labels go to {labels_path}. Type ? for help.")
-    counts = label_session(rollouts, labels_path, verdicts, blind=args.blind, limit=args.limit)
-    for line in summary_lines(counts, labels_path, args.judge, args.clan):
-        print(line)
-    return 0
-
-
-def register(subparsers, add_state_args) -> None:
-    """Add `shinpan label` under the existing `shinpan` command, without editing its module."""
-    import argparse
-    parent = subparsers.choices["shinpan"]
-    actions = next(action for action in parent._actions if isinstance(action, argparse._SubParsersAction))
-    from switchit import shinpan
-    sub = actions.add_parser("label", help="Say yes or no to stored rollouts, to calibrate a judge against you")
-    add_state_args(sub)
-    sub.add_argument("--clan", "--category", dest="clan", action="append", metavar="NAME",
-                     help="Only rollouts of this clan; repeatable (default: every clan under kumite/)")
-    sub.add_argument("--labels", default=None, metavar="FILE",
-                     help="Labels file, appended to (default: <state-dir>/shinpan/labels.jsonl)")
-    sub.add_argument("--judge", default=shinpan.RULES_JUDGE, metavar="rules|SPEC",
-                     help="Whose stored verdict to show (default: %(default)s); no judge is ever run")
-    sub.add_argument("--student", action="append", metavar="SPEC",
-                     help="Only rollouts of this student; repeatable")
-    sub.add_argument("--limit", type=int, default=None, metavar="N", help="Show at most N cards this session")
-    sub.add_argument("--seed", default="switchit", help="Changes the order of the cards (default: %(default)s)")
-    sub.add_argument("--blind", action="store_true",
-                     help="Hide the student and the judge's verdict; best for calibration labels")
-    sub.add_argument("--export", metavar="CSV", help="Write the rollouts (with any labels) to a CSV and stop")
-    sub.add_argument("--import", dest="import_csv", metavar="CSV", help="Read labels from an edited CSV and stop")
-    sub.add_argument("--overwrite", action="store_true",
-                     help="With --import: let the CSV change a label you already gave. "
-                          "With --export: replace a CSV that already exists")
-    sub.set_defaults(func=cmd_shinpan_label)
+def append_label(path, rollout_id: str, value: bool, clan: str) -> None:
+    """Append one yes (True) or no (False) label line to the labels file."""
+    _append_label(Path(path), rollout_id, value, clan)

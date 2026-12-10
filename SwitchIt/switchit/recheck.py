@@ -1,6 +1,6 @@
 """Live re-check: is a promoted student still good enough on the calls it answers for real?
 
-A route earns its place on drills from your sealed kata. Once Perch `--strike` sends a clan's calls to
+A route earns its place on drills from your sealed kata. Once the relay (`api.start_relay(live=True)`) sends a clan's calls to
 the student, its real answers are in Perch's trace files and each routing choice is in the route log.
 This module samples those routed calls and asks the sensei each request twice (no hint from the
 recording). The student's stored answer is scored against the first sensei answer with the drills'
@@ -12,22 +12,20 @@ student's agreement, and the high end of the mean gap's 95% range must not pass 
 (the belt default when the belt sets none). A student that agrees with the sensei as well as the
 sensei agrees with itself has a gap of about zero and is kept, whatever the absolute scores are.
 
-With a model judge (`--judge`), whole tasks the student answered from start to text reply are also
-judged by Shinpan. Those tasks have no recorded run to compare with, and `shinpan calibrate` measured
+With a model judge (`judge=`), whole tasks the student answered from start to text reply are also
+judged by Shinpan. Those tasks have no recorded run to compare with, and `api.calibrate_judge` measured
 the judge on prompts that had one, so the verdicts are kept under a separate judge id
 (`.../no-reference`) and count toward the verdict only once that id has its own calibration entry
 (and the belt sets `min_success`, at least MIN_TASKS tasks got a verdict and the judge's own errors
 stayed rare). Until then they are advisory. A judge error is never a failed task.
 
-Nothing changes unless asked: `--apply` demotes the route only on `below_belt`, never on too few
+Nothing changes unless asked: `apply=True` demotes the route only on `below_belt`, never on too few
 calls, and the history line keeps the evidence. The report holds counts, scores and ids, never
 message text.
 """
 from __future__ import annotations
 
-import argparse
 import json
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -157,7 +155,7 @@ def _call_id(record: dict) -> str:
 
 def sample(calls: list, size: int, seed: str) -> list:
     """The same `size` calls for the same seed: ordered by fingerprint([seed, call_id])."""
-    require(isinstance(size, int) and not isinstance(size, bool) and size >= 1, "--sample must be 1 or more")
+    require(isinstance(size, int) and not isinstance(size, bool) and size >= 1, "sample must be 1 or more")
     ranked = sorted(calls, key=lambda record: (fingerprint([seed, _call_id(record)]), _order(record)))
     return ranked[:size]
 
@@ -185,10 +183,10 @@ class Spend:
         """A live model is refused before the first call without a price or a cap."""
         if not self.live(candidate):
             return
-        require(self.cap is not None, f"the {role} {candidate.get('id')!r} is a live model: set --max-usd "
+        require(self.cap is not None, f"the {role} {candidate.get('id')!r} is a live model: set max_usd "
                                       "so its calls stop at a cap")
         require(self.price(candidate) is not None, f"no price for the {role} model {candidate.get('model')!r}: "
-                                                   "add it to --prices so its spend can be capped")
+                                                   "add it to prices so its spend can be capped")
 
     def room(self, candidate: dict, request: dict) -> bool:
         """False, and stopped, when this call's worst case would take the spend over the cap."""
@@ -401,7 +399,7 @@ def _judge_candidate(judge, remote: bool, timeout):
     if isinstance(judge, str):
         require(judge.strip() != shinpan.RULES_JUDGE,
                 "the rules judge needs a recorded script, which live calls do not have; "
-                "give a model judge, e.g. --judge fireworks:MODEL")
+                "give a model judge, e.g. judge=\"fireworks:MODEL\"")
     return _candidate(judge, remote, timeout, "judge")
 
 
@@ -433,11 +431,13 @@ def run(state_dir, clan: str, sensei, sample_size: int = DEFAULT_SAMPLE, days: i
     routes_path = state_dir / "routes.json"
     route = router.load_routes(routes_path)["routes"].get(clan)
     require(isinstance(route, dict) and route.get("model"),
-            f"there is no route for {clan!r} to re-check; promote one with 'katana promote'")
+            f"there is no route for {clan!r} to re-check; promote one with api.promote_route")
     belt = bar_rules.load(state_dir / "bar.json")
     require(belt is not None, f"no belt at {state_dir / 'bar.json'}; a route is re-checked against its belt")
     rule = bar_rules.resolve(belt, clan)
-    require(max_usd is None or (isinstance(max_usd, (int, float)) and max_usd >= 0), "--max-usd must be 0 or more")
+    require(max_usd is None or (isinstance(max_usd, (int, float)) and max_usd >= 0), "max_usd must be 0 or more")
+    require(isinstance(sample_size, int) and not isinstance(sample_size, bool) and sample_size >= 1,
+            "sample must be 1 or more")  # checked here too: with no routed calls, sample() is never reached
     spend = Spend(max_usd, prices)
     sensei = _candidate(sensei, remote, timeout, "sensei")
     spend.refuse_unpriced(sensei, "sensei")
@@ -514,7 +514,7 @@ def demote(routes_path, clan: str, route: dict, report: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Command: sova katana recheck
+# Report lines
 # ---------------------------------------------------------------------------
 
 
@@ -526,7 +526,7 @@ _NOT_COUNTED = {
     "not_calibrated": "advisory: this judge id (no recorded run to compare with) has no calibration entry",
     "no_min_success": "calibrated, but the belt sets no min_success: not counted",
     "too_many_judge_errors": f"more than {MAX_JUDGE_ERROR_RATE:.0%} judge errors: not counted",
-    "too_few_tasks": f"too few tasks with a verdict (under {MIN_TASKS}; raise --sample): not counted",
+    "too_few_tasks": f"too few tasks with a verdict (under {MIN_TASKS}; raise sample): not counted",
 }
 
 
@@ -553,60 +553,3 @@ def format_report(report: dict) -> list:
     lines.append(f"  verdict: {report['verdict']}" + (f" ({', '.join(report['reasons'])})" if report["reasons"] else ""))
     lines.append(f"  report: {report['report']}")
     return lines
-
-
-def cmd_recheck(args) -> int:
-    from switchit.data_paths import workspace_dir
-    state = workspace_dir() if getattr(args, "state_dir", None) is None else Path(args.state_dir)
-    prices = bar_rules.load_prices(args.prices) if args.prices else None
-    report = run(state, args.clan, args.sensei, sample_size=args.sample, days=args.days, traces=args.traces,
-                 judge=args.judge, remote=args.remote, max_usd=args.max_usd, prices=prices, seed=args.seed,
-                 apply=args.apply, timeout=args.timeout)
-    for line in format_report(report):
-        print(line)
-    if report["verdict"] == "too_few_calls":
-        print(f"  Fewer than {MIN_CALLS} calls were scored, so nothing is judged and nothing is demoted.")
-    if report["verdict"] != "below_belt":
-        return 0
-    print(f"WARNING: {args.clan} is below its belt on live calls: it agrees with the sensei less than the "
-          "sensei agrees with itself, by more than the belt's max_gap.", file=sys.stderr)
-    applied = report["applied"]
-    if applied is None:
-        print("  Nothing changed. Demote with: sova katana recheck ... --apply (or sova katana demote)")
-    elif applied["restored"] is None:
-        print(f"  Demoted: {args.clan} has no route now; its calls keep the model the client asks for.")
-    else:
-        print(f"  Demoted: {args.clan} is back on {applied['restored']['model']} "
-              f"(student {applied['restored']['candidate']}).")
-    return 1
-
-
-def register(subparsers, add_state_args) -> None:
-    """Add `recheck` under `katana` (and so under its aliases, which share the parser)."""
-    parent = subparsers.choices["katana"]
-    actions = next(action for action in parent._actions if isinstance(action, argparse._SubParsersAction))
-    sub = actions.add_parser("recheck", help="Re-check a promoted student on the calls it answered live; "
-                                             "demote with --apply if it fell below the belt")
-    add_state_args(sub)
-    sub.add_argument("--clan", "--category", dest="clan", required=True, help="The clan (category) to re-check")
-    sub.add_argument("--sensei", required=True, metavar="SPEC",
-                     help="The model you use now, asked the same requests again: KIND:MODEL (live needs --remote)")
-    sub.add_argument("--sample", type=int, default=DEFAULT_SAMPLE, help="Routed calls to score (default: %(default)s)")
-    sub.add_argument("--days", type=int, default=DEFAULT_DAYS, help="Days of logs to read (default: %(default)s)")
-    sub.add_argument("--traces", default=None, metavar="DIR",
-                     help="Perch's trace folder (default: Perch's own, Sova-Kit-data/traces/proxy)")
-    sub.add_argument("--judge", default=None, metavar="SPEC",
-                     help="Also judge whole tasks with a Shinpan model judge, e.g. fireworks:MODEL. Advisory: counts "
-                          f"toward the verdict only when its {NO_REFERENCE} judge id has its own calibration entry, "
-                          f"the belt sets min_success, at least {MIN_TASKS} tasks got a verdict and judge errors "
-                          "stayed rare")
-    sub.add_argument("--remote", action="store_true",
-                     help="EXPLICIT opt-in to send stored requests to live models; keys come from the environment")
-    sub.add_argument("--max-usd", type=float, default=None, help="Stop before live calls would spend more than this")
-    sub.add_argument("--prices", metavar="FILE",
-                     help='JSON prices, {"model": {"input": 3.0, "output": 15.0}} in dollars per million tokens')
-    sub.add_argument("--seed", default="switchit", help="Changes which calls are sampled (default: %(default)s)")
-    sub.add_argument("--timeout", type=int, default=None, help="HTTP timeout seconds for live models")
-    sub.add_argument("--apply", action="store_true",
-                     help="Demote the route when it is below the belt (never on too few calls)")
-    sub.set_defaults(func=cmd_recheck)
