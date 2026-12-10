@@ -216,6 +216,21 @@ sova forge plan --clan CLAN --method sft --dataset STATE/forge/CLAN/bestofn/data
 - **Money.** A live student or judge needs a price and `--max-usd`. Before each live call the worst case is priced (a generous guess at the prompt, plus `--max-tokens` of reply), and the run stops cleanly if that could go over. The call asks the provider to stop the reply at `--max-tokens`, so the guess holds; a live model whose adapter cannot do that is refused. Every attempt is kept in `forge/<clan>/bestofn/attempts.jsonl`, so running again continues where it stopped and asks nothing twice. A kata whose sandbox would not open is played from the recording once, and tried again only when its starting commit changes or with `--fresh`, which starts over.
 - **Not yet wired:** the provider adapters pass `max_tokens` but not `--temperature` or the per-attempt seed to live models yet. Live tries use the provider's default sampling until they do.
 
+#### Preference training (DPO): learn from the pairs
+
+Best-of-N keeps each failed try next to the winner as a pair. `--method dpo` trains the disciple on those pairs: in the same conversation, make the winner's next message more likely and the failed one's less likely.
+
+```sh
+sova forge plan --clan CLAN --method dpo     # reads STATE/forge/CLAN/bestofn/dataset (or --dataset DIR); launches nothing
+```
+
+- **What is learned.** Only the final reply of each side. The conversation before it is context, never a target. A pair that does not fit the token budget is skipped whole, never cut.
+- **Kept close to the base.** Each step is measured against the same model with the adapter switched off, so no second model is loaded, and `beta` (0.1) keeps the disciple from drifting far from it.
+- **Enough pairs.** The plan is runnable only with `pairs.jsonl` and at least 20 train pairs. Otherwise it says what is missing.
+- **Same machine, same gate as sft.** One `ml.g5.xlarge`, the same paired replay on the clan's drills. The report adds `beta`, the pairs used and skipped, and before and after: the mean reward margin and the share of pairs where the disciple prefers the winner.
+- **Cost is a guess.** The time is estimated as 3 times the pairs' tokens at the sft rate. The first run's report is the measurement.
+- **Not yet:** it starts from the base model, not from an sft adapter.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:

@@ -39,7 +39,7 @@ DEFAULT_MAX_TOKENS = 4096
 DEFAULT_VALIDATION = 0.1
 CHARS_PER_TOKEN = 3.5  # a rough estimate: code and JSON tokenise denser than prose
 MESSAGE_TOKENS = 6  # role markers and separators per message, roughly
-METHODS = ("sft", "distill", "deepdream")
+METHODS = ("sft", "distill", "deepdream", "dpo")
 LEAK_EXAMPLES = 5
 
 # Planning assumptions (not measured here; see docs/retraining-deep-dive.md).
@@ -54,6 +54,9 @@ MAX_RUNTIME_SECONDS = 4 * 3600
 # On-demand SageMaker Training, us-east-1, AWS Price List published 2026-12-09.
 DISTILL_INSTANCE = ("ml.g6e.xlarge", 2.61)  # one L40S, 48 GB: room for a 7B sensei and a 1.5B student
 DISTILL_COMPUTE_FACTOR = 4  # student rollouts plus sensei scoring per token: a guess, not a measurement
+MIN_DPO_PAIRS = 20  # fewer train pairs than this is too little to move a preference
+DPO_EPOCHS = 2
+DPO_COMPUTE_FACTOR = 3  # chosen and rejected passes plus one reference pass per pair: a guess, not a measurement
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +533,49 @@ def build_plan(state_dir, clan: str, method: str, dataset_dir=None, job_name: st
                               "a prepared round ('switchup improve prepare --project PROJECT')"],
                     note="Deep Dream reads a SwitchUp project's corrections, not Dojo kata, and gates on that "
                          "project's pinned suite rather than the clan's shuriken drills. Forge does not feed it yet.")
+        return plan
+    if method == "dpo":
+        # The sft folder never holds pairs; by default dpo reads the best-of-N dataset beside it.
+        if dataset_dir == forge_dir(state_dir, clan) / "dataset":
+            dataset_dir = forge_dir(state_dir, clan) / "bestofn" / "dataset"
+        manifest = load_dataset(dataset_dir) if (dataset_dir / "manifest.json").is_file() else None
+        if manifest is not None:
+            require(manifest["clan"] == clan, f"{dataset_dir} holds clan {manifest['clan']!r}, not {clan!r}")
+        pairs = (manifest or {}).get("counts", {}).get("pairs") or {"train": 0, "validation": 0}
+        plan.update(training_method="forge-dpo", instance=prepare.INSTANCE, rate_usd_per_hour=prepare.RATE,
+                    pairs=pairs)
+        if manifest is None or "pairs.jsonl" not in manifest["files"] or pairs["train"] < MIN_DPO_PAIRS:
+            plan.update(runnable=False,
+                        requires=[f"a dataset with pairs.jsonl and at least {MIN_DPO_PAIRS} train preference pairs "
+                                  f"(this one has {pairs['train']}): run 'sova forge bestofn' first, or pass "
+                                  "--dataset"],
+                        note="Preference training learns from pairs of a better and a worse reply in the same "
+                             "context. 'sova forge bestofn' makes them from the student's own tries.")
+            return plan
+        drills = check_drills(manifest)
+        tokens = manifest["tokens"]["pairs"]
+        seconds = estimate_seconds(tokens["train"] * DPO_COMPUTE_FACTOR, tokens["validation"] * DPO_COMPUTE_FACTOR,
+                                   len(drills["cases"]), epochs=DPO_EPOCHS)
+        cap = runtime_cap(seconds["total"])
+        plan.update(runnable=True, estimate_seconds=seconds, runtime_cap_seconds=cap,
+                    max_pending_seconds=prepare.PENDING_SECONDS,
+                    expected_cost_usd=round(prepare.RATE * seconds["total"] / 3600, 3),
+                    cost_at_cap_usd=round(prepare.RATE * cap / 3600, 3),
+                    dataset={"path": str(dataset_dir.resolve()), "digest": manifest["dataset_digest"],
+                             "pairs": pairs, "tokens": manifest["tokens"], "drill_cases": len(drills["cases"])},
+                    assumptions={"train_tokens_per_second": TRAIN_TOKENS_PER_SECOND,
+                                 "generate_tokens_per_second": GENERATE_TOKENS_PER_SECOND,
+                                 "setup_seconds": SETUP_SECONDS, "epochs": DPO_EPOCHS,
+                                 "replay_tokens": REPLAY_TOKENS, "dpo_compute_factor": DPO_COMPUTE_FACTOR,
+                                 "token_counts": manifest["tokens"]["basis"],
+                                 "status": "planning guesses, not measurements (the compute factor most of all); "
+                                           "the first run's report is the measurement"},
+                    command=_command(prepare_path, ["--forge", str(dataset_dir.resolve()), "--method", "dpo",
+                                                    "--job-name", job]),
+                    launch=f"bash {launch}" if launch else None,
+                    gate="the same paired replay on the clan's shuriken drills as sft: adapter against the same base "
+                         "weights, case by case; it passes only when the low end of the 95% range of the score gain "
+                         "is above zero. Then duel the served disciple against the sensei under the belt.")
         return plan
     manifest = load_dataset(dataset_dir)
     require(manifest["clan"] == clan, f"{dataset_dir} holds clan {manifest['clan']!r}, not {clan!r}")
