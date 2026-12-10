@@ -796,6 +796,7 @@ def _register_switchup_v1(subparsers, add_state_args) -> None:
     __import__("switchit.verifier", fromlist=["register"]).register(subparsers, add_state_args)
     __import__("switchit.distill", fromlist=["register"]).register(subparsers, add_state_args)
     __import__("switchit.recheck", fromlist=["register"]).register(subparsers, add_state_args)
+    __import__("switchit.bestofn", fromlist=["register"]).register(subparsers, add_state_args)
 
 
 def build_parser() -> argparse.ArgumentParser:

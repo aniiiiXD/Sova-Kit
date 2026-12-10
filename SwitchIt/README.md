@@ -242,6 +242,23 @@ sova katana recheck --clan CLAN --sensei KIND:MODEL --apply   # demote the route
 - **Whole tasks** (`--judge fireworks:MODEL`): tasks the student answered from start to a text reply are judged by Shinpan. They count toward the verdict only when that judge is calibrated, the belt sets `min_success`, at least 20 tasks got a verdict (raise `--sample` if your tasks are long) and no more than 20% of the judge's answers were errors. A judge error is left out, never counted as a failed task, so a flaky judge or a spend cap that stops it early cannot demote a route.
 - **Cost**: a live sensei or judge needs `--remote`, a price and `--max-usd`; calls stop before the cap would be passed. The report in `recheck/<clan>/` holds counts, scores and ids, never message text.
 
+#### Best-of-N: learn from the student's own best tries
+
+The student tries each of a clan's train kata several times. A judge picks the attempts that finished the job, and the best one per kata becomes a training example. Each failed try of the same kata is kept as a pair against the winner, for preference training later.
+
+```sh
+sova forge bestofn --clan CLAN --student KIND:MODEL --n 4 --prices prices.json --max-usd 5 --remote
+sova forge bestofn --clan CLAN --student KIND:MODEL --judge verifier --image IMAGE ...   # check attempts for real where the repo can be rebuilt
+sova forge plan --clan CLAN --method sft --dataset STATE/forge/CLAN/bestofn/dataset
+```
+
+- **Only train kata.** Every train kata of the clan is checked against the sealed kata and the drills first. If any shares a session, an opening request or a decision point, nothing is asked and nothing is written.
+- **Judges.** `rules` (default, offline), a model (`--judge fireworks:MODEL`, needs `--remote`), or `verifier`. With `verifier`, an attempt runs in a sandbox when the kata's repo can be rebuilt, and the checks decide. Otherwise the rules judge. Each attempt records who judged it.
+- **Clean winners only.** No made-up tool result may end up in training. A try that ran in the sandbox must have got a real answer to every call: a refused shell command (no `--image` and no `--allow-host`), a blocked call or an unsupported tool makes it unclean. A try played from the recording must have matched a recorded call every time, so no `[no recorded result for this call]`. Ties go to the higher score, then fewer turns, then the earlier try. Identical tries count once.
+- **Pairs.** The winner and a failed try share their first messages. The pair is those messages, then the winner's next message (chosen) and the failed try's (rejected). They go in `pairs.jsonl` beside the examples, with the same token budget, scrubbing and split.
+- **Money.** A live student or judge needs a price and `--max-usd`. Before each live call the worst case is priced (a generous guess at the prompt, plus `--max-tokens` of reply), and the run stops cleanly if that could go over. The call asks the provider to stop the reply at `--max-tokens`, so the guess holds; a live model whose adapter cannot do that is refused. Every attempt is kept in `forge/<clan>/bestofn/attempts.jsonl`, so running again continues where it stopped and asks nothing twice. A kata whose sandbox would not open is played from the recording once, and tried again only when its starting commit changes or with `--fresh`, which starts over.
+- **Not yet wired:** the provider adapters pass `max_tokens` but not `--temperature` or the per-attempt seed to live models yet. Live tries use the provider's default sampling until they do.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
