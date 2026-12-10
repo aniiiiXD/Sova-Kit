@@ -1,0 +1,474 @@
+"""Training rounds: made-up state, no launch, hand-made result files (offline, temp folders only)."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from switchit import bench, bestofn, cli, distill, forge, rounds
+from switchit.contracts import ContractError
+from tests.test_bestofn import CLAN, PREPARE, Policy, make_state, student
+from tests.test_distill import Scripted, teacher
+
+needs_kit = unittest.skipUnless(PREPARE.is_file(), "needs the Sova-Kit checkout")
+
+
+def dataset_of(state, method):
+    return forge.forge_dir(state, CLAN) / rounds.DATASET_FOLDER[method]
+
+
+def build_all(state):
+    """An sft, a distill and a best-of-N dataset (with pairs) for the one clan, all from mock adapters."""
+    forge.build_dataset(state, CLAN)
+    distill.build(state, CLAN, teacher(Scripted()), max_tokens=1024)
+    bestofn.build(state, CLAN, student(Policy({("ta", 1): "bad", ("tb", 1): "bad"})), n=2)
+
+
+def results(repaired=15, regressed=0, stable=10, failing=20, regress_in_suite=False):
+    """Base and candidate result files as dicts: stable passes form the regression suite."""
+    base, candidate = {}, {}
+
+    def add(name, count, before, after, suite):
+        for index in range(count):
+            case = f"{name}{index:03d}"
+            base[case] = {"case_id": case, "passed": before, "suite": suite}
+            candidate[case] = {"case_id": case, "passed": after, "suite": suite}
+
+    add("stable", stable, True, True, "regression")
+    add("repaired", repaired, False, True, "heldout")
+    add("regressed", regressed, True, False, "regression" if regress_in_suite else "heldout")
+    add("failing", failing, False, False, "heldout")
+    return base, candidate
+
+
+def write_results(folder, base, candidate):
+    paths = []
+    for name, data in (("base.json", base), ("candidate.json", candidate)):
+        path = Path(folder) / name
+        path.write_text(json.dumps(list(data.values())), encoding="utf-8")
+        paths.append(str(path))
+    return paths
+
+
+def replay_lines(repaired=15, regressed=0, stable=10, failing=20):
+    lines = []
+
+    def add(name, count, before, after):
+        for index in range(count):
+            lines.append({"case_id": f"{name}{index:03d}",
+                          "base": {"score": 1.0 if before else 0.0, "outcome": "matched" if before else "wrong_tool",
+                                   "kind": "tool", "same_action": before, "latency_ms": 900},
+                          "adapter": {"score": 1.0 if after else 0.0, "outcome": "matched" if after else "wrong_tool",
+                                      "kind": "tool", "same_action": after, "latency_ms": 700}})
+
+    add("stable", stable, True, True)
+    add("repaired", repaired, False, True)
+    add("regressed", regressed, True, False)
+    add("failing", failing, False, False)
+    return lines
+
+
+class RoundTestCase(unittest.TestCase):
+    def setUp(self):
+        self._folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self._folder.cleanup)
+        self.folder = Path(self._folder.name)
+        self.state = make_state(self.folder)
+        # Nothing here may start a process: planning is local file work only.
+        guard = mock.patch.object(subprocess, "run", side_effect=AssertionError("a round launched a process"))
+        guard.start()
+        self.addCleanup(guard.stop)
+        popen = mock.patch.object(subprocess, "Popen", side_effect=AssertionError("a round launched a process"))
+        popen.start()
+        self.addCleanup(popen.stop)
+
+    def new(self, method="sft", **options):
+        return rounds.new_round(self.state, CLAN, method, **options)
+
+    def record(self, round_id, base=None, candidate=None, **options):
+        base, candidate = (base, candidate) if base is not None else results()
+        return rounds.record_results(self.state, round_id, base, candidate, **options)
+
+
+@needs_kit
+class NewRoundTests(RoundTestCase):
+    def setUp(self):
+        super().setUp()
+        build_all(self.state)
+
+    def test_each_method_writes_its_three_files_and_launches_nothing(self):
+        for method in ("sft", "distill", "bestofn"):
+            made = self.new(method)
+            folder, document, plan = made["folder"], made["round"], made["plan"]
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["manifest.json", "plan.json", "round.json"])
+            self.assertIs(plan["launched"], False)
+            self.assertEqual(document["status"], "planned")
+            self.assertTrue(document["plan"]["runnable"])
+            self.assertEqual(document["plan"]["training_method"], "forge-sft")
+            self.assertEqual(document["method"], method)
+            self.assertEqual(document["dataset"]["method"], {"sft": "sft", "distill": "distill",
+                                                            "bestofn": "bestofn"}[method])
+            on_disk = json.loads((folder / "round.json").read_text())
+            self.assertEqual(on_disk, document)
+            self.assertEqual(json.loads((folder / "plan.json").read_text())["launched"], False)
+            self.assertEqual(json.loads((folder / "manifest.json").read_text())["dataset_digest"],
+                             document["dataset"]["digest"])
+            for key in ("instance", "rate_usd_per_hour", "runtime_cap_seconds", "expected_cost_usd",
+                        "cost_at_cap_usd", "command", "launch"):
+                self.assertIn(key, document["plan"])
+
+    def test_distill_and_bestofn_carry_their_data_spend_and_bestofn_has_pairs(self):
+        distilled = self.new("distill")["round"]
+        winners = self.new("bestofn")["round"]
+        plain = self.new("sft")["round"]
+        self.assertEqual(plain["data_spend_usd"], 0)
+        self.assertEqual(distilled["data_spend_usd"], 0)  # mock teacher costs nothing
+        self.assertEqual(winners["dataset"]["pairs"], bestofn_pairs(self.state))
+        self.assertGreater(winners["dataset"]["pairs"]["train"] + winners["dataset"]["pairs"]["validation"], 0)
+
+    def test_ids_increase_and_carry_slug_and_method(self):
+        first, second, third = self.new("sft"), self.new("distill"), self.new("bestofn")
+        slug = bench.category_slug(CLAN)
+        self.assertEqual([m["round"]["round_id"] for m in (first, second, third)],
+                         [f"r001-{slug}-sft", f"r002-{slug}-distill", f"r003-{slug}-bestofn"])
+        self.assertEqual(first["round"]["slug"], slug)
+        # a gap is never reused: the next number is one past the highest folder
+        import shutil
+        shutil.rmtree(second["folder"])
+        self.assertEqual(self.new("sft")["round"]["round_id"], f"r004-{slug}-sft")
+
+    def test_the_job_name_comes_from_the_round_unless_given(self):
+        made = self.new("sft")
+        self.assertIn(made["round"]["round_id"], made["plan"]["job_name"])
+        self.assertLessEqual(len(made["plan"]["job_name"]), 63)
+        self.assertEqual(self.new("sft", job_name="my-job")["plan"]["job_name"], "my-job")
+
+    def test_parent_note_and_ledger_line(self):
+        first = self.new("sft")["round"]
+        second = self.new("distill", after=first["round_id"][:4], note="try the teacher")["round"]
+        self.assertEqual(second["parent_round"], first["round_id"])
+        self.assertEqual(second["note"], "try the teacher")
+        line = rounds.read_ledger(self.state)[-1]
+        self.assertEqual(set(line), {"time", "action", "round_id", "clan", "method", "expected_cost_usd",
+                                     "cost_at_cap_usd", "data_spend_usd"})
+        self.assertEqual((line["action"], line["round_id"]), ("new", second["round_id"]))
+        self.assertEqual(line["expected_cost_usd"], second["plan"]["expected_cost_usd"])
+        with self.assertRaises(ContractError):
+            self.new("sft", after="r099")
+
+    def test_a_dataset_of_the_wrong_method_is_refused_and_nothing_is_written(self):
+        sft, distilled = dataset_of(self.state, "sft"), dataset_of(self.state, "distill")
+        for method, folder, said in (("distill", sft, "'sft'"), ("sft", distilled, "'distill'"),
+                                     ("bestofn", sft, "'sft'")):
+            with self.assertRaises(ContractError) as caught:
+                self.new(method, dataset=folder)
+            self.assertIn(said, str(caught.exception))
+        self.assertEqual(rounds._round_folders(self.state), [])
+        self.assertEqual(rounds.read_ledger(self.state), [])
+
+    def test_a_missing_dataset_says_how_to_build_it(self):
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaises(ContractError) as caught:
+                self.new("distill", dataset=empty)
+            self.assertIn("sova forge distill", str(caught.exception))
+
+    def test_dpo_is_refused_plainly_when_forge_has_no_dpo(self):
+        with mock.patch.object(forge, "METHODS", tuple(m for m in forge.METHODS if m != "dpo")):
+            with self.assertRaises(ContractError) as caught:
+                self.new("dpo")
+        self.assertIn("no dpo method", str(caught.exception))
+        self.assertEqual(rounds._round_folders(self.state), [])
+
+    def test_dpo_needs_pairs_and_a_bestofn_dataset(self):
+        with mock.patch.object(forge, "METHODS", forge.METHODS + ("dpo",)):
+            with self.assertRaises(ContractError):
+                self.new("dpo", dataset=dataset_of(self.state, "sft"))
+            # a best-of-N dataset whose pairs file is gone from the manifest is not a dpo dataset
+            manifest = json.loads((dataset_of(self.state, "bestofn") / "manifest.json").read_text())
+            with mock.patch.object(forge, "load_dataset",
+                                   return_value={**manifest, "files": {k: v for k, v in manifest["files"].items()
+                                                                       if k != "pairs.jsonl"}}):
+                with self.assertRaises(ContractError) as caught:
+                    self.new("dpo")
+            self.assertIn("pairs.jsonl", str(caught.exception))
+
+    def test_dpo_round_plans_with_the_dpo_method_on_the_bestofn_folder(self):
+        seen = {}
+
+        def fake_plan(state, clan, method, dataset_dir=None, job_name=None, root=None):
+            seen.update(method=method, dataset_dir=Path(dataset_dir))
+            return {"clan": clan, "method": method, "launched": False, "runnable": True,
+                    "training_method": "forge-dpo", "instance": "ml.g5.xlarge", "rate_usd_per_hour": 1.408,
+                    "runtime_cap_seconds": 3600, "expected_cost_usd": 0.5, "cost_at_cap_usd": 1.408,
+                    "command": "python3 prepare.py", "launch": "bash launch.sh", "approval": "Approve first."}
+
+        with mock.patch.object(forge, "METHODS", forge.METHODS + ("dpo",)), \
+                mock.patch.object(forge, "build_plan", fake_plan):
+            made = self.new("dpo")
+        self.assertEqual(seen["method"], "dpo")
+        self.assertEqual(seen["dataset_dir"], dataset_of(self.state, "bestofn"))
+        self.assertEqual(made["round"]["plan"]["training_method"], "forge-dpo")
+        self.assertTrue(made["round"]["dataset"]["pairs"])
+
+    def test_a_plan_that_cannot_run_is_recorded_as_blocked_with_what_it_needs(self):
+        blocked = {"clan": CLAN, "method": "distill", "launched": False, "runnable": False,
+                   "instance": "ml.g5.xlarge", "rate_usd_per_hour": 1.408, "approval": "Approve first.",
+                   "requires": ["a thing you still have to do"]}
+        with mock.patch.object(forge, "build_plan", return_value=blocked):
+            made = self.new("distill")
+        self.assertEqual(made["round"]["status"], "blocked")
+        self.assertEqual(made["round"]["plan"]["requires"], ["a thing you still have to do"])
+        self.assertIsNone(made["round"]["plan"]["expected_cost_usd"])
+        self.assertEqual(rounds.read_ledger(self.state)[-1]["expected_cost_usd"], None)
+
+    def test_a_plan_the_forge_refuses_leaves_no_folder(self):
+        with mock.patch.object(forge, "build_plan", side_effect=ContractError("too big")):
+            with self.assertRaises(ContractError):
+                self.new("sft")
+        self.assertEqual(rounds._round_folders(self.state), [])
+        self.assertEqual(rounds.read_ledger(self.state), [])
+
+    def test_a_changed_dataset_is_refused(self):
+        (dataset_of(self.state, "sft") / "validation.jsonl").write_text("")
+        with self.assertRaises(ContractError):
+            self.new("sft")
+
+
+def bestofn_pairs(state):
+    return json.loads((dataset_of(state, "bestofn") / "manifest.json").read_text())["counts"]["pairs"]
+
+
+@needs_kit
+class ResultsTests(RoundTestCase):
+    def setUp(self):
+        super().setUp()
+        forge.build_dataset(self.state, CLAN)
+        distill.build(self.state, CLAN, teacher(Scripted()), max_tokens=1024)
+        self.made = self.new("distill", note="teacher run")["round"]
+        self.round_id = self.made["round_id"]
+
+    def test_a_clear_win_is_kept(self):
+        out = self.record(self.round_id, actual_cost_usd=1.25)
+        self.assertTrue(out["gate"]["passed"])
+        document = json.loads((out["folder"] / "round.json").read_text())
+        self.assertEqual((document["status"], document["actual_cost_usd"]), ("kept", 1.25))
+        self.assertEqual(sorted(p.name for p in out["folder"].iterdir()),
+                         ["gate.json", "manifest.json", "plan.json", "report.md", "round.json"])
+        gate = json.loads((out["folder"] / "gate.json").read_text())
+        self.assertEqual((gate["passed"], gate["verdict"]), (True, "keep"))
+        self.assertIn("summary", gate["comparison"])
+        self.assertEqual(document["result"]["paired_cases"], 45)
+
+    def test_no_clear_gain_is_discarded_and_every_failed_check_is_listed(self):
+        base, candidate = results(repaired=3, regressed=3)
+        out = self.record(self.round_id, base, candidate)
+        self.assertFalse(out["gate"]["passed"])
+        self.assertEqual(json.loads((out["folder"] / "round.json").read_text())["status"], "discarded")
+        report = out["report"]
+        for check in out["comparison"]["checks"]:
+            if not check["passed"]:
+                self.assertIn(f"- {check['check']}: ", report)
+        self.assertIn("DISCARD", report)
+
+    def test_a_regression_in_the_regression_suite_discards_a_big_win(self):
+        base, candidate = results(repaired=25, regressed=1, regress_in_suite=True)
+        out = self.record(self.round_id, base, candidate)
+        self.assertFalse(out["gate"]["passed"])
+        failed = [c["check"] for c in out["comparison"]["checks"] if not c["passed"]]
+        self.assertEqual(failed, ["regression_set_holds"])
+        self.assertIn("1 of 11 regression-suite cases regressed", out["report"])
+        # the same win with the regression elsewhere keeps
+        base, candidate = results(repaired=25, regressed=1, regress_in_suite=False)
+        self.assertTrue(self.record(self.round_id, base, candidate)["gate"]["passed"])
+
+    def test_the_report_has_the_numbers_the_sources_and_the_verdict(self):
+        out = self.record(self.round_id, actual_cost_usd=0.75)
+        summary = out["comparison"]["summary"]
+        report = (out["folder"] / "report.md").read_text()
+        self.assertEqual(report, out["report"])
+        for text in (self.round_id, "Verdict: KEEP", self.made["dataset"]["digest"], "Method: distill",
+                     "Teacher: fake:teacher-1", "Note: teacher run", "Parent round: none",
+                     f"Cases: {summary['paired_cases']} paired",
+                     f"base {summary['base_pass_rate']:.3f}, candidate {summary['candidate_pass_rate']:.3f}",
+                     f"95% range {summary['difference']['low']} to {summary['difference']['high']}",
+                     f"McNemar p: {summary['mcnemar_p']}", f"Repaired {summary['repaired']}, regressed 0",
+                     "Regression set: 0 of 10 regressed", "Failed checks", "- None",
+                     f"Expected: ${self.made['plan']['expected_cost_usd']:,.2f}",
+                     f"At the duration cap: ${self.made['plan']['cost_at_cap_usd']:,.2f}",
+                     "Data spend: $0.00", "Actual: $0.75"):
+            self.assertIn(text, report)
+        self.assertLess(len(report.splitlines()), 60)
+
+    def test_a_bestofn_report_names_the_student_and_the_judge_and_pairs(self):
+        bestofn.build(self.state, CLAN, student(Policy({("ta", 1): "bad"})), n=2)
+        made = self.new("bestofn", after=self.round_id)["round"]
+        report = self.record(made["round_id"])["report"]
+        self.assertIn("Student: mock:student-1", report)
+        self.assertIn("Judge: ", report)
+        self.assertIn("Pairs: train", report)
+        self.assertIn(f"Parent round: {self.round_id}", report)
+
+    def test_rerunning_overwrites_the_report_and_appends_a_ledger_line(self):
+        self.record(self.round_id, actual_cost_usd=2.0)
+        base, candidate = results(repaired=2, regressed=2)
+        out = self.record(self.round_id, base, candidate)
+        document = json.loads((out["folder"] / "round.json").read_text())
+        self.assertEqual(document["status"], "discarded")
+        self.assertEqual(document["actual_cost_usd"], 2.0)  # kept from the first run when not given again
+        self.assertIn("DISCARD", (out["folder"] / "report.md").read_text())
+        lines = [line for line in rounds.read_ledger(self.state) if line["action"] == "results"]
+        self.assertEqual([(l["gate_passed"], l["verdict"], l["actual_cost_usd"]) for l in lines],
+                         [(True, "keep", 2.0), (False, "discard", 2.0)])
+        self.assertEqual(set(lines[0]), {"time", "action", "round_id", "clan", "method", "gate_passed", "verdict",
+                                         "actual_cost_usd"})
+
+    def test_noninferior_mode_and_training_digests_pass_through(self):
+        base, candidate = results(repaired=0, regressed=0)
+        out = self.record(self.round_id, base, candidate, mode="noninferior", min_cases=10)
+        self.assertTrue(out["gate"]["passed"])
+        self.assertEqual(out["gate"]["mode"] if "mode" in out["gate"] else out["comparison"]["gate"]["mode"],
+                         "noninferior")
+        base, candidate = results()
+        for record in candidate.values():
+            record["digest"] = "d-" + record["case_id"]
+        out = self.record(self.round_id, base, candidate, train_digests=["d-repaired000"])
+        self.assertFalse(out["gate"]["passed"])
+        self.assertIn("no_training_case_in_evaluation", out["report"])
+
+    def test_unknown_round_is_refused_and_a_short_id_finds_the_round(self):
+        with self.assertRaises(ContractError):
+            self.record("r042-nothing-sft")
+        self.assertEqual(rounds.load_round(self.state, "r001")[1]["round_id"], self.round_id)
+        with self.assertRaises(ContractError):
+            self.record(self.round_id, actual_cost_usd=-1)
+
+    def test_replay_is_split_into_the_two_result_sets(self):
+        path = self.folder / "replay.json"
+        path.write_text(json.dumps(replay_lines(regressed=2)), encoding="utf-8")
+        base, candidate = rounds.read_replay(path)
+        self.assertEqual(set(base), set(candidate))
+        self.assertEqual(len(base), 47)
+        self.assertEqual((base["stable000"]["passed"], candidate["stable000"]["passed"]), (True, True))
+        self.assertEqual((base["repaired000"]["passed"], candidate["repaired000"]["passed"]), (False, True))
+        self.assertEqual((base["regressed000"]["passed"], candidate["regressed000"]["passed"]), (True, False))
+        self.assertEqual(base["stable000"]["suite"], "regression")  # what the base already did is the regression set
+        self.assertEqual(candidate["repaired000"]["suite"], "improve")
+        self.assertEqual(candidate["repaired000"]["latency_ms"], 700)
+        # JSON lines work as well
+        path.write_text("".join(json.dumps(line) + "\n" for line in replay_lines()), encoding="utf-8")
+        self.assertEqual(len(rounds.read_replay(path)[0]), 45)
+
+    def test_replay_with_a_regression_on_a_base_pass_is_discarded(self):
+        path = self.folder / "replay.json"
+        path.write_text(json.dumps(replay_lines(repaired=25, regressed=1)), encoding="utf-8")
+        out = self.record(self.round_id, *rounds.read_replay(path))
+        self.assertFalse(out["gate"]["passed"])
+        path.write_text(json.dumps(replay_lines(repaired=25)), encoding="utf-8")
+        self.assertTrue(self.record(self.round_id, *rounds.read_replay(path))["gate"]["passed"])
+
+    def test_a_replay_line_without_both_sides_is_refused(self):
+        path = self.folder / "replay.json"
+        lines = replay_lines()
+        lines[3]["adapter"] = None
+        path.write_text(json.dumps(lines), encoding="utf-8")
+        with self.assertRaises(ContractError):
+            rounds.read_replay(path)
+
+
+@needs_kit
+class ListTests(RoundTestCase):
+    def test_table_rows_and_totals(self):
+        build_all(self.state)
+        kept = self.new("sft")["round"]["round_id"]
+        discarded = self.new("distill")["round"]["round_id"]
+        self.new("bestofn")
+        self.record(kept, actual_cost_usd=1.5)
+        self.record(discarded, *results(repaired=2, regressed=2), actual_cost_usd=0.5)
+        listing = rounds.list_rounds(self.state)
+        self.assertEqual([r["status"] for r in listing["rounds"]], ["kept", "discarded", "planned"])
+        self.assertEqual([r["actual_cost_usd"] for r in listing["rounds"]], [1.5, 0.5, None])
+        self.assertGreater(listing["rounds"][0]["difference"], 0)
+        self.assertIsNone(listing["rounds"][2]["difference"])
+        totals = listing["totals"]
+        self.assertEqual(totals["rounds"], 3)
+        self.assertEqual(totals["actual_cost_usd"], 2.0)
+        self.assertEqual(totals["expected_cost_usd"], round(sum(r["expected_cost_usd"] for r in listing["rounds"]), 4))
+        self.assertEqual(rounds.list_rounds(self.state, "no such clan")["rounds"], [])
+        self.assertEqual(len(rounds.list_rounds(self.state, bench.category_slug(CLAN))["rounds"]), 3)
+        self.assertEqual([l["action"] for l in rounds.read_ledger(self.state)],
+                         ["new", "new", "new", "results", "results"])
+
+
+@needs_kit
+class CommandTests(RoundTestCase):
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                code = cli.main(list(argv))
+            except SystemExit as stop:
+                code = stop.code
+        return code, out.getvalue()
+
+    def test_new_results_and_list_from_the_command_line(self):
+        forge.build_dataset(self.state, CLAN)
+        state = str(self.state)
+        code, printed = self.run_cli("forge", "round", "new", "--state-dir", state, "--clan", CLAN,
+                                     "--method", "sft", "--note", "first")
+        self.assertEqual(code, 0)
+        for text in ("NOT launched", "instance: ml.g5.xlarge", "duration cap:", "at most $", "estimate: about $",
+                     "stage the bundle", "after approval, launch", "Nothing was launched and no AWS API was called"):
+            self.assertIn(text, printed)
+        round_id = rounds.list_rounds(self.state)["rounds"][0]["round_id"]
+        base, candidate = write_results(self.folder, *results())
+        code, printed = self.run_cli("forge", "round", "results", "--state-dir", state, "--round", round_id,
+                                     "--base", base, "--candidate", candidate, "--actual-cost-usd", "0.9")
+        self.assertEqual(code, 0)
+        self.assertIn("Verdict: KEEP", printed)
+        replay = self.folder / "replay.json"
+        replay.write_text(json.dumps(replay_lines(repaired=3, regressed=3)), encoding="utf-8")
+        code, printed = self.run_cli("forge", "round", "results", "--state-dir", state, "--round", round_id,
+                                     "--replay", str(replay))
+        self.assertEqual(code, 1)
+        self.assertIn("Verdict: DISCARD", printed)
+        code, printed = self.run_cli("forge", "round", "list", "--state-dir", state)
+        self.assertEqual(code, 0)
+        self.assertIn(round_id, printed)
+        self.assertIn("discarded", printed)
+        self.assertIn("actual cost $0.90", printed)
+        code, printed = self.run_cli("forge", "round", "list", "--state-dir", state, "--category", CLAN, "--json")
+        self.assertEqual(json.loads(printed)["totals"]["rounds"], 1)
+
+    def test_results_need_one_form_of_input_and_a_known_round(self):
+        forge.build_dataset(self.state, CLAN)
+        round_id = self.new("sft")["round"]["round_id"]
+        state = str(self.state)
+        base, candidate = write_results(self.folder, *results())
+        with self.assertRaises(SystemExit) as stopped:
+            cli.main(["forge", "round", "results", "--state-dir", state, "--round", round_id, "--base", base])
+        self.assertIn("either --base and --candidate, or --replay", str(stopped.exception))
+        with self.assertRaises(SystemExit) as stopped:
+            cli.main(["forge", "round", "results", "--state-dir", state, "--round", round_id, "--base", base,
+                      "--candidate", candidate, "--replay", base])
+        self.assertIn("either --base and --candidate, or --replay", str(stopped.exception))
+        with self.assertRaises(SystemExit) as stopped:
+            cli.main(["forge", "round", "results", "--state-dir", state, "--round", "r077-x-sft",
+                      "--base", base, "--candidate", candidate])
+        self.assertIn("no round 'r077-x-sft'", str(stopped.exception))
+
+    def test_list_with_no_rounds_says_how_to_start(self):
+        code, printed = self.run_cli("forge", "round", "list", "--state-dir", str(self.state))
+        self.assertEqual(code, 0)
+        self.assertIn("No rounds yet", printed)
+
+    def test_existing_forge_commands_still_parse(self):
+        parser = cli.build_parser()
+        args = parser.parse_args(["forge", "plan", "--clan", "x", "--method", "sft"])
+        self.assertEqual(args.forge_command, "plan")
+
+
+if __name__ == "__main__":
+    unittest.main()

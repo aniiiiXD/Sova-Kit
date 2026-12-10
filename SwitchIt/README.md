@@ -227,6 +227,22 @@ sova forge plan --clan CLAN --method sft --dataset STATE/forge/CLAN/bestofn/data
 - **Money.** A live student or judge needs a price and `--max-usd`. Before each live call the worst case is priced (a generous guess at the prompt, plus `--max-tokens` of reply), and the run stops cleanly if that could go over. The call asks the provider to stop the reply at `--max-tokens`, so the guess holds; a live model whose adapter cannot do that is refused. Every attempt is kept in `forge/<clan>/bestofn/attempts.jsonl`, so running again continues where it stopped and asks nothing twice. A kata whose sandbox would not open is played from the recording once, and tried again only when its starting commit changes or with `--fresh`, which starts over.
 - **Not yet wired:** the provider adapters pass `max_tokens` but not `--temperature` or the per-attempt seed to live models yet. Live tries use the provider's default sampling until they do.
 
+#### Training rounds: plan, then keep or discard
+
+A round is one attempt to improve a clan's model. It keeps the dataset, the plan and the verdict together, so you can see later what each attempt cost and whether it helped. It never launches anything.
+
+```sh
+sova forge round new --clan CLAN --method sft          # or distill, bestofn, dpo; --after ROUND to follow another
+sova forge round results --round ID --replay replay.json    # or --base BASE.json --candidate CAND.json
+sova forge round list                                  # status, cost and difference per round, with totals
+```
+
+- **new** finds the clan's dataset for the method (`bestofn` trains on the winners, `dpo` on the pairs in the same folder), refuses one built by a different method, and prints the exact command, machine, duration cap, cost and the approval sentence. A plan that cannot run yet is kept as `blocked` with what it needs. Nothing is launched and no AWS call is made.
+- **results** runs the same paired comparison as `sova grading retrain` (bootstrap range, McNemar, regression set, leakage with `--train-digests`) and writes `gate.json` and a one-page `report.md`. Exit 0 means keep, 1 means discard. Give `--actual-cost-usd` to record what the run really cost. With `--replay`, drills the base already got right form the regression set, so a candidate that breaks one is discarded.
+- **list** shows every round with its status, examples, expected and actual cost and difference, and totals the data spend and costs.
+
+Everything is under `STATE/rounds/<id>/` (`round.json`, `manifest.json`, `plan.json`, `gate.json`, `report.md`), with an append-only `STATE/rounds/ledger.jsonl`. Ids look like `r003-<clan>-sft`.
+
 The old names still work: `import`, `roost`, `talon`/`bench`, `bar`, `fledge`/`trial`, `glide`/`route` (`accept`, `rollback`), `--reference`, `--candidate`, `--watch`, `--live`.
 
 `--agent AGENT=PATH` takes a session file or folder and can be repeated; `switchit import --help` lists the agent names. The usual locations:
