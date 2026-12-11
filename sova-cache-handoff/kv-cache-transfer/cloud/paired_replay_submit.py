@@ -23,7 +23,7 @@ FRESH_CALIBRATION = ROOT / "datasets/quality-original-ridge-train-v1"
 QWEN_4B = {"repo": "Qwen/Qwen3-4B", "revision": "1cfa9a7208912126459214e8b04321603b3df60c"}
 INSTANCE = "ml.g6e.8xlarge"
 MUMBAI = "ap-south-1"
-MUMBAI_BUCKET = "sova-finance1-artifacts-169970912263"
+MUMBAI_BUCKET = "sova-finance1-artifacts-<account>"
 L40S_PREFERENCES = ("ml.g6e.2xlarge", "ml.g6e.4xlarge", "ml.g6e.8xlarge", "ml.g6e.xlarge", "ml.g6e.16xlarge")
 
 

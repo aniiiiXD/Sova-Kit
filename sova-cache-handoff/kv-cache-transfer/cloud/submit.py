@@ -12,8 +12,8 @@ import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE, REGION, ACCOUNT = 'passkarwado', 'us-east-2', '169970912263'
-BUCKET = 'sova-finance1-artifacts-use2-169970912263'
+PROFILE, REGION, ACCOUNT = 'passkarwado', 'us-east-2', '<account>'
+BUCKET = 'sova-finance1-artifacts-use2-<account>'
 IMAGE = '763104351884.dkr.ecr.us-east-2.amazonaws.com/pytorch-training@sha256:263daec9f68067640794b4e82c24752c96f869dc5aa67eb6878c03893325eb54'
 MODELS = [
     {'repo': 'Qwen/Qwen3-0.6B', 'revision': 'c1899de289a04d12100db370d81485cdf75e47ca'},

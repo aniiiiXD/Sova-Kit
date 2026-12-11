@@ -66,3 +66,6 @@ Sova-Kit-data/
 
 # Labeling exports hold real session text
 rollouts*.csv
+
+# Closed-source parts live in private/ in this checkout and are never tracked: the repository is public
+/private/

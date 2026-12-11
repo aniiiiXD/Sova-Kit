@@ -61,7 +61,7 @@ One `ml.g5.2xlarge` in `us-east-2`; digest-pinned AWS Torch 2.5.1 image. Worker 
 S3 root:
 
 ```text
-s3://sova-finance1-artifacts-use2-169970912263/kv-transfer/sova-kv-full-20261118-131018-22a9/
+s3://sova-finance1-artifacts-use2-<account>/kv-transfer/sova-kv-full-20261118-131018-22a9/
   input/        Frozen code/data bundle
   checkpoints/  Managed checkpoint snapshots
   live/         Progress, training logs, mapper and evaluation artifacts
