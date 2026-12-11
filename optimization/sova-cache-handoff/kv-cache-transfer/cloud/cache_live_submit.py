@@ -18,10 +18,12 @@ import tempfile
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE, REGION, ACCOUNT = "passkarwado", "us-east-1", "<account>"
-BUCKET = f"sagemaker-us-east-1-{ACCOUNT}"
+PROFILE, REGION = "passkarwado", "us-east-1"
+# The AWS account comes from SOVA_AWS_ACCOUNT, or from STS for the profile at run time, so it is never committed.
+ACCOUNT = os.environ.get("SOVA_AWS_ACCOUNT", "")
+BUCKET = f"sagemaker-us-east-1-{ACCOUNT or '<account>'}"
 PREFIX = "sova-cache-live"
-ROLE = f"arn:aws:iam::{ACCOUNT}:role/sova-sagemaker-exec"
+ROLE = f"arn:aws:iam::{ACCOUNT or '<account>'}:role/sova-sagemaker-exec"
 # vllm:0.34.0-gpu-py312-cu130-ubuntu24.04-sagemaker-v1.3 (VLLM_IMAGE_TAG=vllm/vllm-openai:v0.34.0)
 IMAGE = ("763104351884.dkr.ecr.us-east-1.amazonaws.com/vllm@sha256:"
          "bd27dd6df04b666e870a97d20776be554fa276bcdea02dfc136e746dcc66dbdc")
@@ -187,6 +189,15 @@ def finish(job, ledger_path, *, failed_launch=False):
     return entry
 
 
+def resolve_account():
+    """Fill ACCOUNT, BUCKET and ROLE from SOVA_AWS_ACCOUNT or STS before anything touches AWS."""
+    global ACCOUNT, BUCKET, ROLE
+    if not ACCOUNT:
+        ACCOUNT = json.loads(aws("sts", "get-caller-identity"))["Account"]
+    BUCKET = f"sagemaker-us-east-1-{ACCOUNT}"
+    ROLE = f"arn:aws:iam::{ACCOUNT}:role/sova-sagemaker-exec"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ledger", required=True)
@@ -201,6 +212,8 @@ def main():
     args = parser.parse_args()
     if args.max_runtime > 3600 or args.reps < 20:
         raise SystemExit("Runtime is capped at 3600 s and the protocol needs at least 20 timed reps")
+    if args.submit or args.finish:
+        resolve_account()
     if args.finish:
         print(json.dumps(finish(args.finish, args.ledger), indent=2))
     else:
