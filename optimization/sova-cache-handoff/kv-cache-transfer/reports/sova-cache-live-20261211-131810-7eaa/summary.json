@@ -1,0 +1,1561 @@
+{
+  "attempt": "attempt-1796997817",
+  "environment": {
+    "nvidia_smi": "name, driver_version, memory.total [MiB], pcie.link.gen.max, pcie.link.width.max\nNVIDIA L4, 595.112.13, 23034 MiB, 4, 16",
+    "packages": {
+      "vllm": "0.34.0",
+      "torch": "2.14.0",
+      "transformers": "5.22.2",
+      "safetensors": "0.8.0",
+      "huggingface-hub": "2.4.0"
+    },
+    "cpu_count": 4,
+    "cuda_compat": "0",
+    "instance": "ml.g6.xlarge",
+    "config": {
+      "model": {
+        "repo": "Qwen/Qwen3-1.7B",
+        "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+      },
+      "prefix_tokens": [
+        8192,
+        16384
+      ],
+      "max_model_len": 17408,
+      "max_tokens": 64,
+      "warmup_reps": 3,
+      "timed_reps": 20,
+      "fallback_checks": true,
+      "transfers": [
+        "baseline",
+        "pinned"
+      ],
+      "source_memory": 0.5,
+      "receiver_memory": 0.38,
+      "phase_deadline_seconds": 2100
+    }
+  },
+  "phases": {
+    "pinned": {
+      "ok": true,
+      "error": null,
+      "source_startup_s": 57.01200485229492,
+      "receiver_startup_s": 33.006672382354736,
+      "corpus_tokens": 88271
+    },
+    "baseline": {
+      "ok": true,
+      "error": null,
+      "source_startup_s": 63.044225454330444,
+      "receiver_startup_s": 39.008429288864136,
+      "corpus_tokens": 88271
+    }
+  },
+  "speed": {
+    "baseline": {
+      "8192": {
+        "apc": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 37.01,
+            "p90": 38.71,
+            "min": 36.04,
+            "max": 42.76,
+            "mean": 37.49
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1375.51,
+            "p90": 1394.73,
+            "min": 1355.85,
+            "max": 1416.59,
+            "mean": 1377.34
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 8192.0,
+            "p90": 8192.0,
+            "min": 8192,
+            "max": 8192,
+            "mean": 8192.0
+          }
+        },
+        "cold": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 688.33,
+            "p90": 693.23,
+            "min": 665.15,
+            "max": 693.91,
+            "mean": 685.13
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1985.36,
+            "p90": 1995.71,
+            "min": 1960.5,
+            "max": 1999.05,
+            "mean": 1983.89
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        },
+        "handoff": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 150.91,
+            "p90": 152.78,
+            "min": 149.98,
+            "max": 153.69,
+            "mean": 151.26
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1447.45,
+            "p90": 1460.47,
+            "min": 1440.5,
+            "max": 1469.57,
+            "mean": 1450.21
+          },
+          "sova_status": {
+            "hit": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 8192.0,
+            "p90": 8192.0,
+            "min": 8192,
+            "max": 8192,
+            "mean": 8192.0
+          }
+        },
+        "handoff_fresh": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 137.65,
+            "p90": 139.17,
+            "min": 136.66,
+            "max": 141.91,
+            "mean": 137.98
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1436.94,
+            "p90": 1442.98,
+            "min": 1426.74,
+            "max": 1477.24,
+            "mean": 1438.63
+          },
+          "sova_status": {
+            "hit": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 8192.0,
+            "p90": 8192.0,
+            "min": 8192,
+            "max": 8192,
+            "mean": 8192.0
+          }
+        },
+        "source_export": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 1349.56,
+            "p90": 1420.92,
+            "min": 1332.61,
+            "max": 1446.19,
+            "mean": 1368.56
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 2700.27,
+            "p90": 2774.52,
+            "min": 2673.66,
+            "max": 2801.89,
+            "mean": 2718.08
+          },
+          "sova_status": {
+            "scheduled": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        },
+        "source_plain": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 694.9,
+            "p90": 704.33,
+            "min": 677.09,
+            "max": 706.05,
+            "mean": 692.63
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 2033.6,
+            "p90": 2064.39,
+            "min": 2016.65,
+            "max": 2114.99,
+            "mean": 2040.97
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        }
+      },
+      "16384": {
+        "apc": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 51.92,
+            "p90": 1659.21,
+            "min": 48.95,
+            "max": 1666.49,
+            "mean": 373.2
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1585.13,
+            "p90": 3189.17,
+            "min": 1575.71,
+            "max": 3203.5,
+            "mean": 1905.51
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 16384.0,
+            "p90": 16384.0,
+            "min": 0,
+            "max": 16384,
+            "mean": 13107.2
+          }
+        },
+        "cold": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 1646.19,
+            "p90": 1659.9,
+            "min": 1634.82,
+            "max": 1667.48,
+            "mean": 1648.93
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 3177.03,
+            "p90": 3198.17,
+            "min": 3164.67,
+            "max": 3203.54,
+            "mean": 3179.92
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        },
+        "handoff": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 280.41,
+            "p90": 283.03,
+            "min": 277.93,
+            "max": 286.81,
+            "mean": 280.86
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1812.36,
+            "p90": 1815.97,
+            "min": 1802.31,
+            "max": 1816.56,
+            "mean": 1811.23
+          },
+          "sova_status": {
+            "hit": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 16384.0,
+            "p90": 16384.0,
+            "min": 16384,
+            "max": 16384,
+            "mean": 16384.0
+          }
+        },
+        "handoff_fresh": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 1843.23,
+            "p90": 2449.01,
+            "min": 1530.44,
+            "max": 2522.24,
+            "mean": 1968.17
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 3373.92,
+            "p90": 3971.93,
+            "min": 3055.56,
+            "max": 4055.58,
+            "mean": 3497.21
+          },
+          "sova_status": {
+            "hit": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 16384.0,
+            "p90": 16384.0,
+            "min": 16384,
+            "max": 16384,
+            "mean": 16384.0
+          }
+        },
+        "source_export": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 4022.57,
+            "p90": 4086.63,
+            "min": 3963.24,
+            "max": 4375.74,
+            "mean": 4040.58
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 5554.52,
+            "p90": 5617.32,
+            "min": 5489.0,
+            "max": 5909.03,
+            "mean": 5570.65
+          },
+          "sova_status": {
+            "scheduled": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        },
+        "source_plain": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 1663.1,
+            "p90": 1670.99,
+            "min": 1651.72,
+            "max": 1675.18,
+            "mean": 1663.14
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 3196.88,
+            "p90": 3204.32,
+            "min": 3178.63,
+            "max": 3208.04,
+            "mean": 3195.73
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        }
+      }
+    },
+    "pinned": {
+      "8192": {
+        "apc": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 36.75,
+            "p90": 38.4,
+            "min": 35.06,
+            "max": 38.52,
+            "mean": 36.84
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1361.15,
+            "p90": 1369.09,
+            "min": 1348.99,
+            "max": 1375.51,
+            "mean": 1361.33
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 8192.0,
+            "p90": 8192.0,
+            "min": 8192,
+            "max": 8192,
+            "mean": 8192.0
+          }
+        },
+        "cold": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 692.99,
+            "p90": 698.46,
+            "min": 686.28,
+            "max": 701.46,
+            "mean": 692.89
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 2002.75,
+            "p90": 2017.62,
+            "min": 1994.85,
+            "max": 2029.55,
+            "mean": 2006.26
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        },
+        "handoff": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 131.02,
+            "p90": 131.5,
+            "min": 128.53,
+            "max": 133.08,
+            "mean": 130.79
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1443.68,
+            "p90": 1452.77,
+            "min": 1435.98,
+            "max": 1453.53,
+            "mean": 1444.85
+          },
+          "sova_status": {
+            "hit": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 8192.0,
+            "p90": 8192.0,
+            "min": 8192,
+            "max": 8192,
+            "mean": 8192.0
+          }
+        },
+        "handoff_fresh": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 131.76,
+            "p90": 133.04,
+            "min": 129.76,
+            "max": 133.97,
+            "mean": 131.89
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1445.9,
+            "p90": 1449.8,
+            "min": 1438.93,
+            "max": 1453.23,
+            "mean": 1445.23
+          },
+          "sova_status": {
+            "hit": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 8192.0,
+            "p90": 8192.0,
+            "min": 8192,
+            "max": 8192,
+            "mean": 8192.0
+          }
+        },
+        "source_export": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 794.66,
+            "p90": 801.34,
+            "min": 782.67,
+            "max": 809.82,
+            "mean": 795.25
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 2131.4,
+            "p90": 2214.47,
+            "min": 2116.16,
+            "max": 2259.35,
+            "mean": 2155.48
+          },
+          "sova_status": {
+            "scheduled": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        },
+        "source_plain": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 702.66,
+            "p90": 716.39,
+            "min": 688.4,
+            "max": 718.81,
+            "mean": 704.85
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 2029.83,
+            "p90": 2043.38,
+            "min": 2009.22,
+            "max": 2046.82,
+            "mean": 2028.93
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        }
+      },
+      "16384": {
+        "apc": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 50.9,
+            "p90": 1677.77,
+            "min": 49.0,
+            "max": 1708.68,
+            "mean": 377.37
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1587.61,
+            "p90": 3219.62,
+            "min": 1573.97,
+            "max": 3245.72,
+            "mean": 1912.05
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 16384.0,
+            "p90": 16384.0,
+            "min": 0,
+            "max": 16384,
+            "mean": 13107.2
+          }
+        },
+        "cold": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 1686.49,
+            "p90": 1704.34,
+            "min": 1636.56,
+            "max": 1709.75,
+            "mean": 1680.94
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 3221.14,
+            "p90": 3238.29,
+            "min": 3168.48,
+            "max": 3245.42,
+            "mean": 3214.65
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        },
+        "handoff": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 239.12,
+            "p90": 241.2,
+            "min": 234.71,
+            "max": 242.72,
+            "mean": 238.82
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1770.53,
+            "p90": 1777.21,
+            "min": 1764.42,
+            "max": 1781.28,
+            "mean": 1771.5
+          },
+          "sova_status": {
+            "hit": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 16384.0,
+            "p90": 16384.0,
+            "min": 16384,
+            "max": 16384,
+            "mean": 16384.0
+          }
+        },
+        "handoff_fresh": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 240.34,
+            "p90": 243.5,
+            "min": 235.16,
+            "max": 243.64,
+            "mean": 240.16
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 1772.44,
+            "p90": 1778.63,
+            "min": 1764.29,
+            "max": 1782.19,
+            "mean": 1772.11
+          },
+          "sova_status": {
+            "hit": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 16384.0,
+            "p90": 16384.0,
+            "min": 16384,
+            "max": 16384,
+            "mean": 16384.0
+          }
+        },
+        "source_export": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 2431.19,
+            "p90": 2503.21,
+            "min": 2335.7,
+            "max": 2650.33,
+            "mean": 2441.17
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 3971.03,
+            "p90": 4042.54,
+            "min": 3866.28,
+            "max": 4188.61,
+            "mean": 3977.08
+          },
+          "sova_status": {
+            "scheduled": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        },
+        "source_plain": {
+          "ttft_ms": {
+            "n": 20,
+            "median": 1687.42,
+            "p90": 1703.84,
+            "min": 1647.92,
+            "max": 1707.64,
+            "mean": 1683.27
+          },
+          "total_ms": {
+            "n": 20,
+            "median": 3221.43,
+            "p90": 3242.35,
+            "min": 3176.6,
+            "max": 3253.47,
+            "mean": 3219.78
+          },
+          "sova_status": {
+            "none": 20
+          },
+          "cached_tokens": {
+            "n": 20,
+            "median": 0.0,
+            "p90": 0.0,
+            "min": 0,
+            "max": 0,
+            "mean": 0.0
+          }
+        }
+      }
+    }
+  },
+  "paired": {
+    "baseline": {
+      "8192": {
+        "handoff_minus_cold_ttft": {
+          "n": 20,
+          "median": -536.2,
+          "p90": -523.45,
+          "min": -543.93,
+          "max": -514.92,
+          "mean": -533.87
+        },
+        "cold_over_handoff_ttft": {
+          "n": 20,
+          "median": 4.53,
+          "p90": 4.61,
+          "min": 4.41,
+          "max": 4.63,
+          "mean": 4.53
+        },
+        "handoff_minus_apc_ttft": {
+          "n": 20,
+          "median": 114.09,
+          "p90": 115.55,
+          "min": 107.54,
+          "max": 116.3,
+          "mean": 113.77
+        }
+      },
+      "16384": {
+        "handoff_minus_cold_ttft": {
+          "n": 20,
+          "median": -1366.99,
+          "p90": -1357.97,
+          "min": -1388.85,
+          "max": -1354.22,
+          "mean": -1368.08
+        },
+        "cold_over_handoff_ttft": {
+          "n": 20,
+          "median": 5.88,
+          "p90": 5.91,
+          "min": 5.78,
+          "max": 5.98,
+          "mean": 5.87
+        },
+        "handoff_minus_apc_ttft": {
+          "n": 20,
+          "median": 229.26,
+          "p90": 232.73,
+          "min": -1387.65,
+          "max": 235.83,
+          "mean": -92.34
+        }
+      }
+    },
+    "pinned": {
+      "8192": {
+        "handoff_minus_cold_ttft": {
+          "n": 20,
+          "median": -561.91,
+          "p90": -556.18,
+          "min": -570.44,
+          "max": -555.75,
+          "mean": -562.1
+        },
+        "cold_over_handoff_ttft": {
+          "n": 20,
+          "median": 5.29,
+          "p90": 5.36,
+          "min": 5.21,
+          "max": 5.43,
+          "mean": 5.3
+        },
+        "handoff_minus_apc_ttft": {
+          "n": 20,
+          "median": 94.22,
+          "p90": 95.07,
+          "min": 92.04,
+          "max": 96.82,
+          "mean": 93.96
+        }
+      },
+      "16384": {
+        "handoff_minus_cold_ttft": {
+          "n": 20,
+          "median": -1448.19,
+          "p90": -1410.16,
+          "min": -1470.93,
+          "max": -1398.28,
+          "mean": -1442.11
+        },
+        "cold_over_handoff_ttft": {
+          "n": 20,
+          "median": 7.05,
+          "p90": 7.16,
+          "min": 6.86,
+          "max": 7.17,
+          "mean": 7.04
+        },
+        "handoff_minus_apc_ttft": {
+          "n": 20,
+          "median": 188.1,
+          "p90": 190.32,
+          "min": -1469.49,
+          "max": 191.13,
+          "mean": -138.55
+        }
+      }
+    }
+  },
+  "output_identity": {
+    "baseline": {
+      "8192": {
+        "handoff_vs_cold": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        },
+        "apc_vs_cold": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        },
+        "handoff_fresh_vs_source_export": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        }
+      },
+      "16384": {
+        "handoff_vs_cold": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        },
+        "apc_vs_cold": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        },
+        "handoff_fresh_vs_source_export": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        }
+      }
+    },
+    "pinned": {
+      "8192": {
+        "handoff_vs_cold": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        },
+        "apc_vs_cold": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        },
+        "handoff_fresh_vs_source_export": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        }
+      },
+      "16384": {
+        "handoff_vs_cold": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        },
+        "apc_vs_cold": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        },
+        "handoff_fresh_vs_source_export": {
+          "pairs": 20,
+          "identical": 20,
+          "divergences": []
+        }
+      }
+    }
+  },
+  "cold_across_restarts": {
+    "8192": {
+      "pairs": 20,
+      "identical": 20,
+      "divergences": []
+    },
+    "16384": {
+      "pairs": 20,
+      "identical": 20,
+      "divergences": []
+    }
+  },
+  "fallback_checks": {
+    "pinned": {
+      "8192": [
+        {
+          "case": "wrong_scope",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "scope"
+          },
+          "expected_reason": "scope",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "wrong_hash",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "unknown_id",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "unaligned_prefix",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "prefix_length"
+          },
+          "expected_reason": "prefix_length",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "truncated_artifact",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "zeroed_layer0_artifact",
+          "sova": {
+            "op": "load",
+            "status": "hit",
+            "tokens": 8192
+          },
+          "loaded_silently": true,
+          "matches_cold": false,
+          "first_divergence": 8,
+          "note": "documents the missing content checksum; not a pass/fail check"
+        },
+        {
+          "case": "valid_hit",
+          "sova": {
+            "op": "load",
+            "status": "hit",
+            "tokens": 8192
+          },
+          "loaded": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        }
+      ],
+      "16384": [
+        {
+          "case": "wrong_scope",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "scope"
+          },
+          "expected_reason": "scope",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "wrong_hash",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "unknown_id",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "unaligned_prefix",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "prefix_length"
+          },
+          "expected_reason": "prefix_length",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "truncated_artifact",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "zeroed_layer0_artifact",
+          "sova": {
+            "op": "load",
+            "status": "hit",
+            "tokens": 16384
+          },
+          "loaded_silently": true,
+          "matches_cold": false,
+          "first_divergence": 4,
+          "note": "documents the missing content checksum; not a pass/fail check"
+        },
+        {
+          "case": "valid_hit",
+          "sova": {
+            "op": "load",
+            "status": "hit",
+            "tokens": 16384
+          },
+          "loaded": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        }
+      ]
+    },
+    "baseline": {
+      "8192": [
+        {
+          "case": "wrong_scope",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "scope"
+          },
+          "expected_reason": "scope",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "wrong_hash",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "unknown_id",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "unaligned_prefix",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "prefix_length"
+          },
+          "expected_reason": "prefix_length",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "truncated_artifact",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "zeroed_layer0_artifact",
+          "sova": {
+            "op": "load",
+            "status": "hit",
+            "tokens": 8192
+          },
+          "loaded_silently": true,
+          "matches_cold": false,
+          "first_divergence": 8,
+          "note": "documents the missing content checksum; not a pass/fail check"
+        },
+        {
+          "case": "valid_hit",
+          "sova": {
+            "op": "load",
+            "status": "hit",
+            "tokens": 8192
+          },
+          "loaded": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        }
+      ],
+      "16384": [
+        {
+          "case": "wrong_scope",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "scope"
+          },
+          "expected_reason": "scope",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "wrong_hash",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "unknown_id",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "unaligned_prefix",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "prefix_length"
+          },
+          "expected_reason": "prefix_length",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "truncated_artifact",
+          "sova": {
+            "op": "load",
+            "status": "miss",
+            "reason": "no_artifact"
+          },
+          "expected_reason": "no_artifact",
+          "explicit_miss": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        },
+        {
+          "case": "zeroed_layer0_artifact",
+          "sova": {
+            "op": "load",
+            "status": "hit",
+            "tokens": 16384
+          },
+          "loaded_silently": true,
+          "matches_cold": false,
+          "first_divergence": 4,
+          "note": "documents the missing content checksum; not a pass/fail check"
+        },
+        {
+          "case": "valid_hit",
+          "sova": {
+            "op": "load",
+            "status": "hit",
+            "tokens": 16384
+          },
+          "loaded": true,
+          "matches_cold": true,
+          "first_divergence": null,
+          "passed": true
+        }
+      ]
+    }
+  },
+  "transfer_logs": {
+    "pinned": {
+      "source_log": {
+        "ms": {
+          "exported_16384_check": {
+            "n": 2,
+            "median": 1403.2,
+            "p90": 1846.24,
+            "min": 849.4,
+            "max": 1957.0,
+            "mean": 1403.2
+          },
+          "exported_16384_fresh": {
+            "n": 23,
+            "median": 984.5,
+            "p90": 1133.06,
+            "min": 903.4,
+            "max": 1241.34,
+            "mean": 1017.83
+          },
+          "exported_16384_warm": {
+            "n": 1,
+            "median": 995.1,
+            "p90": 995.1,
+            "min": 995.1,
+            "max": 995.1,
+            "mean": 995.1
+          },
+          "exported_8192_check": {
+            "n": 2,
+            "median": 203.11,
+            "p90": 278.59,
+            "min": 108.76,
+            "max": 297.46,
+            "mean": 203.11
+          },
+          "exported_8192_fresh": {
+            "n": 23,
+            "median": 273.93,
+            "p90": 277.28,
+            "min": 268.82,
+            "max": 631.16,
+            "mean": 289.42
+          },
+          "exported_8192_warm": {
+            "n": 1,
+            "median": 444.84,
+            "p90": 444.84,
+            "min": 444.84,
+            "max": 444.84,
+            "mean": 444.84
+          }
+        },
+        "failures": 0,
+        "misses_logged": 0
+      },
+      "receiver_log": {
+        "ms": {
+          "loaded_16384_check": {
+            "n": 1,
+            "median": 2591.27,
+            "p90": 2591.27,
+            "min": 2591.27,
+            "max": 2591.27,
+            "mean": 2591.27
+          },
+          "loaded_16384_fresh": {
+            "n": 23,
+            "median": 187.03,
+            "p90": 187.21,
+            "min": 182.05,
+            "max": 1572.69,
+            "mean": 252.76
+          },
+          "loaded_16384_warm": {
+            "n": 24,
+            "median": 187.27,
+            "p90": 187.44,
+            "min": 182.93,
+            "max": 2728.05,
+            "mean": 291.94
+          },
+          "loaded_8192_check": {
+            "n": 1,
+            "median": 97.64,
+            "p90": 97.64,
+            "min": 97.64,
+            "max": 97.64,
+            "mean": 97.64
+          },
+          "loaded_8192_fresh": {
+            "n": 23,
+            "median": 93.35,
+            "p90": 93.62,
+            "min": 90.91,
+            "max": 174.53,
+            "mean": 96.52
+          },
+          "loaded_8192_warm": {
+            "n": 24,
+            "median": 93.41,
+            "p90": 93.61,
+            "min": 91.22,
+            "max": 1003.34,
+            "mean": 130.66
+          }
+        },
+        "failures": 0,
+        "misses_logged": 10
+      }
+    },
+    "baseline": {
+      "source_log": {
+        "ms": {
+          "exported_16384_check": {
+            "n": 2,
+            "median": 2509.15,
+            "p90": 2605.03,
+            "min": 2389.31,
+            "max": 2629.0,
+            "mean": 2509.15
+          },
+          "exported_16384_fresh": {
+            "n": 23,
+            "median": 2495.24,
+            "p90": 2555.19,
+            "min": 2413.93,
+            "max": 2834.18,
+            "mean": 2508.73
+          },
+          "exported_16384_warm": {
+            "n": 1,
+            "median": 2901.48,
+            "p90": 2901.48,
+            "min": 2901.48,
+            "max": 2901.48,
+            "mean": 2901.48
+          },
+          "exported_8192_check": {
+            "n": 2,
+            "median": 866.99,
+            "p90": 1011.54,
+            "min": 686.3,
+            "max": 1047.68,
+            "mean": 866.99
+          },
+          "exported_8192_fresh": {
+            "n": 23,
+            "median": 776.57,
+            "p90": 862.51,
+            "min": 764.85,
+            "max": 956.12,
+            "mean": 809.2
+          },
+          "exported_8192_warm": {
+            "n": 1,
+            "median": 1142.64,
+            "p90": 1142.64,
+            "min": 1142.64,
+            "max": 1142.64,
+            "mean": 1142.64
+          }
+        },
+        "failures": 0,
+        "misses_logged": 0
+      },
+      "receiver_log": {
+        "ms": {
+          "loaded_16384_check": {
+            "n": 1,
+            "median": 2213.84,
+            "p90": 2213.84,
+            "min": 2213.84,
+            "max": 2213.84,
+            "mean": 2213.84
+          },
+          "loaded_16384_fresh": {
+            "n": 23,
+            "median": 1994.21,
+            "p90": 2552.33,
+            "min": 1467.99,
+            "max": 2758.04,
+            "mean": 1998.03
+          },
+          "loaded_16384_warm": {
+            "n": 24,
+            "median": 205.76,
+            "p90": 208.01,
+            "min": 201.56,
+            "max": 5689.93,
+            "mean": 434.32
+          },
+          "loaded_8192_check": {
+            "n": 1,
+            "median": 97.12,
+            "p90": 97.12,
+            "min": 97.12,
+            "max": 97.12,
+            "mean": 97.12
+          },
+          "loaded_8192_fresh": {
+            "n": 23,
+            "median": 96.02,
+            "p90": 98.07,
+            "min": 95.22,
+            "max": 583.28,
+            "mean": 120.49
+          },
+          "loaded_8192_warm": {
+            "n": 24,
+            "median": 103.38,
+            "p90": 104.13,
+            "min": 102.48,
+            "max": 2528.9,
+            "mean": 204.47
+          }
+        },
+        "failures": 0,
+        "misses_logged": 10
+      }
+    }
+  },
+  "job": "sova-cache-live-20261211-131810-7eaa",
+  "billing": {
+    "status": "Completed",
+    "secondary": "Completed",
+    "billable_seconds": 1679,
+    "training_seconds": 1858,
+    "failure": null
+  },
+  "s3_prefix": "s3://sagemaker-us-east-1-<account>/sova-cache-live/sova-cache-live-20261211-131810-7eaa/"
+}
