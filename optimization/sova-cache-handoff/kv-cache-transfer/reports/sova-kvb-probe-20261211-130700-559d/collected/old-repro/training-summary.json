@@ -1,0 +1,18 @@
+{
+  "status": "completed",
+  "requested_steps": 400,
+  "completed_steps": 400,
+  "best_step": 350,
+  "best_validation_loss": 0.4451701883226633,
+  "elapsed_seconds": 169.40765347800004,
+  "training_documents": 64,
+  "mapper_validation_documents": 16,
+  "base_models_frozen": true,
+  "parameter_count": 11125856,
+  "loss_scale": 1024.0,
+  "completed_updates": 400,
+  "overflow_attempts": 0,
+  "forward_backward_attempts": 400,
+  "best_mapper": "/opt/ml/model/old-repro/best",
+  "thesis_verified": false
+}
