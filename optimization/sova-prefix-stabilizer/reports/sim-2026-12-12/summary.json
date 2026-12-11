@@ -1,0 +1,217 @@
+{
+  "label": "Simulation on synthetic agent sessions. Not a measurement on real traffic.",
+  "seed": 20261212,
+  "package_version": "0.1.0",
+  "python": "3.14.7",
+  "tokenizer": null,
+  "sessions": {
+    "orchestrators": 6,
+    "helpers": 12,
+    "orchestrator_requests": [
+      48,
+      31,
+      39,
+      47,
+      24,
+      33
+    ],
+    "helper_requests": [
+      15,
+      14,
+      6,
+      14,
+      12,
+      6,
+      13,
+      12,
+      7,
+      10,
+      12,
+      12
+    ],
+    "requests": 355,
+    "pairs": 337
+  },
+  "providers": {
+    "openai": {
+      "before": {
+        "chars": {
+          "total": 4999159,
+          "pairwise": {
+            "reusable": 34426,
+            "of": 4896130,
+            "fraction": 0.007
+          },
+          "pooled": {
+            "reusable": 36183,
+            "of": 4999159,
+            "fraction": 0.0072
+          }
+        },
+        "divergence_causes": {
+          "timestamp": 337
+        }
+      },
+      "after_latest_user": {
+        "chars": {
+          "total": 5052573,
+          "pairwise": {
+            "reusable": 3177979,
+            "of": 4946841,
+            "fraction": 0.6424
+          },
+          "pooled": {
+            "reusable": 3256393,
+            "of": 5052573,
+            "fraction": 0.6445
+          }
+        },
+        "divergence_causes": {
+          "context_update": 337
+        }
+      },
+      "after_tail": {
+        "chars": {
+          "total": 5054989,
+          "pairwise": {
+            "reusable": 4554531,
+            "of": 4949257,
+            "fraction": 0.9202
+          },
+          "pooled": {
+            "reusable": 4632945,
+            "of": 5054989,
+            "fraction": 0.9165
+          }
+        },
+        "divergence_causes": {
+          "context_update": 337
+        }
+      },
+      "no_volatile_control": {
+        "chars": {
+          "total": 4844144,
+          "pairwise": {
+            "reusable": 4553955,
+            "of": 4748873,
+            "fraction": 0.959
+          },
+          "pooled": {
+            "reusable": 4632369,
+            "of": 4844144,
+            "fraction": 0.9563
+          }
+        },
+        "divergence_causes": {
+          "append": 337
+        }
+      },
+      "volatile_spans_in_system_and_tools": {
+        "before": {
+          "git_status": 2067,
+          "temp_path": 355,
+          "timestamp": 355,
+          "uuid": 355
+        },
+        "after": {}
+      },
+      "checks": {
+        "requests": 355,
+        "idempotent": 355,
+        "lost_text": 0,
+        "volatile_left_in_system": 0
+      }
+    },
+    "anthropic": {
+      "before": {
+        "chars": {
+          "total": 4906480,
+          "pairwise": {
+            "reusable": 474264,
+            "of": 4808701,
+            "fraction": 0.0986
+          },
+          "pooled": {
+            "reusable": 764402,
+            "of": 4906480,
+            "fraction": 0.1558
+          }
+        },
+        "divergence_causes": {
+          "tool_order": 163,
+          "timestamp": 112,
+          "json_key_order": 62
+        }
+      },
+      "after_latest_user": {
+        "chars": {
+          "total": 4959592,
+          "pairwise": {
+            "reusable": 4466588,
+            "of": 4859110,
+            "fraction": 0.9192
+          },
+          "pooled": {
+            "reusable": 4547729,
+            "of": 4959592,
+            "fraction": 0.917
+          }
+        },
+        "divergence_causes": {
+          "context_update": 337
+        }
+      },
+      "after_tail": {
+        "chars": {
+          "total": 4959592,
+          "pairwise": {
+            "reusable": 4466588,
+            "of": 4859110,
+            "fraction": 0.9192
+          },
+          "pooled": {
+            "reusable": 4547729,
+            "of": 4959592,
+            "fraction": 0.917
+          }
+        },
+        "divergence_causes": {
+          "context_update": 337
+        }
+      },
+      "no_volatile_control": {
+        "chars": {
+          "total": 4751465,
+          "pairwise": {
+            "reusable": 4466300,
+            "of": 4661444,
+            "fraction": 0.9581
+          },
+          "pooled": {
+            "reusable": 4548176,
+            "of": 4751465,
+            "fraction": 0.9572
+          }
+        },
+        "divergence_causes": {
+          "append": 337
+        }
+      },
+      "volatile_spans_in_system_and_tools": {
+        "before": {
+          "git_status": 2067,
+          "temp_path": 355,
+          "timestamp": 355,
+          "uuid": 355
+        },
+        "after": {}
+      },
+      "checks": {
+        "requests": 355,
+        "idempotent": 355,
+        "lost_text": 0,
+        "volatile_left_in_system": 0
+      }
+    }
+  }
+}

@@ -61,6 +61,16 @@ jobs:
       - run: python -m sova_cache_handoff.demo
       - run: python -m unittest discover -s tests -q
         working-directory: optimization/sova-cache-handoff/kv-cache-transfer
+  prefix-stabilizer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install ./optimization/sova-prefix-stabilizer
+      - run: python -m unittest discover -s tests -q
+        working-directory: optimization/sova-prefix-stabilizer
   video-harness:
     runs-on: ubuntu-latest
     defaults:

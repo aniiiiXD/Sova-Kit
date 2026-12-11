@@ -28,6 +28,8 @@ A change has to earn its place. It must repair a failure you observed and pass e
 
 **Use it when** workers using the same model start from a common block of context. **You get** native KV state that the engine can copy and reuse for a matching token prefix. [Cache Handoff guide](optimization/sova-cache-handoff/README.md)
 
+**Prefix Stabilizer** puts the stable parts of a chat request first and moves timestamps, git status and other changing lines to the end, so prefix caches can reuse more. [Prefix Stabilizer guide](optimization/sova-prefix-stabilizer/README.md)
+
 ## Try it
 
 These need Python 3.10 or later and no other packages. Run them from the kit root.

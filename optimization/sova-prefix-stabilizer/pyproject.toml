@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sova-prefix-stabilizer"
+version = "0.1.0"
+description = "Reorder agent chat requests so stable content forms a cacheable prefix"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+tokens = ["tiktoken>=0.7"]
+
+[tool.setuptools.packages.find]
+include = ["sova_prefix_stabilizer"]
