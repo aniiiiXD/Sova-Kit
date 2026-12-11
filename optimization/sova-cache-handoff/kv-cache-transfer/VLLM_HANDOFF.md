@@ -26,6 +26,18 @@ Requests go through `POST /v1/completions` with actual `prompt` token IDs. Set `
 
 The artifact binds scope, handoff ID, exact prefix token digest and count, checkpoint, tokenizer, and mapper revision. Each layer is stored in Safetensors with shape `[2, tokens, kv_heads, head_dim]`. The leading axis holds keys and values. The connector gathers and scatters those tensors using the server's own allocated block IDs. A native artifact has an empty mapper digest. The receiver's configured `mapper_sha256` selects the mapped namespace for cross-model requests.
 
+Artifacts use format `sova-kv-v2`. The header stores a digest of each layer's bytes (BLAKE3, which vLLM already depends on, or SHA-256 if BLAKE3 is missing). The scheduler checks only the header and the file size, so a miss costs no data read. Each layer is checked on a reader thread before it is copied to the GPU. A layer that does not match its digest stops the load. vLLM then recomputes the prefix (`kv_load_failure_policy: "recompute"`), and the response reports the miss.
+
+| `kv_transfer_params.sova.reason` | When |
+| --- | --- |
+| `no_artifact`, `expired` | No file for this exact key, or it is older than the TTL |
+| `format` | An older `sova-kv-v1` file, which has no checksums. Re-export it. |
+| `identity`, `incomplete` | Header for another key or geometry; a truncated or unreadable file |
+| `checksum` | Digests missing or malformed in the header, or layer bytes changed after export. The response also carries `"fallback": "recompute"`. |
+| `scope`, `prefix_length`, `invalid_id`, `unsupported_request` | The request itself cannot use a handoff |
+
+Checksums detect damaged or partially written files. They do not authenticate the writer: anyone who can write the cache directory can also write a matching digest, so the directory must still be private to the serving user.
+
 Use a private directory owned by the serving user. The files hold model state derived from the prompt. The default 15-minute TTL limits reuse eligibility. Disk cleanup is handled by the operator. For a local pilot, use loopback endpoints and a unique directory. For a gateway, derive the scope and handoff metadata from the authenticated request.
 
 ## Run the same-model control
