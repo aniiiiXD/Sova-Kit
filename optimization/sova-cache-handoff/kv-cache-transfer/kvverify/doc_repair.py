@@ -153,11 +153,12 @@ def _rotate(value, tables, inverse=False):
 
 
 def map_document(mapper, source_rows, source_model, target_model, *, start=NATIVE_PREFIX,
-                 native_rows=None):
+                 native_rows=None, only_layers=None):
     """Mapped target K/V for positions [start, P), prepended with native rows [0, start).
 
     Differentiable in the mapper parameters when grad mode is enabled. Source
-    rows are treated as constants. RoPE is removed at original source positions
+    rows are treated as constants. ``only_layers`` restricts work to those target
+    layers (other entries are None), for layer-wise gradient recomputation. RoPE is removed at original source positions
     and reapplied at the same target positions.
     """
     heads, dim, layers = mapper.manifest['target_geometry']
@@ -171,7 +172,11 @@ def map_document(mapper, source_rows, source_model, target_model, *, start=NATIV
     source_tables = _tables(source_model, start, count, device)
     target_tables = _tables(target_model, start, count, device)
     result, cached = [], {}
+    wanted = None if only_layers is None else set(only_layers)
     for layer, source_layer in enumerate(mapper.manifest['source_layers']):
+        if wanted is not None and layer not in wanted:
+            result.append(None)
+            continue
         if source_layer not in cached:
             cached.clear()
             k, v = source_rows[source_layer]
@@ -422,35 +427,63 @@ def distillation_loss(student_logits, teacher_logp, answer_weight=1.):
     return kl.mean()+answer_weight*kl[-1], float(kl[-1].detach())
 
 
-def train_step(runtime, mapper, optimizer, items, *, max_norm=1.):
+def accumulate_gradient(runtime, mapper, items):
+    """Add d(mean distillation loss)/d(mapper) to mapper .grad; return (loss, answer KLs).
+
+    Exact gradient in two stages so the mapping graph for a whole ~8K-token
+    document is never held at once (a one-shot backward ran out of 24 GB):
+    1) map without grad, treat the cache rows as leaves, run each question's
+       forward/backward separately and accumulate d(loss)/d(rows);
+    2) recompute the mapping one layer at a time with grad and push the
+       stored row gradients into the mapper parameters.
+    """
     prefix = items[0]['prefix']
     if any(i['prefix'] != prefix for i in items):
         raise ValueError('Questions in one step must share the exact document prefix')
+    for model in (runtime.source, runtime.target):  # base models stay frozen; no 1.7B grads
+        model.requires_grad_(False)
     with torch.inference_mode():
         source = legacy(forward(runtime.source, prefix).past_key_values)
     native, teachers = teacher_logprobs(runtime, prefix, [i['suffix'] for i in items])
     source = [(k.clone(), v.clone()) for k, v in source]
     native = [(k[:, :, :NATIVE_PREFIX].clone(), v[:, :, :NATIVE_PREFIX].clone()) for k, v in native]
     teachers = [t.clone() for t in teachers]
+    with torch.no_grad():
+        mapped = map_document(mapper, source, runtime.source, runtime.target,
+                              start=NATIVE_PREFIX, native_rows=native)
+    leaves = [tuple(t.detach().requires_grad_(True) for t in pair) for pair in mapped]
+    del mapped
+    total, answer_kls = 0., []
+    for item, teacher in zip(items, teachers):
+        out = forward(runtime.target, item['suffix'], make_cache(leaves), all_logits=True, grad=True)
+        loss, answer_kl = distillation_loss(out.logits[0], teacher)
+        if not torch.isfinite(loss):
+            raise ValueError('Nonfinite distillation loss')
+        (loss/len(items)).backward()
+        total += float(loss.detach())/len(items)
+        answer_kls.append(answer_kl)
+        del out, loss
+    for layer, pair in enumerate(leaves):
+        if pair[0].grad is None and pair[1].grad is None:
+            continue
+        rows = map_document(mapper, source, runtime.source, runtime.target, start=NATIVE_PREFIX,
+                            native_rows=native, only_layers=[layer])[layer]
+        grads = [t.grad if t.grad is not None else torch.zeros_like(t) for t in pair]
+        torch.autograd.backward(list(rows), grads)
+        del rows, grads
+    return total, answer_kls
+
+
+def train_step(runtime, mapper, optimizer, items, *, max_norm=1.):
     optimizer.zero_grad(set_to_none=True)
     mapper.train()
-    rows = map_document(mapper, source, runtime.source, runtime.target, start=NATIVE_PREFIX, native_rows=native)
-    losses, answer_kls = [], []
-    for item, teacher in zip(items, teachers):
-        out = forward(runtime.target, item['suffix'], make_cache(rows), all_logits=True, grad=True)
-        loss, answer_kl = distillation_loss(out.logits[0], teacher)
-        losses.append(loss)
-        answer_kls.append(answer_kl)
-    loss = torch.stack(losses).mean()
-    if not torch.isfinite(loss):
-        raise ValueError('Nonfinite distillation loss')
-    loss.backward()
+    loss, answer_kls = accumulate_gradient(runtime, mapper, items)
     norm = float(torch.nn.utils.clip_grad_norm_(mapper.parameters(), max_norm))
     if not math.isfinite(norm):
         raise ValueError('Nonfinite mapper gradient')
     optimizer.step()
     mapper.eval()
-    return {'loss': float(loss.detach()), 'answer_kl': statistics.fmean(answer_kls), 'grad_norm': norm}
+    return {'loss': loss, 'answer_kl': statistics.fmean(answer_kls), 'grad_norm': norm}
 
 
 def validation_teachers(runtime, items):

@@ -7,7 +7,10 @@ import tempfile
 import unittest
 
 from kvverify.data import Example
-from kvverify import doc_repair as D
+try:
+    from kvverify import doc_repair as D
+except ModuleNotFoundError:  # torch is optional for the offline suite
+    D = None
 
 
 def article(doc, questions, length=420, seed=0):
@@ -19,6 +22,7 @@ def article(doc, questions, length=420, seed=0):
             for q in range(questions)]
 
 
+@unittest.skipIf(D is None, 'torch is not installed')
 class PureHelperTests(unittest.TestCase):
     def test_article_split_is_document_disjoint_and_seeded(self):
         rows = [e for d in range(10) for e in article(f'doc-{d}', 3, seed=d)]
@@ -195,6 +199,39 @@ class TinyModelTests(unittest.TestCase):
         self.assertGreater(float((m.weight-before).abs().max()), 0)
         self.assertTrue(all(p.grad is None for p in r.target.parameters()))
         self.assertTrue(all(not p.requires_grad for p in r.source.parameters()))
+
+    def test_layerwise_gradient_equals_one_shot_gradient(self):
+        torch = self.torch
+        r = self.runtime
+        from kvverify.affine_cache import AffineCacheMapper
+        h, d, layers = r.target_geometry
+        m = AffineCacheMapper({'source_geometry': list(r.source_geometry), 'target_geometry': [h, d, layers],
+                               'source_layers': [0, 1, 1, 2], 'head_mixing': True})
+        g = torch.Generator().manual_seed(5)
+        with torch.no_grad():
+            m.weight.copy_(torch.eye(h*d).repeat(2, layers, 1, 1)*.7+torch.randn(m.weight.shape, generator=g)*.02)
+            m.bias.copy_(torch.randn(m.bias.shape, generator=g)*.01)
+        m.requires_grad_(True)
+        items = [D.prepare(r, e) for e in article('doc-g', 3, 700, 4)]
+        loss, _ = D.accumulate_gradient(r, m, items)
+        staged = [p.grad.detach().clone() for p in m.parameters()]
+        m.zero_grad(set_to_none=True)
+        # Reference: one graph over the whole mapping and every question.
+        prefix = items[0]['prefix']
+        with torch.inference_mode():
+            source = D.legacy(D.forward(r.source, prefix).past_key_values)
+        native, teachers = D.teacher_logprobs(r, prefix, [i['suffix'] for i in items])
+        source = [(k.clone(), v.clone()) for k, v in source]
+        native = [(k[:, :, :D.NATIVE_PREFIX].clone(), v[:, :, :D.NATIVE_PREFIX].clone()) for k, v in native]
+        rows = D.map_document(m, source, r.source, r.target, start=D.NATIVE_PREFIX, native_rows=native)
+        losses = [D.distillation_loss(D.forward(r.target, i['suffix'], D.make_cache(rows), all_logits=True,
+                                                grad=True).logits[0], t.clone())[0]
+                  for i, t in zip(items, teachers)]
+        reference = torch.stack(losses).mean()
+        reference.backward()
+        self.assertAlmostEqual(loss, float(reference), places=5)
+        for a, b in zip(staged, (p.grad for p in m.parameters())):
+            self.assertTrue(torch.allclose(a, b, rtol=1e-4, atol=1e-6), float((a-b).abs().max()))
 
     def test_repair_pipeline_end_to_end_tiny(self):
         import cloud.track_b_worker as W

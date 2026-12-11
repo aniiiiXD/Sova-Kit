@@ -6,6 +6,7 @@ export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
 export TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=4
 export PYTHONUNBUFFERED=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # Torch comes from the digest-pinned AWS 2.5.1 CUDA image. Never reinstall it.
 python3 -m pip install --disable-pip-version-check -q \
   'numpy==1.26.4' 'transformers==4.52.4' 'huggingface-hub==0.36.2' 'safetensors==0.8.0'
