@@ -6,6 +6,7 @@ summary.json and RESULTS.md that are committed.
 import argparse
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -123,25 +124,65 @@ def summarize(raw):
 
     transfers = {}
     for phase, result in phases.items():
-        for side in ("source_log", "receiver_log"):
-            log = result.get(side) or {}
-            groups = defaultdict(list)
+        sizes = result.get("artifact_bytes") or {}
+        for side in ("source_log", "receiver_log", "exporter_log"):
+            log = result.get(side)
+            if log is None:
+                continue
+            groups, hashes = defaultdict(list), defaultdict(list)
             for item in log.get("transfers", []):
                 kind = "warm" if item["handoff_id"].startswith("warm") else (
                     "fresh" if item["handoff_id"].startswith("fresh") else "check")
-                groups[f"{item['op']}_{item['tokens']}_{kind}"].append(item["ms"])
+                name = f"{item['op']}_{item['tokens']}_{kind}"
+                groups[name].append(item["ms"])
+                if item.get("hash_ms") is not None:
+                    hashes[name].append(item["hash_ms"])
+            rates = {}
+            for name, values in groups.items():
+                size = sizes.get(name.split("_")[1])
+                if size and values:
+                    rates[name] = round(size / (quantile(values, 0.5) / 1000) / 1e9, 2)
             transfers.setdefault(phase, {})[side] = {
                 "ms": {name: stats(values) for name, values in sorted(groups.items())},
+                "hash_thread_ms": {name: stats(values) for name, values in sorted(hashes.items())},
+                "median_gb_per_s": rates,
                 "failures": log.get("failures"), "misses_logged": log.get("misses_logged")}
+
+    # Headline per context: cold vs handoff, the prefix-cache comparison and total time.
+    headline = {}
+    for phase, lengths in speed.items():
+        for length, arms in lengths.items():
+            cold, handoff = arms.get("cold"), arms.get("handoff")
+            if not (cold and handoff and cold["ttft_ms"] and handoff["ttft_ms"]):
+                continue
+            apc_rows = by.get((phase, int(length), "apc"), [])
+            hits = [row["ttft_ms"] for row in apc_rows if (row.get("cached_tokens") or 0) >= int(length)]
+            c, h = cold["ttft_ms"]["median"], handoff["ttft_ms"]["median"]
+            ratio = (paired.get(phase, {}).get(length) or {}).get("cold_over_handoff_ttft")
+            headline.setdefault(phase, {})[length] = {
+                "cold_ttft_median_ms": c, "handoff_ttft_median_ms": h,
+                "ttft_saved_pct": round(100 * (c - h) / c, 1), "speedup_median_ratio": round(c / h, 2),
+                "speedup_paired_median": ratio and ratio["median"],
+                "apc_ttft_median_ms": arms.get("apc", {}).get("ttft_ms", {}).get("median") if arms.get("apc") else None,
+                "apc_hits": len(hits), "apc_requests": len(apc_rows),
+                "apc_hit_ttft_median_ms": round(quantile(hits, 0.5), 2) if hits else None,
+                "fresh_handoff_ttft_median_ms": (arms.get("handoff_fresh") or {}).get("ttft_ms", {}).get("median"),
+                "source_export_ttft_median_ms": (arms.get("source_export") or {}).get("ttft_ms", {}).get("median"),
+                "cold_total_median_ms": cold["total_ms"]["median"],
+                "handoff_total_median_ms": handoff["total_ms"]["median"],
+                "artifact_bytes": (phases.get(phase, {}).get("artifact_bytes") or {}).get(length)}
 
     checks = {phase: result.get("checks") for phase, result in phases.items()}
     meta = {phase: {k: result.get(k) for k in ("ok", "error", "source_startup_s", "receiver_startup_s",
-                                                "corpus_tokens")} for phase, result in phases.items()}
+                                                "exporter_startup_s", "corpus_tokens", "transfer", "eager",
+                                                "max_model_len", "prefix_tokens", "timed_reps", "notes",
+                                                "artifact_bytes", "microbench")}
+            for phase, result in phases.items()}
     environment = json.loads((attempt / "environment.json").read_text())
     return {"attempt": attempt.name, "environment": {k: environment.get(k) for k in
-                                                     ("nvidia_smi", "packages", "cpu_count", "cuda_compat",
-                                                      "instance", "config")},
-            "phases": meta, "speed": speed, "paired": paired, "output_identity": identity,
+                                                     ("nvidia_smi", "gpu_topology", "packages", "cpu_count",
+                                                      "cuda_compat", "instance", "config", "gpu_count")},
+            "phases": meta, "headline": headline, "speed": speed, "paired": paired, "output_identity": identity,
             "cold_across_restarts": cross, "fallback_checks": checks, "transfer_logs": transfers}
 
 
@@ -151,11 +192,54 @@ def markdown(job, summary, billing):
     lines += [f"- Instance: {env.get('instance')}; GPU: {env.get('nvidia_smi', '').splitlines()[-1]}",
               f"- Packages: {json.dumps(env.get('packages'))}",
               f"- Billing: {json.dumps(billing)}", ""]
+    for phase, item in summary["phases"].items():
+        lines.append(f"- Phase `{phase}`: ok={item.get('ok')} transfer={item.get('transfer')} "
+                     f"eager={item.get('eager')} max_model_len={item.get('max_model_len')} "
+                     f"contexts={item.get('prefix_tokens')} timed_reps={json.dumps(item.get('timed_reps'))}")
+        for note in item.get("notes") or []:
+            lines.append(f"  - note: {note[:300]}")
+        if item.get("error"):
+            lines.append(f"  - error: {item['error'][:300]}")
+    lines.append("")
+    for phase, lengths in summary.get("headline", {}).items():
+        lines += [f"## Headline `{phase}`", "", "| Context | Cold TTFT | Handoff TTFT | Saved | Speed-up "
+                  "(paired) | APC TTFT (hits/requests, hit-only median) | Fresh handoff | Source export | "
+                  "Cold total | Handoff total | Artifact |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for length, h in lengths.items():
+            size = h["artifact_bytes"]
+            lines.append(
+                f"| {length} | {h['cold_ttft_median_ms']} | {h['handoff_ttft_median_ms']} | {h['ttft_saved_pct']}% | "
+                f"{h['speedup_median_ratio']}x ({h['speedup_paired_median']}x) | {h['apc_ttft_median_ms']} "
+                f"({h['apc_hits']}/{h['apc_requests']}, {h['apc_hit_ttft_median_ms']}) | "
+                f"{h['fresh_handoff_ttft_median_ms']} | {h['source_export_ttft_median_ms']} | "
+                f"{h['cold_total_median_ms']} | {h['handoff_total_median_ms']} | "
+                f"{round(size / 1e9, 2) if size else None} GB |")
+        lines.append("")
+    for phase, item in summary["phases"].items():
+        bench = item.get("microbench") or {}
+        if bench and "error" not in bench:
+            lines += [f"## Transfer microbench `{phase}` (one idle GPU, warm page cache, median ms / GB/s)", "",
+                      "| Context | Bytes | pread | pread+checksum | H2D only | load verified | load unverified "
+                      "| checksum cost |", "|---|---|---|---|---|---|---|---|"]
+            for length, b in bench.items():
+                if "median_ms" not in b:
+                    lines.append(f"| {length} | error: {b.get('error')} |")
+                    continue
+                m, r = b["median_ms"], b["median_gb_per_s"]
+                cell = lambda k: f"{m[k]:.1f} / {r[k]:.1f}"  # noqa: E731
+                lines.append(f"| {length} | {b['bytes']} | {cell('pread')} | {cell('pread_hash')} | {cell('h2d')} | "
+                             f"{cell('load_verify')} | {cell('load_noverify')} | "
+                             f"{b['checksum_overhead_ms']:.1f} ms |")
+            lines.append("")
+        elif bench:
+            lines += [f"Microbench `{phase}` failed: {bench.get('error')}", ""]
     for phase, lengths in summary["speed"].items():
         lines += [f"## Phase `{phase}`", "", "| Prefix | Arm | n | TTFT median ms | TTFT p90 ms | Total median ms "
                   "| Total p90 ms | SOVA status |", "|---|---|---|---|---|---|---|---|"]
         for length, arms in lengths.items():
             for arm in ARMS:
+                if arm in arms and not arms[arm]["ttft_ms"]:
+                    continue
                 if arm in arms:
                     item = arms[arm]
                     lines.append(f"| {length} | {arm} | {item['ttft_ms']['n']} | {item['ttft_ms']['median']} | "
@@ -187,8 +271,11 @@ def markdown(job, summary, billing):
         for side, item in sides.items():
             for name, value in item["ms"].items():
                 if value:
+                    hashed = (item.get("hash_thread_ms") or {}).get(name)
+                    rate = (item.get("median_gb_per_s") or {}).get(name)
                     lines.append(f"- {phase} {side} {name}: median {value['median']} ms, p90 {value['p90']} ms "
-                                 f"(n={value['n']})")
+                                 f"(n={value['n']})" + (f", {rate} GB/s" if rate else "")
+                                 + (f", checksum thread time median {hashed['median']} ms" if hashed else ""))
             lines.append(f"- {phase} {side}: failures={item['failures']} misses_logged={item['misses_logged']}")
     return "\n".join(lines) + "\n"
 
@@ -201,8 +288,11 @@ def main():
     report = ROOT / "reports" / args.job
     raw = report / "raw"
     receipt = json.loads((report / "submission.json").read_text())
+    account_id = (os.environ.get("SOVA_AWS_ACCOUNT")
+                  or json.loads(aws("sts", "get-caller-identity"))["Account"])
     if not args.skip_download:
-        aws("s3", "sync", receipt["s3_prefix"] + "results/", str(raw), "--only-show-errors")
+        prefix = receipt["s3_prefix"].replace("<account>", account_id)
+        aws("s3", "sync", prefix + "results/", str(raw), "--only-show-errors")
     state = json.loads(aws("sagemaker", "describe-training-job", "--training-job-name", args.job))
     billing = {"status": state["TrainingJobStatus"], "secondary": state.get("SecondaryStatus"),
                "billable_seconds": state.get("BillableTimeInSeconds"),
@@ -210,8 +300,10 @@ def main():
                "failure": state.get("FailureReason")}
     summary = summarize(raw)
     summary.update(job=args.job, billing=billing, s3_prefix=receipt["s3_prefix"])
-    (report / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    (report / "RESULTS.md").write_text(markdown(args.job, summary, billing))
+    # Committed files never carry the account number.
+    redact = lambda text: text.replace(account_id, "<account>")  # noqa: E731
+    (report / "summary.json").write_text(redact(json.dumps(summary, indent=2)) + "\n")
+    (report / "RESULTS.md").write_text(redact(markdown(args.job, summary, billing)))
     print((report / "RESULTS.md").read_text())
 
 

@@ -1,19 +1,21 @@
-"""Live same-model Cache Handoff benchmark on one GPU (runs inside a SageMaker job).
+"""Live same-model Cache Handoff benchmark (runs inside a SageMaker job).
 
-Two vLLM 0.34.0 servers share the GPU and serve the same pinned checkpoint:
+vLLM 0.34.0 servers serve the same pinned checkpoint. With one GPU, S and R
+share it. With several GPUs each server has its own GPU, set by "gpus":
   S (port 8000): kv_producer, automatic prefix caching (APC) on.
   R (port 8001): kv_consumer, APC off, as the connector requires.
+  E (port 8002, optional): a second kv_producer with APC on that writes the
+    fresh artifacts, so S's prefix cache only ever holds the warm prefix.
 
 Arms per prefix length, one request at a time, arm order rotated per rep:
   cold          R, full prompt, nothing reused
   handoff       R loads the prefix S exported earlier (warm artifact)
   apc           S, vLLM's own prefix cache already holds the prefix
-  source_plain  S, a fresh prefix, no export (cost of the first worker)
-  source_export S, a fresh prefix, exported (first worker publishing)
+  source_plain  S, a fresh prefix, no export (optional unit)
+  source_export E (or S), a fresh prefix, exported (first worker publishing)
   handoff_fresh R loads the artifact source_export just wrote
 
-Each phase runs with one connector transfer mode, so the baseline copy path
-and the pinned path are measured with the same protocol on the same machine.
+Each phase runs with one connector transfer mode and one CUDA graph setting.
 """
 import json
 import os
@@ -101,6 +103,7 @@ def environment():
             versions[package] = None
     return {"nvidia_smi": run("nvidia-smi", "--query-gpu=name,driver_version,memory.total,pcie.link.gen.max,"
                                             "pcie.link.width.max", "--format=csv"),
+            "gpu_topology": run("nvidia-smi", "topo", "-m"),
             "cpu_count": os.cpu_count(), "meminfo": run("head", "-3", "/proc/meminfo"),
             "python": sys.version, "packages": versions,
             "cuda_compat": os.environ.get("VLLM_ENABLE_CUDA_COMPATIBILITY"),
@@ -121,35 +124,39 @@ def download_model():
     return tokenizer, identity, fingerprint
 
 
-def connector_config(role, identity, fingerprint, transfer):
+def connector_config(role, identity, fingerprint, transfer, max_prefix):
     return {"kv_connector": "SovaKVConnector", "kv_connector_module_path": "kvverify.vllm_connector",
             "kv_role": role, "kv_load_failure_policy": "recompute",
             "kv_connector_extra_config": {
                 "cache_directory": str(RUN / "kv"), "scope": SCOPE, "checkpoint": str(MODEL_DIR.resolve()),
                 "model_sha256": identity["sha256"], "tokenizer_sha256": fingerprint, "mapper_sha256": "",
-                "max_prefix_tokens": max(CONFIG["prefix_tokens"]), "transfer": transfer, "timing": True,
+                "max_prefix_tokens": max_prefix, "transfer": transfer, "timing": True,
                 "ttl_seconds": 7200}}
 
 
 class Server:
-    def __init__(self, name, port, apc, memory, kv_config, log_path):
+    def __init__(self, name, port, apc, memory, kv_config, log_path, *, gpu=None, eager=True,
+                 max_model_len=None):
         self.name, self.port, self.log_path = name, port, log_path
         command = [shutil.which("vllm") or "vllm", "serve", str(MODEL_DIR), "--served-model-name", "qwen",
                    "--host", "127.0.0.1", "--port", str(port), "--dtype", "bfloat16",
-                   "--block-size", str(BLOCK), "--attention-backend", "FLASH_ATTN", "--enforce-eager",
-                   "--no-async-scheduling", "--max-model-len", str(CONFIG["max_model_len"]),
+                   "--block-size", str(BLOCK), "--attention-backend", "FLASH_ATTN",
+                   *(["--enforce-eager"] if eager else []),
+                   "--no-async-scheduling", "--max-model-len", str(max_model_len or CONFIG["max_model_len"]),
                    "--max-num-batched-tokens", "2048", "--gpu-memory-utilization", str(memory),
                    "--enable-prompt-tokens-details", "--seed", "0",
                    "--enable-prefix-caching" if apc else "--no-enable-prefix-caching",
                    "--kv-transfer-config", json.dumps(kv_config)]
         environment = dict(os.environ, PYTHONPATH=str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+        if gpu is not None:
+            environment["CUDA_VISIBLE_DEVICES"] = str(gpu)
         self.command = command
         self._log = open(log_path, "w")
         self.process = subprocess.Popen(command, stdout=self._log, stderr=subprocess.STDOUT, env=environment,
                                         start_new_session=True)
         self.url = f"http://127.0.0.1:{port}"
 
-    def wait(self, timeout=900):
+    def wait(self, timeout=1200):
         started = time.time()
         while time.time() - started < timeout:
             if self.process.poll() is not None:
@@ -246,9 +253,13 @@ def first_divergence(left, right):
 
 
 class Bench:
-    def __init__(self, phase, tokenizer, identity, fingerprint, source, receiver):
+    def __init__(self, phase, tokenizer, identity, fingerprint, source, receiver, exporter=None,
+                 lengths=None, deadline=None):
         self.phase, self.tokenizer = phase, tokenizer
         self.source, self.receiver = source, receiver
+        self.exporter = exporter or source
+        self.lengths = lengths or CONFIG["prefix_tokens"]
+        self.deadline = deadline
         self.identity, self.fingerprint = identity, fingerprint
         self.store = CacheStore(RUN / "kv", ttl_seconds=7200)
         self.corpus = corpus_tokens(tokenizer)
@@ -265,13 +276,14 @@ class Bench:
         return row
 
     def run_arm(self, arm, length, rep, prefix, suffix, *, warmup, **kwargs):
-        server = self.source if arm in ("apc", "source_plain", "source_export") else self.receiver
+        server = (self.exporter if arm == "source_export" else
+                  self.source if arm in ("apc", "source_plain") else self.receiver)
         result = complete(server, prefix + suffix, **kwargs)
         return self.record(arm=arm, length=length, rep=rep, warmup=warmup, **result)
 
     def variant(self, length, index):
         # Distinct starts per (length, index), so no fresh prefix shares a first block with another.
-        offset = 1 + 97 * (index + 50 * CONFIG["prefix_tokens"].index(length))
+        offset = 1 + 97 * (index + 50 * self.lengths.index(length))
         if offset + length > len(self.corpus):
             raise ValueError("Corpus too short for fresh prefixes")
         return self.corpus[offset:offset + length]
@@ -324,26 +336,42 @@ class Bench:
         path = self.store.path(self.key(trunc_id, prefix))
         with open(path, "r+b") as stream:
             stream.truncate(path.stat().st_size - 4096)
-        case("truncated_artifact", prefix + suffix, "no_artifact", {**load, "id": trunc_id})
+        case("truncated_artifact", prefix + suffix, "incomplete", {**load, "id": trunc_id})
         path.unlink(missing_ok=True)
 
-        # Integrity gap: a valid header with altered tensor bytes is not detected.
-        corrupt_id = f"corrupt-{self.phase}-{length}"
-        complete(self.source, prefix + suffix, sova={"op": "export", "id": corrupt_id,
-                                                      "prefix_tokens": length}, max_tokens=1)
-        path = self.store.path(self.key(corrupt_id, prefix))
-        layout = self.store.layout(self.key(corrupt_id, prefix), self.geometry())
-        begin, nbytes = layout.spans[0]
-        with open(path, "r+b") as stream:
-            stream.seek(layout.data_start + begin)
-            stream.write(b"\0" * nbytes)
-        corrupt = complete(self.receiver, prefix + suffix, sova={**load, "id": corrupt_id})
-        cases.append({"case": "zeroed_layer0_artifact", "sova": corrupt["sova"],
-                      "loaded_silently": (corrupt["sova"] or {}).get("status") == "hit",
-                      "matches_cold": corrupt["token_ids"] == cold["token_ids"],
-                      "first_divergence": first_divergence(corrupt["token_ids"], cold["token_ids"]),
-                      "note": "documents the missing content checksum; not a pass/fail check"})
-        path.unlink(missing_ok=True)
+        # Valid headers with altered tensor bytes: refused by the per-layer checksum while
+        # loading; vLLM recomputes and the client sees an explicit miss.
+        geometry = self.geometry()
+        last = geometry.layers - 1
+        for name, layer, damage in (("zeroed_layer0_artifact", 0, "zero"),
+                                    (f"flipped_byte_layer{last}_artifact", last, "flip")):
+            corrupt_id = f"{damage}-{self.phase}-{length}"
+            complete(self.source, prefix + suffix, sova={"op": "export", "id": corrupt_id,
+                                                          "prefix_tokens": length}, max_tokens=1)
+            key = self.key(corrupt_id, prefix)
+            layout = self.store.layout(key, geometry)
+            begin, nbytes = layout.spans[layer]
+            with open(layout.path, "r+b") as stream:
+                if damage == "zero":
+                    stream.seek(layout.data_start + begin)
+                    stream.write(b"\0" * nbytes)
+                else:
+                    stream.seek(layout.data_start + begin + nbytes // 2)
+                    byte = stream.read(1)
+                    stream.seek(layout.data_start + begin + nbytes // 2)
+                    stream.write(bytes([byte[0] ^ 0x01]))
+            case(name, prefix + suffix, "checksum", {**load, "id": corrupt_id})
+            cases[-1]["fallback"] = (cases[-1]["sova"] or {}).get("fallback")
+            self.store.path(key).unlink(missing_ok=True)
+
+        if length == self.lengths[0]:
+            # An artifact in the old sova-kv-v1 format (no checksums) is refused before loading.
+            old_id = f"v1-{self.phase}-{length}"
+            complete(self.source, prefix + suffix, sova={"op": "export", "id": old_id,
+                                                          "prefix_tokens": length}, max_tokens=1)
+            rewrite_as_v1(self.store.path(self.key(old_id, prefix)))
+            case("old_v1_artifact", prefix + suffix, "format", {**load, "id": old_id})
+            self.store.path(self.key(old_id, prefix)).unlink(missing_ok=True)
         hit = complete(self.receiver, prefix + suffix, sova=load)
         cases.append({"case": "valid_hit", "sova": hit["sova"],
                       "loaded": (hit["sova"] or {}).get("status") == "hit",
@@ -353,10 +381,13 @@ class Bench:
         return cases
 
     def timing(self, length, prefix, warm_id):
-        units = ["cold", "handoff", "apc", "source_plain", "fresh_pair"]
+        units = CONFIG.get("units") or ["cold", "handoff", "apc", "source_plain", "fresh_pair"]
         warmups, reps = CONFIG["warmup_reps"], CONFIG["timed_reps"]
         load = {"op": "load", "id": warm_id, "prefix_tokens": length}
         for rep in range(warmups + reps):
+            if self.deadline is not None and time.time() > self.deadline:
+                log(f"{self.phase}: {length} timing stopped at rep {rep} (deadline)")
+                return rep - warmups
             warmup = rep < warmups
             suffix = suffix_tokens(self.tokenizer, rep)
             order = units[rep % len(units):] + units[:rep % len(units)]
@@ -383,72 +414,248 @@ class Bench:
                                 handoff_ttft_ms=row["ttft_ms"])
                     self.store.path(self.key(fresh_id, fresh)).unlink(missing_ok=True)
             status(phase=self.phase, stage="timing", length=length, rep=rep)
+        return reps
 
 
 def transfer_logs(path):
-    pattern = re.compile(r"SOVA (loaded|exported) (\d+) \S+ KV tokens transfer=(\S+) ms=([\d.]+) handoff_id=(\S+)")
+    pattern = re.compile(r"SOVA (loaded|exported) (\d+) \S+ KV tokens transfer=(\S+) ms=([\d.]+)"
+                         r"(?: hash_ms=([\d.]+))? handoff_id=(\S+)")
     rows, failures, misses = [], 0, 0
     for line in Path(path).read_text(errors="replace").splitlines():
         if match := pattern.search(line):
             rows.append({"op": match[1], "tokens": int(match[2]), "transfer": match[3],
-                         "ms": float(match[4]), "handoff_id": match[5]})
+                         "ms": float(match[4]), "hash_ms": float(match[5]) if match[5] else None,
+                         "handoff_id": match[6]})
         failures += "SOVA cache load failed" in line or "SOVA cache export failed" in line
         misses += "SOVA load miss" in line
     return {"transfers": rows, "failures": failures, "misses_logged": misses}
 
 
-def wait_for_free_gpu(timeout=120):
+def rewrite_as_v1(path):
+    """Rewrite an artifact's header in the old sova-kv-v1 form (no checksums)."""
+    import struct
+
+    data = Path(path).read_bytes()
+    (length,) = struct.unpack("<Q", data[:8])
+    header = json.loads(data[8:8 + length])
+    metadata = header["__metadata__"]
+    metadata["format"] = "sova-kv-v1"
+    metadata.pop("checksum", None)
+    metadata.pop("checksums", None)
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    encoded += b" " * (-(8 + len(encoded)) % 8)
+    Path(path).write_bytes(struct.pack("<Q", len(encoded)) + encoded + data[8 + length:])
+
+
+def gpu_count():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=30).stdout.split()
+        return len(out)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+
+
+def wait_for_free_gpu(gpus=None, timeout=120):
     started = time.time()
     while time.time() - started < timeout:
         try:
             used = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
                                   capture_output=True, text=True, timeout=30).stdout.split()
-            if used and int(used[0]) < 1024:
+            values = [int(value) for value in used]
+            if gpus is not None:
+                values = [values[i] for i in gpus if i < len(values)]
+            if all(value < 1024 for value in values):
                 return
         except (OSError, ValueError, subprocess.SubprocessError):
             return
         time.sleep(3)
 
 
-def run_phase(transfer, tokenizer, identity, fingerprint):
-    phase = transfer
+def microbench(bench, device_index, reps=8):
+    """Transfer-level costs on one idle GPU, using the warm artifacts left by the phase.
+
+    For each context: pread into pinned memory only, pread plus checksum,
+    pinned host-to-device copy only, and the full pinned load with and
+    without checksum verification. Page cache is warm (the files were just
+    written), as in the timed arms.
+    """
+    from contextlib import nullcontext
+
+    import torch
+
+    from kvverify.vllm_handoff import PinnedTransfer, _full_pread, layer_digest
+
+    geometry = bench.geometry()
+    device = torch.device("cuda", device_index) if device_index is not None else torch.device("cpu")
+    cuda = device.type == "cuda"
+    sync = torch.cuda.synchronize if cuda else (lambda: None)
+    results = {}
+    for length in bench.lengths:
+        key = bench.key(f"warm-{bench.phase}-{length}", bench.corpus[:length])
+        try:
+            layout = bench.store.layout(key, geometry)
+        except Exception as error:  # noqa: BLE001
+            results[str(length)] = {"error": f"{type(error).__name__}: {error}"}
+            continue
+        total = sum(nbytes for _, nbytes in layout.spans)
+        slot = max(nbytes for _, nbytes in layout.spans)
+        blocks = length // BLOCK
+        layers = [torch.zeros((blocks, geometry.heads, BLOCK, 2 * geometry.head_dim), dtype=torch.bfloat16,
+                              device=device) for _ in range(geometry.layers)]
+        block_ids = list(range(blocks))
+        pinned = PinnedTransfer(slot, device)
+        host = torch.empty(slot, dtype=torch.uint8, pin_memory=cuda)
+        gpu = torch.empty(slot, dtype=torch.uint8, device=device)
+        rows = {name: [] for name in ("pread", "pread_hash", "h2d", "load_verify", "load_noverify")}
+        fd = os.open(layout.path, os.O_RDONLY)
+        try:
+            with torch.cuda.device(device) if cuda else nullcontext():
+                for rep in range(reps + 1):
+                    started = time.perf_counter()
+                    for begin, nbytes in layout.spans:
+                        _full_pread(fd, memoryview(host.numpy())[:nbytes], layout.data_start + begin)
+                    pread = time.perf_counter() - started
+                    started = time.perf_counter()
+                    for index, (begin, nbytes) in enumerate(layout.spans):
+                        view = memoryview(host.numpy())[:nbytes]
+                        _full_pread(fd, view, layout.data_start + begin)
+                        if layer_digest(layout.checksum, view) != layout.digests[index]:
+                            raise RuntimeError("Warm artifact failed its checksum in the microbench")
+                    pread_hash = time.perf_counter() - started
+                    sync()
+                    started = time.perf_counter()
+                    for _ in layout.spans:
+                        gpu.copy_(host, non_blocking=True)
+                    sync()
+                    h2d = time.perf_counter() - started
+                    timings = {}
+                    for verify in ((True, False) if rep % 2 == 0 else (False, True)):
+                        sync()
+                        started = time.perf_counter()
+                        pinned.load(layout, layers, block_ids, geometry, length, verify=verify)
+                        sync()
+                        timings[verify] = time.perf_counter() - started
+                    if rep == 0:
+                        continue  # warmup
+                    rows["pread"].append(pread * 1000)
+                    rows["pread_hash"].append(pread_hash * 1000)
+                    rows["h2d"].append(h2d * 1000)
+                    rows["load_verify"].append(timings[True] * 1000)
+                    rows["load_noverify"].append(timings[False] * 1000)
+        finally:
+            os.close(fd)
+            pinned.close()
+        medians = {name: sorted(values)[len(values) // 2] for name, values in rows.items()}
+        results[str(length)] = {
+            "bytes": total, "file_bytes": layout.path.stat().st_size, "checksum": layout.checksum,
+            "reps": reps, "ms": rows, "median_ms": medians,
+            "median_gb_per_s": {name: total / (value / 1000) / 1e9 for name, value in medians.items()},
+            "checksum_overhead_ms": medians["load_verify"] - medians["load_noverify"]}
+        del layers, gpu, host
+        if cuda:
+            torch.cuda.empty_cache()
+        log(f"microbench {length}: {results[str(length)]['median_ms']}")
+    return results
+
+
+def start_servers(phase, identity, fingerprint, transfer, eager, lengths, max_model_len):
+    gpus = CONFIG.get("gpus") or {}
+    roles = [("source", 8000, True, CONFIG["source_memory"], "kv_producer")]
+    roles.append(("receiver", 8001, False, CONFIG["receiver_memory"], "kv_consumer"))
+    if "exporter" in gpus:
+        roles.append(("exporter", 8002, True, CONFIG["source_memory"], "kv_producer"))
+    servers, startups = {}, {}
+    try:
+        if gpus:
+            # One GPU each: start all at once.
+            for name, port, apc, memory, role in roles:
+                servers[name] = Server(name, port, apc, memory,
+                                       connector_config(role, identity, fingerprint, transfer, max(lengths)),
+                                       OUT / f"{name}-{phase}.log", gpu=gpus[name], eager=eager,
+                                       max_model_len=max_model_len)
+            for name in servers:
+                startups[f"{name}_startup_s"] = servers[name].wait()
+        else:
+            # A shared GPU: start one after another so memory profiling sees the first server.
+            for name, port, apc, memory, role in roles:
+                servers[name] = Server(name, port, apc, memory,
+                                       connector_config(role, identity, fingerprint, transfer, max(lengths)),
+                                       OUT / f"{name}-{phase}.log", eager=eager, max_model_len=max_model_len)
+                startups[f"{name}_startup_s"] = servers[name].wait()
+    except BaseException:
+        for server in servers.values():
+            server.stop()
+        raise
+    return servers, startups
+
+
+def run_phase(spec, tokenizer, identity, fingerprint, deadline):
+    phase, transfer, eager = spec["name"], spec["transfer"], spec.get("eager", True)
     status(phase=phase, stage="starting servers")
-    wait_for_free_gpu()
+    gpus = CONFIG.get("gpus") or {}
+    wait_for_free_gpu(sorted(set(gpus.values())) or None)
     shutil.rmtree(RUN / "kv", ignore_errors=True)
     (RUN / "kv").mkdir(mode=0o700, parents=True)
-    source = Server("source", 8000, True, CONFIG["source_memory"],
-                    connector_config("kv_producer", identity, fingerprint, transfer), OUT / f"source-{phase}.log")
-    receiver = None
-    result = {"phase": phase}
+    result = {"phase": phase, "transfer": transfer, "eager": eager, "notes": []}
+    servers = {}
+    lengths = list(spec.get("prefix_tokens") or CONFIG["prefix_tokens"])
     try:
-        result["source_startup_s"] = source.wait()
-        receiver = Server("receiver", 8001, False, CONFIG["receiver_memory"],
-                          connector_config("kv_consumer", identity, fingerprint, transfer),
-                          OUT / f"receiver-{phase}.log")
-        result["receiver_startup_s"] = receiver.wait()
-        log(f"{phase}: servers ready")
-        bench = Bench(phase, tokenizer, identity, fingerprint, source, receiver)
+        attempts = spec.get("max_model_len") or CONFIG.get("max_model_lens") or [CONFIG["max_model_len"]]
+        for attempt, max_model_len in enumerate(attempts):
+            fits = [length for length in lengths if length + 512 <= max_model_len]
+            try:
+                servers, startups = start_servers(phase, identity, fingerprint, transfer, eager, fits,
+                                                  max_model_len)
+            except RuntimeError as error:
+                note = f"max_model_len {max_model_len} failed to start: {str(error)[-1500:]}"
+                result["notes"].append(note)
+                log(note[:400])
+                if attempt + 1 == len(attempts):
+                    raise
+                wait_for_free_gpu(sorted(set(gpus.values())) or None)
+                continue
+            dropped = sorted(set(lengths) - set(fits))
+            if dropped:
+                result["notes"].append(f"contexts {dropped} dropped: max_model_len {max_model_len}")
+            lengths = fits
+            result.update(startups, max_model_len=max_model_len, prefix_tokens=lengths)
+            break
+        log(f"{phase}: servers ready ({lengths}, max_model_len {result['max_model_len']})")
+        bench = Bench(phase, tokenizer, identity, fingerprint, servers["source"], servers["receiver"],
+                      servers.get("exporter"), lengths=lengths, deadline=deadline)
         result["corpus_tokens"] = len(bench.corpus)
-        result["checks"] = {}
-        for length in CONFIG["prefix_tokens"]:
+        result["checks"], result["timed_reps"], result["artifact_bytes"] = {}, {}, {}
+        for length in lengths:
+            if time.time() > deadline:
+                result["notes"].append(f"{length} skipped: deadline")
+                continue
             prefix = bench.corpus[:length]
             warm_id, primed = bench.prime(length, prefix)
+            result["artifact_bytes"][str(length)] = bench.store.path(bench.key(warm_id, prefix)).stat().st_size
             status(phase=phase, stage="correctness", length=length)
             if CONFIG["fallback_checks"]:
                 result["checks"][str(length)] = bench.correctness(length, prefix, warm_id)
             log(f"{phase}: {length} checks done")
-            bench.timing(length, prefix, warm_id)
+            result["timed_reps"][str(length)] = bench.timing(length, prefix, warm_id)
             log(f"{phase}: {length} timing done")
+        if CONFIG.get("microbench_gpu") is not None:
+            status(phase=phase, stage="microbench")
+            try:
+                result["microbench"] = microbench(bench, CONFIG["microbench_gpu"])
+            except Exception as error:  # noqa: BLE001
+                result["microbench"] = {"error": f"{type(error).__name__}: {error}"}
+                log(f"microbench failed: {error}")
         result["ok"] = True
     except Exception as error:  # noqa: BLE001
         result.update(ok=False, error=f"{type(error).__name__}: {error}")
         log(f"{phase} failed: {error}")
     finally:
-        for server in (receiver, source):
-            if server is not None:
-                server.stop()
-        result["source_log"] = transfer_logs(OUT / f"source-{phase}.log")
-        result["receiver_log"] = transfer_logs(OUT / f"receiver-{phase}.log")
+        for server in servers.values():
+            server.stop()
+        for name in ("source", "receiver", "exporter"):
+            if (OUT / f"{name}-{phase}.log").exists():
+                result[f"{name}_log"] = transfer_logs(OUT / f"{name}-{phase}.log")
         write_json(OUT / f"phase-{phase}.json", result)
     return result
 
@@ -456,18 +663,21 @@ def run_phase(transfer, tokenizer, identity, fingerprint):
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     started = time.time()
+    deadline = started + CONFIG.get("work_deadline_seconds", 10 ** 9)
     status(stage="environment")
-    write_json(OUT / "environment.json", environment())
+    write_json(OUT / "environment.json", {**environment(), "gpu_count": gpu_count()})
     log("downloading model")
     tokenizer, identity, fingerprint = download_model()
+    log(f"model ready after {time.time() - started:.0f}s")
     write_json(OUT / "checkpoint.json", {"identity": identity, "tokenizer_sha256": fingerprint})
+    specs = CONFIG.get("phases") or [{"name": t, "transfer": t} for t in CONFIG["transfers"]]
     phases = []
-    for transfer in CONFIG["transfers"]:
+    for spec in specs:
         if time.time() - started > CONFIG["phase_deadline_seconds"]:
-            log(f"skipping {transfer}: past the phase deadline")
-            phases.append({"phase": transfer, "skipped": "deadline"})
+            log(f"skipping {spec['name']}: past the phase deadline")
+            phases.append({"phase": spec["name"], "skipped": "deadline"})
             continue
-        phases.append(run_phase(transfer, tokenizer, identity, fingerprint))
+        phases.append(run_phase(spec, tokenizer, identity, fingerprint, deadline))
     write_json(OUT / "done.json", {"elapsed_s": time.time() - started,
                                    "phases": [{k: p.get(k) for k in ("phase", "ok", "error", "skipped")}
                                               for p in phases]})

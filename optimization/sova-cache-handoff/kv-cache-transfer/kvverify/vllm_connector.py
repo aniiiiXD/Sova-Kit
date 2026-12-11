@@ -13,10 +13,19 @@ from safetensors import SafetensorError
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
+    KVConnectorWorkerMetadata,
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-from .vllm_handoff import CacheGeometry, CacheKey, CacheStore, PinnedTransfer, read_pages, write_pages
+from .vllm_handoff import (
+    ArtifactRefused,
+    CacheGeometry,
+    CacheKey,
+    CacheStore,
+    PinnedTransfer,
+    read_pages,
+    write_pages,
+)
 
 
 logger = logging.getLogger("vllm.sova_cache_handoff")
@@ -42,6 +51,21 @@ class _LayeredLoad:
 class BlockTransfer:
     key: CacheKey
     blocks: tuple[int, ...]
+    request_id: str = ""
+
+
+def _failure_reason(error):
+    return error.reason if isinstance(error, ArtifactRefused) else "load_error"
+
+
+@dataclass
+class SovaWorkerMetadata(KVConnectorWorkerMetadata):
+    """Load failures seen by the worker this step, keyed by request ID."""
+
+    failures: dict = field(default_factory=dict)
+
+    def aggregate(self, other):
+        return SovaWorkerMetadata({**self.failures, **other.failures})
 
 
 @dataclass
@@ -128,6 +152,7 @@ class SovaKVConnector(KVConnectorBase_V1):
         self._exports = {}
         self._attempted = set()
         self._invalid_blocks = set()
+        self._failures = {}
         self._cache_layers = {}
 
     @classmethod
@@ -194,8 +219,9 @@ class SovaKVConnector(KVConnectorBase_V1):
         if key is None:
             self._record_miss(request, reason)
             return 0, False
-        if not self._store.available(key, self._geometry):
-            self._record_miss(request, "no_artifact")
+        refusal = self._store.check(key, self._geometry)
+        if refusal is not None:
+            self._record_miss(request, refusal)
             return 0, False
         self._outcomes[request.request_id] = {"op": "load", "status": "hit", "tokens": key.tokens}
         return key.tokens, False
@@ -206,7 +232,8 @@ class SovaKVConnector(KVConnectorBase_V1):
             key = self._key(request, "load")
             if key is None or key.tokens != num_external_tokens:
                 raise ValueError("vLLM allocated a different external prefix length")
-            self._loads[request_id] = BlockTransfer(key, self._prefix_blocks(blocks.get_block_ids(), key))
+            self._loads[request_id] = BlockTransfer(key, self._prefix_blocks(blocks.get_block_ids(), key),
+                                                    request_id)
             self._attempted.add(request_id)
         elif self._can_export and self._requested_op(request) == "export":
             key, reason = self._key_or_reason(request, "export")
@@ -241,6 +268,25 @@ class SovaKVConnector(KVConnectorBase_V1):
                     self._exports.pop(request_id)
                     self._outcomes[request_id]["status"] = "scheduled"
         return meta
+
+    def update_connector_output(self, connector_output):
+        """Turn a worker-side load failure into an explicit miss for the client."""
+        meta = connector_output.kv_connector_worker_meta
+        for request_id, reason in (meta.failures.items() if isinstance(meta, SovaWorkerMetadata) else ()):
+            outcome = self._outcomes.get(request_id)
+            if outcome is not None and outcome.get("op") == "load":
+                self._outcomes[request_id] = {"op": "load", "status": "miss", "reason": reason,
+                                              "fallback": "recompute"}
+                logger.info("SOVA load miss reason=%s request_id=%s fallback=recompute", reason, request_id)
+
+    def build_connector_worker_meta(self):
+        failures, self._failures = self._failures, {}
+        return SovaWorkerMetadata(failures) if failures else None
+
+    @classmethod
+    def requires_piecewise_for_cudagraph(cls, extra_config):
+        # Layered loads wait per layer inside the forward; that must run outside a captured graph.
+        return extra_config.get("transfer", "layered") == "layered"
 
     def request_finished(self, request, block_ids):
         """Return the SOVA outcome in the response's kv_transfer_params."""
@@ -286,21 +332,29 @@ class SovaKVConnector(KVConnectorBase_V1):
         for transfer in loads:
             started = perf_counter()
             try:
+                hash_ms = 0.0
                 if self._pinned is not None:
                     layout = self._store.layout(transfer.key, self._geometry)
                     self._pinned.load(layout, self._layer_list(), transfer.blocks, self._geometry,
                                       transfer.key.tokens)
+                    hash_ms = self._pinned.last_hash_seconds * 1_000
                 else:
                     rows = self._store.read(transfer.key, self._geometry)
                     for name, row in zip(self._layers, rows):
                         write_pages(self._cache_layers[name], transfer.blocks, row)
-                logger.info("SOVA loaded %d external KV tokens transfer=%s ms=%.2f handoff_id=%s",
-                            transfer.key.tokens, self._transfer_mode, self._elapsed_ms(started),
+                logger.info("SOVA loaded %d external KV tokens transfer=%s ms=%.2f hash_ms=%.2f handoff_id=%s",
+                            transfer.key.tokens, self._transfer_mode, self._elapsed_ms(started), hash_ms,
                             transfer.key.handoff_id)
             except _ARTIFACT_ERRORS as error:
-                self._invalid_blocks.update(transfer.blocks)
-                logger.warning("SOVA cache load failed (%s); vLLM will recompute handoff_id=%s",
-                               type(error).__name__, transfer.key.handoff_id)
+                self._load_failed(transfer, error)
+
+    def _load_failed(self, transfer, error):
+        reason = _failure_reason(error)
+        self._invalid_blocks.update(transfer.blocks)
+        if transfer.request_id:
+            self._failures[transfer.request_id] = reason
+        logger.warning("SOVA cache load failed reason=%s (%s); vLLM will recompute handoff_id=%s",
+                       reason, type(error).__name__, transfer.key.handoff_id)
 
     def _start_layered(self, loads):
         """Load in a background thread on a side stream; the forward waits per layer."""
@@ -335,14 +389,12 @@ class SovaKVConnector(KVConnectorBase_V1):
                                               transfer.key.tokens, after_layer=finished_layer)
                         if self._timing and cuda:
                             self._side_stream.synchronize()
-                        logger.info("SOVA loaded %d external KV tokens transfer=layered ms=%.2f handoff_id=%s",
-                                    transfer.key.tokens, (perf_counter() - started) * 1_000,
-                                    transfer.key.handoff_id)
+                        logger.info("SOVA loaded %d external KV tokens transfer=layered ms=%.2f hash_ms=%.2f "
+                                    "handoff_id=%s", transfer.key.tokens, (perf_counter() - started) * 1_000,
+                                    self._pinned.last_hash_seconds * 1_000, transfer.key.handoff_id)
                     except _ARTIFACT_ERRORS as error:
                         state.failed = True
-                        self._invalid_blocks.update(transfer.blocks)
-                        logger.warning("SOVA cache load failed (%s); vLLM will recompute handoff_id=%s",
-                                       type(error).__name__, transfer.key.handoff_id)
+                        self._load_failed(transfer, error)
             finally:
                 for flag in state.ready:
                     flag.set()
@@ -372,6 +424,8 @@ class SovaKVConnector(KVConnectorBase_V1):
             logger.warning("SOVA layer %s did not load in time; vLLM will recompute", layer_name)
             for transfer in self._get_connector_metadata().loads:
                 self._invalid_blocks.update(transfer.blocks)
+                if transfer.request_id:
+                    self._failures[transfer.request_id] = "timeout"
             return
         event = state.events[index]
         if event is not None and not state.failed:
@@ -391,17 +445,18 @@ class SovaKVConnector(KVConnectorBase_V1):
                 if self._pinned is not None:
                     writer = self._store.create_writer(transfer.key, self._geometry)
                     try:
-                        self._pinned.export(writer, self._layer_list(), transfer.blocks)
+                        digests = self._pinned.export(writer, self._layer_list(), transfer.blocks)
                     except BaseException:
                         writer.abort()
                         raise
-                    writer.commit()
+                    writer.commit(digests)
                 else:
                     rows = tuple(read_pages(self._cache_layers[name], transfer.blocks).cpu()
                                  for name in self._layers)
                     self._store.put(transfer.key, self._geometry, rows)
-                logger.info("SOVA exported %d native KV tokens transfer=%s ms=%.2f handoff_id=%s",
+                logger.info("SOVA exported %d native KV tokens transfer=%s ms=%.2f hash_ms=%.2f handoff_id=%s",
                             transfer.key.tokens, self._transfer_mode, self._elapsed_ms(started),
+                            self._pinned.last_hash_seconds * 1_000 if self._pinned is not None else 0.0,
                             transfer.key.handoff_id)
                 if self._max_cache_bytes is not None:
                     self._store.prune(self._max_cache_bytes)
