@@ -213,7 +213,7 @@ def main():
     banner(display, body, 'SwitchIt/docs/banner.svg', 'SwitchIt', 'Follow an agent run from the request to its outcome.', trajectory_mark)
     banner(display, body, 'SwitchUp/docs/banner.svg', 'SwitchUp', 'Replay a change on the same cases before it ships.', gate_mark)
     banner(display, body, 'video-harness/docs/banner.svg', 'Video Harness', 'Editable product films, built with your agent.', frames_mark)
-    banner(display, body, 'sova-cache-handoff/docs/banner.svg', 'Cache Handoff', 'Reuse the context your workers share.', tokens_mark)
+    banner(display, body, 'optimization/sova-cache-handoff/docs/banner.svg', 'Cache Handoff', 'Reuse the context your workers share.', tokens_mark)
 
 
 if __name__ == '__main__':

@@ -24,9 +24,9 @@ A change has to earn its place. It must repair a failure you observed and pass e
 
 **Use it when** you need to show a real workflow for a launch, onboarding, or a design review. **You get** an editable film project, a local preview, and an MP4 export. [Video Harness guide](video-harness/README.md)
 
-<a href="sova-cache-handoff/README.md"><img src="sova-cache-handoff/docs/banner.svg" alt="Cache Handoff. Reuse the context your workers share." width="100%"></a>
+<a href="optimization/sova-cache-handoff/README.md"><img src="optimization/sova-cache-handoff/docs/banner.svg" alt="Cache Handoff. Reuse the context your workers share." width="100%"></a>
 
-**Use it when** workers using the same model start from a common block of context. **You get** native KV state that the engine can copy and reuse for a matching token prefix. [Cache Handoff guide](sova-cache-handoff/README.md)
+**Use it when** workers using the same model start from a common block of context. **You get** native KV state that the engine can copy and reuse for a matching token prefix. [Cache Handoff guide](optimization/sova-cache-handoff/README.md)
 
 ## Try it
 
@@ -48,7 +48,7 @@ print(result["report"]["html"])
 [API reference](SwitchIt/docs/api-reference.md) · [From the old commands](SwitchIt/docs/api-migration.md)
 
 ```sh
-python -m pip install ./sova-cache-handoff
+python -m pip install ./optimization/sova-cache-handoff
 python -m sova_cache_handoff.demo
 ```
 

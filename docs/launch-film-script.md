@@ -19,4 +19,4 @@
 - The order is an illustrative support case with the same starting state in both replays. [Project example](../README.md) · [Paired replay](../SwitchUp/docs/improvement-paths.svg)
 - The trace sequence connects actions to their outcomes. [SwitchIt](../SwitchIt/README.md)
 - The adapter example is a prepared pilot. [Training setup](../SwitchUp/LoRA-Route/README.md)
-- The provider switch uses fixed workflow checks. KV counts come from a synthetic same-model fixture. [Migration and replay](../SwitchIt/README.md#migration-and-replay) · [Shared prefix](../sova-cache-handoff/docs/shared-prefix.svg)
+- The provider switch uses fixed workflow checks. KV counts come from a synthetic same-model fixture. [Migration and replay](../SwitchIt/README.md#migration-and-replay) · [Shared prefix](../optimization/sova-cache-handoff/docs/shared-prefix.svg)

@@ -13,7 +13,7 @@ Cache Handoff is Sova-Kit's module for reusing shared model context. Workers usi
 This developer preview runs inside one Python process and needs a model engine that accepts KV state. The offline demo works with Python 3.10+ and uses synthetic state. Run these commands from the Sova-Kit root.
 
 ```sh
-python -m pip install ./sova-cache-handoff
+python -m pip install ./optimization/sova-cache-handoff
 python -m sova_cache_handoff.demo
 ```
 

@@ -185,4 +185,4 @@ runnable with their own flags:
 - `SwitchIt/npm` (`switchit-skill`) and `scripts/install-skill.sh`: they install the agent skill file; they
   are not a command line to the kit.
 
-Separate tools with their own command lines, untouched: `video-harness/` and `sova-cache-handoff/`.
+Separate tools with their own command lines, untouched: `video-harness/` and `optimization/sova-cache-handoff/`.

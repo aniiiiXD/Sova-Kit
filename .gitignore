@@ -25,17 +25,17 @@ venv/
 
 # Local design previews and cache-transfer run data
 /SwitchIt/design-lab/workspace/
-/sova-cache-handoff/kv-cache-transfer/datasets/
-/sova-cache-handoff/kv-cache-transfer/prepared-source-manifest.json
-/sova-cache-handoff/kv-cache-transfer/source-audit.json
-/sova-cache-handoff/kv-cache-transfer/research/autonomous-loop/STATE*.md
-/sova-cache-handoff/kv-cache-transfer/research/autonomous-loop/ledger.json
-/sova-cache-handoff/kv-cache-transfer/research/thesis-v1/artifact-metadata/
-/sova-cache-handoff/kv-cache-transfer/research/thesis-v1/council-report-*.html
-/sova-cache-handoff/kv-cache-transfer/research/thesis-v1/council-transcript-*.md
-/sova-cache-handoff/kv-cache-transfer/research/*-preflight.json
-/sova-cache-handoff/kv-cache-transfer/research/failure-analysis-v2-data.json
-/sova-cache-handoff/kv-cache-transfer/research/quality-continuation-missing.json
+/optimization/sova-cache-handoff/kv-cache-transfer/datasets/
+/optimization/sova-cache-handoff/kv-cache-transfer/prepared-source-manifest.json
+/optimization/sova-cache-handoff/kv-cache-transfer/source-audit.json
+/optimization/sova-cache-handoff/kv-cache-transfer/research/autonomous-loop/STATE*.md
+/optimization/sova-cache-handoff/kv-cache-transfer/research/autonomous-loop/ledger.json
+/optimization/sova-cache-handoff/kv-cache-transfer/research/thesis-v1/artifact-metadata/
+/optimization/sova-cache-handoff/kv-cache-transfer/research/thesis-v1/council-report-*.html
+/optimization/sova-cache-handoff/kv-cache-transfer/research/thesis-v1/council-transcript-*.md
+/optimization/sova-cache-handoff/kv-cache-transfer/research/*-preflight.json
+/optimization/sova-cache-handoff/kv-cache-transfer/research/failure-analysis-v2-data.json
+/optimization/sova-cache-handoff/kv-cache-transfer/research/quality-continuation-missing.json
 
 # Films and generated data live in the sibling Sova-Kit-data/ — never commit them
 *.mp4
@@ -60,9 +60,9 @@ Sova-Kit-data/
 /SwitchIt/docs/runwayml-design-reference.md
 /SwitchIt/docs/switchit-prospectus-*.md
 /SwitchIt/docs/switchit-sales-ideas.md
-/sova-cache-handoff/kv-cache-transfer/research/job-pitch.md
-/sova-cache-handoff/kv-cache-transfer/research/job.html
-/sova-cache-handoff/kv-cache-transfer/research/build_job_page.py
+/optimization/sova-cache-handoff/kv-cache-transfer/research/job-pitch.md
+/optimization/sova-cache-handoff/kv-cache-transfer/research/job.html
+/optimization/sova-cache-handoff/kv-cache-transfer/research/build_job_page.py
 
 # Labeling exports hold real session text
 rollouts*.csv
