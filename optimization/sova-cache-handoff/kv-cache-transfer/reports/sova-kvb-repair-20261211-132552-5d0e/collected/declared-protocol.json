@@ -1,0 +1,88 @@
+{
+  "config": {
+    "alphas": [
+      0.001,
+      0.01,
+      0.1
+    ],
+    "calibration_max_prefix_tokens": 8192,
+    "calibration_positions_per_article": 1024,
+    "freegen_tokens": 32,
+    "input_sha256": {
+      "inputs/old/old-neural/manifest.json": "7604edfbbc5b3d4a4ebe9d8feb52fe308d90526eaf4464784296812c1ee16209",
+      "inputs/old/old-neural/weights.safetensors": "19884cba18e9e38279b53203e0763eb067a749be96a030e93e0d058ded35a588",
+      "inputs/old/old-ridge/manifest.json": "86e45437fc2f19501bf071c76ec7b52d50e1279719a1787ec70b406189654112",
+      "inputs/old/old-ridge/weights.safetensors": "ba033921d061c7067bccb5a08d30446a444941bd2b1d2402e0262ea58784ed45",
+      "inputs/prepared-v1/dev.jsonl": "7439bd3d043c24b8b88fa92dac3383abd8a2541b4f2634dea2aadea538d372ad",
+      "inputs/prepared-v1/manifest.json": "98ede62d57b5cd64eb70724c3b0c938c5bee5d30c8d9776bbe45ece33c19b20f",
+      "inputs/prepared-v1/mapper_validation.jsonl": "8563a90bbb5b1b354551f8767e126a1f417149d97d1aa432837f1ca4f02769c2",
+      "inputs/prepared-v1/train.jsonl": "eb78505c80874b044cb63a7682571227dee07f45eae2a82709189a0a09cbd989",
+      "inputs/quality/dev-100.jsonl": "355af49b8c929aae2cf88358c8bdd811d4614f371e08c92052e2cc8750a4f4b9",
+      "inputs/quality/reference-manifest.json": "6b25f2f441271aec32cc046d703e8911f7fe8e3cc91e714f3850a59f23e17657",
+      "inputs/quality/train.jsonl": "2946b9a743d603a7a24bcbc3065be559fa6644450eecc48aa971fa4215045cb3"
+    },
+    "learning_rate": 1e-05,
+    "mapped_arms": [
+      "old_ridge",
+      "old_neural",
+      "ridge",
+      "new"
+    ],
+    "max_eval_prompt_tokens": 9000,
+    "max_prompt_tokens": 8192,
+    "max_runtime_seconds": 9000,
+    "models": [
+      {
+        "repo": "Qwen/Qwen3-0.6B",
+        "revision": "c1899de289a04d12100db370d81485cdf75e47ca"
+      },
+      {
+        "repo": "Qwen/Qwen3-1.7B",
+        "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+      }
+    ],
+    "native_gate": {
+      "min_accuracy": 0.4,
+      "min_split_agreement": 0.95
+    },
+    "old_mappers": {
+      "old_neural": "old-neural",
+      "old_ridge": "old-ridge"
+    },
+    "phase": "repair",
+    "questions_per_step": 4,
+    "reserve_eval_seconds": 3000,
+    "reserve_tail_seconds": 420,
+    "seed": 19,
+    "success_bar": {
+      "candidate": "new",
+      "definition": "QuALITY dev-100 constrained-choice accuracy: new minus native >= -3.0 pp (point estimate); and median per-item paired cold TTFT speedup (native / new, each the median of 3 repeats) > 1.0, end to end: source prefill + map + native 256-token prefix + native query + first token. README CI criterion (lower 95% bound >= -3 pp) reported alongside.",
+      "metric": "decision_correct",
+      "quality_margin": -0.03,
+      "speedup_above": 1.0
+    },
+    "timing_arms": [
+      "native",
+      "source",
+      "old_neural",
+      "ridge",
+      "new"
+    ],
+    "timing_repeats": 3,
+    "train_max_seconds": 1800,
+    "train_steps": 400,
+    "validate_every": 50,
+    "validation_articles": 30,
+    "validation_per_article": 2,
+    "worker_timeout_seconds": 8760
+  },
+  "protocol": "track-b-doc-transfer-native-query-v1",
+  "success_bar": {
+    "candidate": "new",
+    "definition": "QuALITY dev-100 constrained-choice accuracy: new minus native >= -3.0 pp (point estimate); and median per-item paired cold TTFT speedup (native / new, each the median of 3 repeats) > 1.0, end to end: source prefill + map + native 256-token prefix + native query + first token. README CI criterion (lower 95% bound >= -3 pp) reported alongside.",
+    "metric": "decision_correct",
+    "quality_margin": -0.03,
+    "speedup_above": 1.0
+  },
+  "written_before_any_dev_inference": true
+}

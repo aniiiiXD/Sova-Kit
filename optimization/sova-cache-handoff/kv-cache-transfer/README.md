@@ -2,6 +2,22 @@
 
 For the installable same-model cache handoff and its offline demo, see the [module quickstart](HANDOFF.md).
 
+**Current status (11 December 2026, track B repair): fails the bar on quality, passes on speed.** On QuALITY dev-100 the repaired 0.6B → 1.7B mapper scores 54%, against 59% native: −5 pp (95% CI −12 to +2), short of the −3 pp bar fixed before the run. Its median paired cold TTFT speedup, measured end to end, is 1.19× (466 vs 565 ms).
+
+In this repair, the target reads the question natively, native K/V covers the first 256 document tokens, the cache uses an all-head ridge, and question-diverse answer distillation is applied. Against earlier arms:
+
+| Arm | QuALITY dev-100 | Speedup |
+|---|---:|---:|
+| Old recipe | 30% | — |
+| New ridge | 44% | — |
+| Source-only (0.6B) | 46% | 1.81× |
+| Repaired mapper | 54% | 1.19× |
+| Native | 59% | 1.00× |
+
+On the ContractNLI regression check (1,037 decisions) the repaired mapper is 56.1% against 59.0% native. The boundary probe showed that the old train/deploy suffix mismatch explains format and probability mass, not decisions. See the [repair results](reports/sova-kvb-repair-20261211-203737-5de7/RESULTS.md), the [probe results](reports/sova-kvb-probe-20261211-130700-559d/RESULTS.md) and the [next step](research/next-experiment.md).
+
+The material below records earlier runs.
+
 **Larger experiment completed:** [final results](reports/sova-kv-full-20261118-132341-7daf/RESULTS.md). The corrective job completed 400 mapper updates and all 1,037 development decisions, then stopped. Neural accuracy 50.82% versus native 59.11%; median paired contract cold speedup 0.953×. The candidate does not pass quality/speed acceptance. [Failure analysis](research/failure-analysis-v2.md) identifies question-coverage collapse and a training/inference tail mismatch for controlled follow-up. Earlier failure evidence is retained.
 
 Research audit: 18 November 2026. **All 33 offline smoke tests passed. The corrected SageMaker pilot `sova-kv-pilot-20261118-123416-ea50` completed all 120 measured attempts and stopped. The thesis is not independently verified by SOVA yet.** Native cold median first-token latency was 157.74 ms and transfer cold 152.39 ms (median paired speedup 1.031x). Strict exact-letter accuracy was zero for every arm: native outputs included label descriptions (e.g. `A. Entail`), while transfer often began unrelated prose. The four-token output cap also truncates those descriptions. These results do not establish preserved answer quality or a useful speedup. See the [collected report](reports/sova-kv-pilot-20261118-123416-ea50/collected/evaluation/report.md) and raw traces before interpreting quality. Evaluation formatting/length must be fixed prospectively before a new quality experiment, not silently relaxed after this run.

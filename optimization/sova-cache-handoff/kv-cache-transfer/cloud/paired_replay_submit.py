@@ -14,7 +14,7 @@ from .answer_train_loop import describe, optional_live
 from .autonomous_budget import TOTAL_LIMIT_USD, reconcile
 from .harvey_pilot_submit import PAIR, ROOT, dispatch, sha
 from .package_integrity import verify_worker_imports
-from .submit import BUCKET, REGION, aws, training_prices
+from .submit import ACCOUNT, BUCKET, REGION, aws, training_prices
 
 DATA = ROOT / "datasets/longbench-v2-paired-v1"
 CONFIRMATION = ROOT / "datasets/longbench-v2-tail-confirmation-v1"
@@ -23,7 +23,7 @@ FRESH_CALIBRATION = ROOT / "datasets/quality-original-ridge-train-v1"
 QWEN_4B = {"repo": "Qwen/Qwen3-4B", "revision": "1cfa9a7208912126459214e8b04321603b3df60c"}
 INSTANCE = "ml.g6e.8xlarge"
 MUMBAI = "ap-south-1"
-MUMBAI_BUCKET = "sova-finance1-artifacts-<account>"
+MUMBAI_BUCKET = f"sova-finance1-artifacts-{ACCOUNT}"
 L40S_PREFERENCES = ("ml.g6e.2xlarge", "ml.g6e.4xlarge", "ml.g6e.8xlarge", "ml.g6e.xlarge", "ml.g6e.16xlarge")
 
 

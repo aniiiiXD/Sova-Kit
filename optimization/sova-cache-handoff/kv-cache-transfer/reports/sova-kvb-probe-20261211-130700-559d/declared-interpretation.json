@@ -1,0 +1,9 @@
+{
+  "written_at": "2026-12-11T13:07:31Z",
+  "written_before_results": true,
+  "question": "Does the 8-token (train) vs 1-token (deploy) suffix mismatch explain much of the old mapper's quality loss?",
+  "primary_mapper": "old_neural_repro (7daf recipe reproduced: nda-1 only, 8-token tail windows); old_neural_saved (22a9 step 50, same recipe) as a second saved checkpoint; old_ridge as an untrained-boundary control",
+  "oracle_gate": "All native-cache suffix controls (1/8/32) must match the full native prompt (boundary_probe thresholds rtol .02, atol .1, KL <= .01, same top token) before mapped arms count.",
+  "rule": "Mismatch explains MUCH of the loss only if, for the trained old neural mapper(s), suffix 8 vs suffix 1 (a) lowers native full-vocabulary KL on a clear majority of paired prompts (>= 2/3 of pairs) AND (b) recovers at least half of the native-decision-agreement gap at suffix 1 (gap = 1 - agreement). If suffix 8 helps the neural mapper no more than it helps the untrained ridge, the effect is generic extra native computation, not a training/deployment mismatch. Otherwise: the mismatch is not the main cause; attention goes to representation fidelity.",
+  "sample": "3 seeds x 16 distinct ContractNLI dev documents (one question each), FP32, same prompts for every arm"
+}
