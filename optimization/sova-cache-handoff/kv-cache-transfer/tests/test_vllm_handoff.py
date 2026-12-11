@@ -120,7 +120,7 @@ class VllmHandoffTests(unittest.TestCase):
         self.assertEqual(int(torch.count_nonzero(target[1])), 0)
 
     def test_chunked_native_export_receiving_blocks_and_recompute(self):
-        for transfer in ("baseline", "pinned"):
+        for transfer in ("baseline", "pinned", "layered"):
             with self.subTest(transfer=transfer):
                 self.root = tempfile.TemporaryDirectory()
                 self.addCleanup(self.root.cleanup)
@@ -159,6 +159,8 @@ class VllmHandoffTests(unittest.TestCase):
         target.update_state_after_alloc(receive, blocks, 4)
         target.metadata = target.build_connector_meta(self.step("req", 4, 1, [1, 4, 7], new=True))
         target.start_load_kv(None)
+        for name in self.layer_names:
+            target.wait_for_layer_load(name)
         self.assertEqual(target.get_block_ids_with_load_errors(), set())
         for name in self.layer_names:
             torch.testing.assert_close(read_pages(target_layers[name], [1, 4]), read_pages(source_layers[name], [2, 5]))
@@ -172,7 +174,10 @@ class VllmHandoffTests(unittest.TestCase):
         target._store.path(target.metadata.loads[0].key).unlink()
         with self.assertLogs("vllm.sova_cache_handoff", level="WARNING"):
             target.start_load_kv(None)
-        self.assertEqual(target.get_block_ids_with_load_errors(), {1, 4})
+            for name in self.layer_names:
+                target.wait_for_layer_load(name)
+            errors = target.get_block_ids_with_load_errors()
+        self.assertEqual(errors, {1, 4})
         self.assertEqual(target.get_block_ids_with_load_errors(), set())
         self.assertEqual(target.get_num_new_matched_tokens(retry, 0), (0, False))
         target.request_finished(retry, [])

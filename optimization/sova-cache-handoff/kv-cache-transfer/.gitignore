@@ -2,5 +2,10 @@ __pycache__/
 *.pyc
 .venv/
 artifacts/
-reports/
+reports/*
+# Live GPU runs: commit only the small summaries; raw traces and logs stay local
+!reports/sova-cache-live-*/
+reports/sova-cache-live-*/*
+!reports/sova-cache-live-*/summary.json
+!reports/sova-cache-live-*/RESULTS.md
 models/

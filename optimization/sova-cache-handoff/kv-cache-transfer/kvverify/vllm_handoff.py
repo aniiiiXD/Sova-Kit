@@ -327,8 +327,12 @@ class PinnedTransfer:
             self._events[slot].synchronize()
             self._events[slot] = None
 
-    def load(self, layout, layers, block_ids, geometry, tokens):
-        """Read each layer of the artifact and scatter it into its paged vLLM layer."""
+    def load(self, layout, layers, block_ids, geometry, tokens, *, after_layer=None):
+        """Read each layer of the artifact and scatter it into its paged vLLM layer.
+
+        after_layer(index, event) runs once a layer's copies are enqueued; the
+        CUDA event (None on CPU) completes when that layer is in place.
+        """
         dtype = getattr(self._torch, geometry.dtype)
         shape = geometry.tensor_shape(tokens)
         if len(layers) != len(layout.spans) or any(nbytes > self.slot_bytes for _, nbytes in layout.spans):
@@ -351,6 +355,8 @@ class PinnedTransfer:
                 host = self._slots[slot][:nbytes].view(dtype).view(shape)
                 write_pages(layer, block_ids, host.to(self._device, non_blocking=True))
                 self._events[slot] = self._event()
+                if after_layer is not None:
+                    after_layer(index, self._events[slot])
                 if index + count < len(layers):
                     pending[index + count] = self._pool.submit(fill, slot, index + count)
         except BaseException:
