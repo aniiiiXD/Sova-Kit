@@ -25,6 +25,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from urllib.request import Request, urlopen
 
@@ -38,7 +39,14 @@ _CONFIG_PATH = ROOT / "cloud" / "cache-live-config.json"
 CONFIG = json.loads(_CONFIG_PATH.read_text()) if _CONFIG_PATH.is_file() else {}
 SCOPE = "sova-live"
 BLOCK = 16
-OUT = Path(os.environ.get("SOVA_OUT", "/opt/ml/checkpoints")) / f"attempt-{int(time.time())}"
+# The checkpoint directory is synced to S3 and restored on a spot restart. Files upload once
+# closed, so every unit result is rewritten atomically as it grows.
+CKPT = Path(os.environ.get("SOVA_OUT", "/opt/ml/checkpoints"))
+OUT = CKPT / f"attempt-{int(time.time())}"
+STOP = threading.Event()
+STARTED = time.time()
+# Container start, model download and shutdown of each attempt count toward MaxRuntime too.
+ATTEMPT_OVERHEAD_S = 240
 MODEL_DIR = Path("/opt/ml/sova-model")
 RUN = Path("/opt/ml/sova-run")
 TASKS = [
@@ -84,6 +92,81 @@ def write_json(path, value):
 
 def status(**fields):
     write_json(OUT / "status.json", {"time": time.time(), **fields})
+    record_runtime(CKPT, OUT.name, time.time() - STARTED)
+
+
+class Stopped(Exception):
+    """SIGTERM arrived or the runtime budget ran out; finish the current unit's files and exit."""
+
+
+def record_runtime(root, attempt, elapsed):
+    path = Path(root) / "runtime" / f"{attempt}.json"
+    write_json(path, {"attempt": attempt, "elapsed_s": round(elapsed, 1), "time": time.time()})
+
+
+def prior_runtime(root, attempt):
+    """Seconds used by earlier attempts, each plus the container overhead it did not log."""
+    total = 0.0
+    for path in sorted((Path(root) / "runtime").glob("attempt-*.json")):
+        if path.stem == attempt:
+            continue
+        try:
+            total += json.loads(path.read_text())["elapsed_s"] + ATTEMPT_OVERHEAD_S
+        except (OSError, ValueError, KeyError):
+            total += ATTEMPT_OVERHEAD_S
+    return total
+
+
+def work_deadline(root, attempt, started, max_runtime, reserve):
+    """Wall-clock time after which no new rep starts, given MaxRuntime used across attempts."""
+    return started + max_runtime - prior_runtime(root, attempt) - ATTEMPT_OVERHEAD_S - reserve
+
+
+def protocol_fingerprint(config, identity, tokenizer_sha):
+    """What must match before a stored unit can be reused."""
+    protocol = {key: config.get(key) for key in ("model", "max_tokens", "warmup_reps", "timed_reps",
+                                                  "fallback_checks", "units", "gpus", "source_memory",
+                                                  "receiver_memory", "microbench_gpu")}
+    return json_digest({"protocol": protocol, "checkpoint_sha256": identity["sha256"],
+                        "tokenizer_sha256": tokenizer_sha})
+
+
+def unit_name(phase, length):
+    return f"{phase}-{length}"
+
+
+def load_units(root, fingerprint):
+    """Best stored copy of each unit across attempts: the one with most timed reps, then newest.
+
+    Units with another fingerprint (model, revision, tokenizer or protocol) are ignored.
+    """
+    best, rejected = {}, []
+    for path in sorted(Path(root).glob("attempt-*/units/*.json")):
+        try:
+            unit = json.loads(path.read_text())
+        except (OSError, ValueError):
+            rejected.append(str(path))
+            continue
+        if unit.get("fingerprint") != fingerprint:
+            rejected.append(str(path))
+            continue
+        name = unit["name"]
+        rank = (unit.get("complete", False), unit.get("timed_done", 0), unit.get("checks") is not None,
+                unit.get("updated", 0))
+        if name not in best or rank > best[name][0]:
+            best[name] = (rank, unit)
+    return {name: unit for name, (_, unit) in best.items()}, rejected
+
+
+def new_unit(phase, length, fingerprint):
+    return {"name": unit_name(phase, length), "phase": phase, "length": length, "fingerprint": fingerprint,
+            "complete": False, "checks": None, "rows": [], "timed_done": 0, "artifact_bytes": None,
+            "microbench": None, "logs": {}, "attempts": [], "updated": time.time()}
+
+
+def save_unit(unit, out=None):
+    unit["updated"] = time.time()
+    write_json((out or OUT) / "units" / f"{unit['name']}.json", unit)
 
 
 def environment():
@@ -159,6 +242,8 @@ class Server:
     def wait(self, timeout=1200):
         started = time.time()
         while time.time() - started < timeout:
+            if STOP.is_set():
+                raise Stopped("SIGTERM during startup")
             if self.process.poll() is not None:
                 raise RuntimeError(f"{self.name} exited with {self.process.returncode}:\n{tail(self.log_path)}")
             try:
@@ -263,17 +348,23 @@ class Bench:
         self.identity, self.fingerprint = identity, fingerprint
         self.store = CacheStore(RUN / "kv", ttl_seconds=7200)
         self.corpus = corpus_tokens(tokenizer)
-        self.traces = (OUT / f"traces-{phase}.jsonl").open("a")
-        self.checks = []
+        self.unit = None
 
     def key(self, handoff_id, prefix):
         return CacheKey.from_tokens(SCOPE, handoff_id, prefix, self.identity["sha256"], self.fingerprint)
 
     def record(self, **row):
-        row.update(phase=self.phase, time=time.time())
-        self.traces.write(json.dumps(row) + "\n")
-        self.traces.flush()
+        row.update(phase=self.phase, time=time.time(), attempt=OUT.name)
+        if self.unit is not None:
+            self.unit["rows"].append(row)
+            save_unit(self.unit)
         return row
+
+    def check_stop(self):
+        if STOP.is_set():
+            raise Stopped("SIGTERM")
+        if self.deadline is not None and time.time() > self.deadline:
+            raise Stopped("deadline")
 
     def run_arm(self, arm, length, rep, prefix, suffix, *, warmup, **kwargs):
         server = (self.exporter if arm == "source_export" else
@@ -304,6 +395,7 @@ class Bench:
 
     def correctness(self, length, prefix, warm_id):
         """Fallback checks: every bad request must miss explicitly and match cold output."""
+        self.check_stop()
         suffix = suffix_tokens(self.tokenizer, 0)
         cold = complete(self.receiver, prefix + suffix)
         cases = []
@@ -380,14 +472,13 @@ class Bench:
                       "passed": (hit["sova"] or {}).get("status") == "hit"})
         return cases
 
-    def timing(self, length, prefix, warm_id):
+    def timing(self, length, prefix, warm_id, done=0):
+        """Warmups, then timed reps from `done` on. A resumed unit warms the new servers again."""
         units = CONFIG.get("units") or ["cold", "handoff", "apc", "source_plain", "fresh_pair"]
         warmups, reps = CONFIG["warmup_reps"], CONFIG["timed_reps"]
         load = {"op": "load", "id": warm_id, "prefix_tokens": length}
-        for rep in range(warmups + reps):
-            if self.deadline is not None and time.time() > self.deadline:
-                log(f"{self.phase}: {length} timing stopped at rep {rep} (deadline)")
-                return rep - warmups
+        for rep in [*range(warmups), *range(warmups + done, warmups + reps)]:
+            self.check_stop()
             warmup = rep < warmups
             suffix = suffix_tokens(self.tokenizer, rep)
             order = units[rep % len(units):] + units[:rep % len(units)]
@@ -413,15 +504,21 @@ class Bench:
                                 pair_ms=(time.perf_counter() - started) * 1000,
                                 handoff_ttft_ms=row["ttft_ms"])
                     self.store.path(self.key(fresh_id, fresh)).unlink(missing_ok=True)
+            if not warmup and self.unit is not None:
+                self.unit["timed_done"] = rep - warmups + 1
+                save_unit(self.unit)
             status(phase=self.phase, stage="timing", length=length, rep=rep)
         return reps
 
 
-def transfer_logs(path):
+def transfer_logs(path, offset=0):
     pattern = re.compile(r"SOVA (loaded|exported) (\d+) \S+ KV tokens transfer=(\S+) ms=([\d.]+)"
                          r"(?: hash_ms=([\d.]+))? handoff_id=(\S+)")
     rows, failures, misses = [], 0, 0
-    for line in Path(path).read_text(errors="replace").splitlines():
+    with open(path, "rb") as stream:
+        stream.seek(offset)
+        text = stream.read().decode(errors="replace")
+    for line in text.splitlines():
         if match := pattern.search(line):
             rows.append({"op": match[1], "tokens": int(match[2]), "transfer": match[3],
                          "ms": float(match[4]), "hash_ms": float(match[5]) if match[5] else None,
@@ -472,7 +569,7 @@ def wait_for_free_gpu(gpus=None, timeout=120):
         time.sleep(3)
 
 
-def microbench(bench, device_index, reps=8):
+def microbench(bench, device_index, reps=8, lengths=None):
     """Transfer-level costs on one idle GPU, using the warm artifacts left by the phase.
 
     For each context: pread into pinned memory only, pread plus checksum,
@@ -491,7 +588,7 @@ def microbench(bench, device_index, reps=8):
     cuda = device.type == "cuda"
     sync = torch.cuda.synchronize if cuda else (lambda: None)
     results = {}
-    for length in bench.lengths:
+    for length in lengths or bench.lengths:
         key = bench.key(f"warm-{bench.phase}-{length}", bench.corpus[:length])
         try:
             layout = bench.store.layout(key, geometry)
@@ -590,20 +687,82 @@ def start_servers(phase, identity, fingerprint, transfer, eager, lengths, max_mo
     return servers, startups
 
 
-def run_phase(spec, tokenizer, identity, fingerprint, deadline):
+def server_log_offsets(phase):
+    offsets = {}
+    for name in ("source", "receiver", "exporter"):
+        path = OUT / f"{name}-{phase}.log"
+        if path.exists():
+            offsets[name] = path.stat().st_size
+    return offsets
+
+
+def unit_logs(phase, offsets):
+    return {f"{name}_log": transfer_logs(OUT / f"{name}-{phase}.log", offset)
+            for name, offset in offsets.items()}
+
+
+def run_unit(bench, unit, length):
+    """Prime, checks, timed reps and microbench for one context, resuming what a unit already has."""
+    phase = bench.phase
+    unit["attempts"] = sorted(set(unit["attempts"]) | {OUT.name})
+    offsets = server_log_offsets(phase)
+    bench.unit = unit
+    try:
+        bench.check_stop()
+        prefix = bench.corpus[:length]
+        warm_id, _ = bench.prime(length, prefix)
+        unit["artifact_bytes"] = bench.store.path(bench.key(warm_id, prefix)).stat().st_size
+        save_unit(unit)
+        if CONFIG["fallback_checks"] and unit["checks"] is None:
+            status(phase=phase, stage="correctness", length=length)
+            bench.check_stop()
+            unit["checks"] = bench.correctness(length, prefix, warm_id)
+            save_unit(unit)
+            log(f"{phase}: {length} checks done")
+        if unit["timed_done"] < CONFIG["timed_reps"]:
+            if unit["timed_done"]:
+                log(f"{phase}: {length} resuming after {unit['timed_done']} timed reps")
+            bench.timing(length, prefix, warm_id, done=unit["timed_done"])
+            log(f"{phase}: {length} timing done")
+        if CONFIG.get("microbench_gpu") is not None and unit["microbench"] is None:
+            bench.check_stop()
+            status(phase=phase, stage="microbench", length=length)
+            try:
+                unit["microbench"] = microbench(bench, CONFIG["microbench_gpu"], lengths=[length])
+            except Exception as error:  # noqa: BLE001
+                unit["microbench"] = {str(length): {"error": f"{type(error).__name__}: {error}"}}
+                log(f"microbench failed: {error}")
+        unit["complete"] = True
+    finally:
+        bench.unit = None
+        unit["logs"][OUT.name] = unit_logs(phase, offsets)
+        save_unit(unit)
+
+
+def run_phase(spec, tokenizer, identity, fingerprint, deadline, stored, protocol):
     phase, transfer, eager = spec["name"], spec["transfer"], spec.get("eager", True)
+    lengths = list(spec.get("prefix_tokens") or CONFIG["prefix_tokens"])
+    result = {"phase": phase, "transfer": transfer, "eager": eager, "notes": []}
+    units = {length: stored.get(unit_name(phase, length)) or new_unit(phase, length, protocol)
+             for length in lengths}
+    todo = [length for length in lengths if not units[length]["complete"]]
+    result["resumed"] = {str(length): units[length]["timed_done"] for length in lengths
+                         if unit_name(phase, length) in stored}
+    if not todo:
+        log(f"{phase}: all units already complete")
+        result.update(ok=True, skipped="complete")
+        write_json(OUT / f"phase-{phase}.json", result)
+        return result
     status(phase=phase, stage="starting servers")
     gpus = CONFIG.get("gpus") or {}
     wait_for_free_gpu(sorted(set(gpus.values())) or None)
     shutil.rmtree(RUN / "kv", ignore_errors=True)
     (RUN / "kv").mkdir(mode=0o700, parents=True)
-    result = {"phase": phase, "transfer": transfer, "eager": eager, "notes": []}
     servers = {}
-    lengths = list(spec.get("prefix_tokens") or CONFIG["prefix_tokens"])
     try:
         attempts = spec.get("max_model_len") or CONFIG.get("max_model_lens") or [CONFIG["max_model_len"]]
         for attempt, max_model_len in enumerate(attempts):
-            fits = [length for length in lengths if length + 512 <= max_model_len]
+            fits = [length for length in todo if length + 512 <= max_model_len]
             try:
                 servers, startups = start_servers(phase, identity, fingerprint, transfer, eager, fits,
                                                   max_model_len)
@@ -611,75 +770,72 @@ def run_phase(spec, tokenizer, identity, fingerprint, deadline):
                 note = f"max_model_len {max_model_len} failed to start: {str(error)[-1500:]}"
                 result["notes"].append(note)
                 log(note[:400])
-                if attempt + 1 == len(attempts):
+                if attempt + 1 == len(attempts) or STOP.is_set():
                     raise
                 wait_for_free_gpu(sorted(set(gpus.values())) or None)
                 continue
-            dropped = sorted(set(lengths) - set(fits))
+            dropped = sorted(set(todo) - set(fits))
             if dropped:
                 result["notes"].append(f"contexts {dropped} dropped: max_model_len {max_model_len}")
-            lengths = fits
-            result.update(startups, max_model_len=max_model_len, prefix_tokens=lengths)
+            todo = fits
+            result.update(startups, max_model_len=max_model_len, prefix_tokens=todo)
             break
-        log(f"{phase}: servers ready ({lengths}, max_model_len {result['max_model_len']})")
+        log(f"{phase}: servers ready ({todo}, max_model_len {result['max_model_len']})")
         bench = Bench(phase, tokenizer, identity, fingerprint, servers["source"], servers["receiver"],
                       servers.get("exporter"), lengths=lengths, deadline=deadline)
         result["corpus_tokens"] = len(bench.corpus)
-        result["checks"], result["timed_reps"], result["artifact_bytes"] = {}, {}, {}
-        for length in lengths:
-            if time.time() > deadline:
-                result["notes"].append(f"{length} skipped: deadline")
-                continue
-            prefix = bench.corpus[:length]
-            warm_id, primed = bench.prime(length, prefix)
-            result["artifact_bytes"][str(length)] = bench.store.path(bench.key(warm_id, prefix)).stat().st_size
-            status(phase=phase, stage="correctness", length=length)
-            if CONFIG["fallback_checks"]:
-                result["checks"][str(length)] = bench.correctness(length, prefix, warm_id)
-            log(f"{phase}: {length} checks done")
-            result["timed_reps"][str(length)] = bench.timing(length, prefix, warm_id)
-            log(f"{phase}: {length} timing done")
-        if CONFIG.get("microbench_gpu") is not None:
-            status(phase=phase, stage="microbench")
-            try:
-                result["microbench"] = microbench(bench, CONFIG["microbench_gpu"])
-            except Exception as error:  # noqa: BLE001
-                result["microbench"] = {"error": f"{type(error).__name__}: {error}"}
-                log(f"microbench failed: {error}")
+        for length in todo:
+            units[length]["max_model_len"] = result["max_model_len"]
+            run_unit(bench, units[length], length)
         result["ok"] = True
+    except Stopped as reason:
+        result.update(ok=False, stopped=str(reason))
+        log(f"{phase} stopped: {reason}")
     except Exception as error:  # noqa: BLE001
         result.update(ok=False, error=f"{type(error).__name__}: {error}")
         log(f"{phase} failed: {error}")
     finally:
         for server in servers.values():
             server.stop()
-        for name in ("source", "receiver", "exporter"):
-            if (OUT / f"{name}-{phase}.log").exists():
-                result[f"{name}_log"] = transfer_logs(OUT / f"{name}-{phase}.log")
+        result["units"] = {str(length): {"complete": units[length]["complete"],
+                                         "timed_done": units[length]["timed_done"]} for length in lengths}
         write_json(OUT / f"phase-{phase}.json", result)
     return result
 
 
+def on_sigterm(signum, frame):  # noqa: ARG001
+    log("SIGTERM: stopping after the current request")
+    STOP.set()
+
+
 def main():
+    signal.signal(signal.SIGTERM, on_sigterm)
     OUT.mkdir(parents=True, exist_ok=True)
-    started = time.time()
-    deadline = started + CONFIG.get("work_deadline_seconds", 10 ** 9)
+    max_runtime = int(os.environ.get("SOVA_MAX_RUNTIME", "3600"))
+    reserve = CONFIG.get("deadline_reserve_seconds", 420)
+    deadline = work_deadline(CKPT, OUT.name, STARTED, max_runtime, reserve)
+    log(f"attempt {OUT.name}: earlier attempts used {prior_runtime(CKPT, OUT.name):.0f}s; "
+        f"{deadline - STARTED:.0f}s of work left")
     status(stage="environment")
     write_json(OUT / "environment.json", {**environment(), "gpu_count": gpu_count()})
     log("downloading model")
     tokenizer, identity, fingerprint = download_model()
-    log(f"model ready after {time.time() - started:.0f}s")
+    log(f"model ready after {time.time() - STARTED:.0f}s")
     write_json(OUT / "checkpoint.json", {"identity": identity, "tokenizer_sha256": fingerprint})
+    protocol = protocol_fingerprint(CONFIG, identity, fingerprint)
+    stored, rejected = load_units(CKPT, protocol)
+    if stored or rejected:
+        log(f"stored units: {sorted(stored)}; ignored (other run or unreadable): {len(rejected)}")
     specs = CONFIG.get("phases") or [{"name": t, "transfer": t} for t in CONFIG["transfers"]]
     phases = []
     for spec in specs:
-        if time.time() - started > CONFIG["phase_deadline_seconds"]:
-            log(f"skipping {spec['name']}: past the phase deadline")
-            phases.append({"phase": spec["name"], "skipped": "deadline"})
+        if STOP.is_set() or time.time() > deadline:
+            phases.append({"phase": spec["name"], "skipped": "stopped" if STOP.is_set() else "deadline"})
             continue
-        phases.append(run_phase(spec, tokenizer, identity, fingerprint, deadline))
-    write_json(OUT / "done.json", {"elapsed_s": time.time() - started,
-                                   "phases": [{k: p.get(k) for k in ("phase", "ok", "error", "skipped")}
+        phases.append(run_phase(spec, tokenizer, identity, fingerprint, deadline, stored, protocol))
+    write_json(OUT / "done.json", {"elapsed_s": time.time() - STARTED,
+                                   "phases": [{k: p.get(k) for k in ("phase", "ok", "error", "skipped",
+                                                                     "stopped", "units")}
                                               for p in phases]})
     status(stage="done")
     log("done")

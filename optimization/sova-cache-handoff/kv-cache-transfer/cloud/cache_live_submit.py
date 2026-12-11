@@ -110,8 +110,7 @@ def submit(args):
               "max_model_len": args.max_model_lens[0], "max_model_lens": args.max_model_lens,
               "max_tokens": 64, "warmup_reps": 3, "timed_reps": args.reps, "fallback_checks": True,
               "phases": phases, "units": ["cold", "handoff", "apc", "fresh_pair"] if gpus > 1 else None,
-              "phase_deadline_seconds": args.max_runtime - 1200,
-              "work_deadline_seconds": args.max_runtime - 480}
+              "deadline_reserve_seconds": 420}
     if gpus > 1:
         config.update(gpus={"source": 0, "receiver": 1, "exporter": 2}, microbench_gpu=3,
                       source_memory=args.gpu_memory, receiver_memory=args.gpu_memory)
@@ -135,7 +134,8 @@ def submit(args):
         "StoppingCondition": {"MaxRuntimeInSeconds": args.max_runtime,
                               "MaxWaitTimeInSeconds": args.max_runtime + args.max_wait_extra},
         "EnableManagedSpotTraining": True,
-        "Environment": {"SOVA_WORKER_TIMEOUT": str(args.max_runtime - 120), "SOVA_INSTANCE": args.instance},
+        "Environment": {"SOVA_WORKER_TIMEOUT": str(args.max_runtime - 120), "SOVA_INSTANCE": args.instance,
+                        "SOVA_MAX_RUNTIME": str(args.max_runtime)},
         "Tags": [{"Key": "Project", "Value": "sova-cache-handoff"}, {"Key": "Track", "Value": TRACK}],
     }
     price = on_demand_price(args.instance)

@@ -13,4 +13,6 @@ if [ -n "$driver" ] && [ "$driver" -lt 580 ] && [ -d /usr/local/cuda/compat ]; t
   export LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}"
   echo "driver $driver: using CUDA forward compatibility"
 fi
-exec timeout --signal=TERM --kill-after=60 "${SOVA_WORKER_TIMEOUT:-3000}" python3 -u cloud/cache_live_worker.py
+# On SIGTERM (spot interruption) the worker finishes its current request and writes its unit files;
+# allow it most of the two-minute notice before SIGKILL.
+exec timeout --signal=TERM --kill-after=100 "${SOVA_WORKER_TIMEOUT:-3000}" python3 -u cloud/cache_live_worker.py

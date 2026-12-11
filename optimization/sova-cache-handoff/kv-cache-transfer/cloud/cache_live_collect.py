@@ -55,16 +55,81 @@ def compare(candidate, reference):
             "reference_top2_margin_at_divergence": margin}
 
 
+def best_units(attempts):
+    """The most complete copy of each (phase, context) unit across attempts."""
+    best = {}
+    for attempt in attempts:
+        for path in sorted((attempt / "units").glob("*.json")):
+            unit = json.loads(path.read_text())
+            rank = (unit.get("complete", False), unit.get("timed_done", 0), unit.get("checks") is not None,
+                    unit.get("updated", 0))
+            if unit["name"] not in best or rank > best[unit["name"]][0]:
+                best[unit["name"]] = (rank, unit)
+    units = [unit for _, unit in best.values()]
+    fingerprints = {unit.get("fingerprint") for unit in units}
+    if len(fingerprints) > 1:
+        raise SystemExit(f"Units from different runs in one result folder: {sorted(fingerprints)}")
+    return sorted(units, key=lambda unit: (unit["phase"], unit["length"]))
+
+
+def merge_attempts(attempts):
+    """Rows and per-phase results merged from every attempt-* folder.
+
+    Restart-safe runs store one file per (phase, context) unit. Older runs
+    only have traces and phase files, which are read from the last attempt.
+    """
+    phase_files = defaultdict(list)
+    for attempt in attempts:
+        for path in sorted(attempt.glob("phase-*.json")):
+            phase_files[path.stem.removeprefix("phase-")].append(json.loads(path.read_text()))
+    units = best_units(attempts)
+    if not units:
+        attempt = attempts[-1]
+        rows = []
+        for path in sorted(attempt.glob("traces-*.jsonl")):
+            rows.extend(json.loads(line) for line in path.read_text().splitlines() if line.strip())
+        phases = {path.stem.removeprefix("phase-"): json.loads(path.read_text())
+                  for path in attempt.glob("phase-*.json")}
+        return rows, phases
+    rows, phases = [], {}
+    for unit in units:
+        phase, length = unit["phase"], str(unit["length"])
+        rows.extend(unit["rows"])
+        files = phase_files.get(phase, [])
+        latest = files[-1] if files else {}
+        merged = phases.setdefault(phase, {
+            "ok": True, "transfer": latest.get("transfer"), "eager": latest.get("eager"),
+            "notes": [note for item in files for note in item.get("notes", [])],
+            "error": "; ".join(item["error"] for item in files if item.get("error")) or None,
+            "corpus_tokens": latest.get("corpus_tokens"), "max_model_len": {}, "prefix_tokens": [],
+            "timed_reps": {}, "artifact_bytes": {}, "checks": {}, "microbench": {}, "attempts": {},
+            "source_startup_s": latest.get("source_startup_s"),
+            "receiver_startup_s": latest.get("receiver_startup_s"),
+            "exporter_startup_s": latest.get("exporter_startup_s")})
+        merged["ok"] = merged["ok"] and unit.get("complete", False)
+        merged["prefix_tokens"].append(unit["length"])
+        merged["max_model_len"][length] = unit.get("max_model_len")
+        merged["timed_reps"][length] = unit.get("timed_done", 0)
+        merged["artifact_bytes"][length] = unit.get("artifact_bytes")
+        merged["attempts"][length] = unit.get("attempts", [])
+        if unit.get("checks") is not None:
+            merged["checks"][length] = unit["checks"]
+        merged["microbench"].update(unit.get("microbench") or {})
+        for logs in (unit.get("logs") or {}).values():
+            for side, log in logs.items():
+                target = merged.setdefault(side, {"transfers": [], "failures": 0, "misses_logged": 0})
+                target["transfers"].extend(log.get("transfers", []))
+                target["failures"] += log.get("failures") or 0
+                target["misses_logged"] += log.get("misses_logged") or 0
+    return rows, phases
+
+
 def summarize(raw):
     attempts = sorted(path for path in raw.glob("attempt-*") if path.is_dir())
     if not attempts:
         raise SystemExit("No attempt directory in the results")
-    attempt = attempts[-1]
-    rows = []
-    for path in sorted(attempt.glob("traces-*.jsonl")):
-        rows.extend(json.loads(line) for line in path.read_text().splitlines() if line.strip())
-    phases = {path.stem.removeprefix("phase-"): json.loads(path.read_text())
-              for path in attempt.glob("phase-*.json")}
+    attempt = [path for path in attempts if (path / "environment.json").exists()][-1]
+    rows, phases = merge_attempts(attempts)
     timed = [row for row in rows if not row.get("warmup") and row["arm"] in ARMS]
     by = defaultdict(list)
     for row in timed:
@@ -176,10 +241,10 @@ def summarize(raw):
     meta = {phase: {k: result.get(k) for k in ("ok", "error", "source_startup_s", "receiver_startup_s",
                                                 "exporter_startup_s", "corpus_tokens", "transfer", "eager",
                                                 "max_model_len", "prefix_tokens", "timed_reps", "notes",
-                                                "artifact_bytes", "microbench")}
+                                                "artifact_bytes", "microbench", "attempts")}
             for phase, result in phases.items()}
     environment = json.loads((attempt / "environment.json").read_text())
-    return {"attempt": attempt.name, "environment": {k: environment.get(k) for k in
+    return {"attempt": attempt.name, "attempts": [path.name for path in attempts], "environment": {k: environment.get(k) for k in
                                                      ("nvidia_smi", "gpu_topology", "packages", "cpu_count",
                                                       "cuda_compat", "instance", "config", "gpu_count")},
             "phases": meta, "headline": headline, "speed": speed, "paired": paired, "output_identity": identity,
