@@ -1,6 +1,6 @@
 # Next experiment: repair the comparison before scaling
 
-18 November 2026. This is a prepared diagnostic plan, not a reported improvement or authorization for another paid run.
+18 November 2026 plan; results of the 11 December 2026 track B run are added below each step they answer.
 
 ## Decision
 
@@ -38,6 +38,17 @@ QuALITY should use a declared question/answer protocol and sufficient output bud
 [`kvverify/boundary_probe.py`](../kvverify/boundary_probe.py) is implemented; **nine tiny/offline tests passed**. Its `tail-boundary-v1` protocol freezes up to 16 distinct documents before model outputs and compares the same saved mapper with native suffix lengths 1, 8 and 32. It logs prompt/token/checkpoint hashes, imported/recomputed positions, raw full-vocabulary first logits, target agreement, native-to-mapped KL, option probability mass and complete cold timing. Failures remain in the ledger, with no hidden recomputation.
 
 The probe is an API callable for a separately configured GPU worker; it does not itself download models or launch SageMaker. Its timing has no warmup/repetition protocol and must not be used as a production speed headline. The new files require a new integrated test/hash freeze before any later submission.
+
+## Step 1 result (11 December 2026): the boundary is not the main loss
+
+Run [`sova-kvb-probe-20261211-130700-559d`](../reports/sova-kvb-probe-20261211-130700-559d/RESULTS.md). It used ml.g5.2xlarge spot for 833 billed seconds and ran in FP32. The sample was 3 seeds × 16 distinct ContractNLI dev documents, 48 prompts. The interpretation rule was [declared before results](../reports/sova-kvb-probe-20261211-130700-559d/declared-interpretation.json).
+
+- **Oracle:** all 144 native-cache controls (suffixes 1, 8 and 32) reproduce the full native prompt. The import plumbing is correct.
+- **Mappers:** the 18 November recipe, retrained in the job from the exact saved ridge (best validation loss 0.445 at step 350, against 0.455 originally). The original step-200 weights no longer exist.
+- **Effect of the suffix:** going from 1 to 8 tokens lowers native KL on 35/48 prompts (median 0.56 → 0.09 nats) and lifts option-letter mass from 0.73 to 1.00. Native-decision agreement stays at **34/48** at every suffix length.
+- **Other mappers:** the surviving step-50 checkpoint recovers mass (0.06 → 0.70) but only 2 of 16 decision disagreements. The old same-head ridge is broken at every suffix.
+
+By the declared rule, the training/deployment suffix mismatch explains format and probability mass, not the decision loss. The remaining loss is representation fidelity. Aligning the boundary is still required for a fair comparison, so steps 2–5 use one boundary everywhere: the document is mapped, its first 256 positions are native, and the target reads the whole query natively.
 
 ## Controlled repair sequence
 
