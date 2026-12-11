@@ -154,27 +154,287 @@ class CacheStore:
             return tuple(file.get_tensor(name) for name in self._inspect(file, key, geometry))
 
 
+    def prune(self, max_bytes=None):
+        """Delete expired artifacts, then the oldest ones above max_bytes.
+
+        Returns the number of bytes removed. Files being written use a
+        hidden temporary name and are never touched.
+        """
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+            raise ValueError("The cache size limit must be a nonnegative integer")
+        now = time.time()
+        entries, removed = [], 0
+        for path in self.root.glob("*.safetensors"):
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            if now - stat.st_mtime >= self.ttl_seconds:
+                path.unlink(missing_ok=True)
+                removed += stat.st_size
+            else:
+                entries.append((stat.st_mtime, stat.st_size, path))
+        if max_bytes is not None:
+            total = sum(size for _, size, _ in entries)
+            for _, size, path in sorted(entries):
+                if total <= max_bytes:
+                    break
+                path.unlink(missing_ok=True)
+                total -= size
+                removed += size
+        return removed
+
+    def layout(self, key, geometry):
+        """Validate an artifact's header without safetensors and return its file layout."""
+        path = self._fresh_path(key)
+        with path.open("rb") as stream:
+            prefix = stream.read(8)
+            if len(prefix) != 8:
+                raise ValueError("Truncated cache artifact")
+            (length,) = struct.unpack("<Q", prefix)
+            if not 0 < length <= 1 << 20:
+                raise ValueError("Cache artifact header has an invalid length")
+            header = json.loads(stream.read(length))
+            size = os.fstat(stream.fileno()).st_size
+        return ArtifactLayout.from_header(header, path, 8 + length, size, self._metadata(key, geometry),
+                                          geometry, key.tokens)
+
+    def create_writer(self, key, geometry):
+        """Open a hidden file holding a valid header; ArtifactWriter.commit publishes it."""
+        layout = ArtifactLayout.build(self._metadata(key, geometry), geometry, key.tokens)
+        handle = tempfile.NamedTemporaryFile(dir=self.root, prefix=".kv-", delete=False)
+        handle.write(layout.header_bytes)
+        handle.flush()
+        return ArtifactWriter(handle, Path(handle.name), self.path(key), layout)
+
+
+_ST_DTYPES = {"float16": "F16", "bfloat16": "BF16"}
+_DTYPE_SIZE = 2
+
+
+@dataclass(frozen=True)
+class ArtifactLayout:
+    """Byte offsets of each layer inside a sova-kv-v1 safetensors artifact."""
+
+    path: Path
+    data_start: int
+    spans: tuple
+    header_bytes: bytes = b""
+
+    @classmethod
+    def build(cls, metadata, geometry, tokens):
+        shape = list(geometry.tensor_shape(tokens))
+        nbytes = 2 * tokens * geometry.heads * geometry.head_dim * _DTYPE_SIZE
+        header = {"__metadata__": metadata}
+        spans = []
+        for index, name in enumerate(geometry.names()):
+            begin = index * nbytes
+            header[name] = {"dtype": _ST_DTYPES[geometry.dtype], "shape": shape,
+                            "data_offsets": [begin, begin + nbytes]}
+            spans.append((begin, nbytes))
+        encoded = json.dumps(header, separators=(",", ":")).encode()
+        encoded += b" " * (-(8 + len(encoded)) % 8)
+        return cls(Path(), 8 + len(encoded), tuple(spans), struct.pack("<Q", len(encoded)) + encoded)
+
+    @classmethod
+    def from_header(cls, header, path, data_start, file_size, metadata, geometry, tokens):
+        if header.pop("__metadata__", None) != metadata or set(header) != set(geometry.names()):
+            raise ValueError("Cache artifact identity or layer list differs")
+        shape = list(geometry.tensor_shape(tokens))
+        nbytes = 2 * tokens * geometry.heads * geometry.head_dim * _DTYPE_SIZE
+        spans = []
+        for name in geometry.names():
+            entry = header[name]
+            begin, end = entry.get("data_offsets", (None, None))
+            if (entry.get("dtype") != _ST_DTYPES[geometry.dtype] or entry.get("shape") != shape
+                    or type(begin) is not int or end != begin + nbytes):
+                raise ValueError("Cache tensor shape or dtype differs")
+            spans.append((begin, nbytes))
+        ordered = sorted(spans)
+        if (ordered[0][0] != 0 or any(a + n != b for (a, n), (b, _) in zip(ordered, ordered[1:]))
+                or data_start + ordered[-1][0] + nbytes != file_size):
+            raise ValueError("Cache artifact data region is not complete")
+        return cls(path, data_start, tuple(spans))
+
+
+class ArtifactWriter:
+    def __init__(self, handle, temp_path, final_path, layout):
+        self._handle = handle
+        self._temp_path = temp_path
+        self._final_path = final_path
+        self.layout = layout
+
+    def fileno(self):
+        return self._handle.fileno()
+
+    def commit(self):
+        self._handle.close()
+        os.chmod(self._temp_path, 0o600)
+        os.replace(self._temp_path, self._final_path)
+        return self._final_path
+
+    def abort(self):
+        self._handle.close()
+        self._temp_path.unlink(missing_ok=True)
+
+
+def _full_pread(fd, view, offset):
+    while len(view):
+        count = os.preadv(fd, [view], offset)
+        if count <= 0:
+            raise OSError("Cache artifact ended early")
+        view, offset = view[count:], offset + count
+
+
+def _full_pwrite(fd, view, offset):
+    while len(view):
+        count = os.pwrite(fd, view, offset)
+        view, offset = view[count:], offset + count
+
+
+class PinnedTransfer:
+    """Reusable page-locked host slots for overlapped artifact I/O.
+
+    Loads read one layer per slot on background threads while the GPU copies
+    and scatters the previous layers. Exports gather on the GPU, copy into a
+    slot asynchronously and write it with pwrite. Slots are reused only after
+    the CUDA event recorded for their last copy has completed.
+    """
+
+    def __init__(self, slot_bytes, device, *, slots=4, threads=3):
+        from concurrent.futures import ThreadPoolExecutor
+        import torch
+
+        if type(slot_bytes) is not int or slot_bytes <= 0 or slots < 2 or threads < 1:
+            raise ValueError("Pinned transfer needs a positive slot size and at least two slots")
+        self._torch = torch
+        self._device = torch.device(device)
+        cuda = self._device.type == "cuda"
+        self._slots = [torch.empty(slot_bytes, dtype=torch.uint8, pin_memory=cuda) for _ in range(slots)]
+        self._events = [None] * slots
+        self._pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="sova-kv-io")
+        self.slot_bytes = slot_bytes
+
+    def _event(self):
+        if self._device.type != "cuda":
+            return None
+        event = self._torch.cuda.Event()
+        event.record()
+        return event
+
+    def _wait(self, slot):
+        if self._events[slot] is not None:
+            self._events[slot].synchronize()
+            self._events[slot] = None
+
+    def load(self, layout, layers, block_ids, geometry, tokens):
+        """Read each layer of the artifact and scatter it into its paged vLLM layer."""
+        dtype = getattr(self._torch, geometry.dtype)
+        shape = geometry.tensor_shape(tokens)
+        if len(layers) != len(layout.spans) or any(nbytes > self.slot_bytes for _, nbytes in layout.spans):
+            raise ValueError("Cache artifact does not fit the pinned slots or layer list")
+        count, pending = len(self._slots), {}
+
+        def fill(slot, index):
+            self._wait(slot)
+            begin, nbytes = layout.spans[index]
+            _full_pread(fd, memoryview(self._slots[slot].numpy())[:nbytes], layout.data_start + begin)
+
+        fd = os.open(layout.path, os.O_RDONLY)
+        try:
+            for index in range(min(count, len(layers))):
+                pending[index] = self._pool.submit(fill, index % count, index)
+            for index, layer in enumerate(layers):
+                slot = index % count
+                pending.pop(index).result()
+                _, nbytes = layout.spans[index]
+                host = self._slots[slot][:nbytes].view(dtype).view(shape)
+                write_pages(layer, block_ids, host.to(self._device, non_blocking=True))
+                self._events[slot] = self._event()
+                if index + count < len(layers):
+                    pending[index + count] = self._pool.submit(fill, slot, index + count)
+        except BaseException:
+            for future in pending.values():
+                future.cancel()
+            raise
+        finally:
+            for future in list(pending.values()):
+                try:
+                    future.result()
+                except Exception:
+                    pass
+            os.close(fd)
+
+    def export(self, writer, layers, block_ids):
+        """Gather each layer on the GPU and write it into a prepared artifact."""
+        fd, layout, count = writer.fileno(), writer.layout, len(self._slots)
+        pending = [None] * count
+
+        def flush(slot, index):
+            self._wait(slot)
+            begin, nbytes = layout.spans[index]
+            _full_pwrite(fd, memoryview(self._slots[slot].numpy())[:nbytes], layout.data_start + begin)
+
+        try:
+            for index, layer in enumerate(layers):
+                slot = index % count
+                if pending[slot] is not None:
+                    pending[slot].result()
+                row = read_pages(layer, block_ids)
+                _, nbytes = layout.spans[index]
+                if row.numel() * row.element_size() != nbytes or nbytes > self.slot_bytes:
+                    raise ValueError("Exported layer does not match the artifact layout")
+                self._slots[slot][:nbytes].view(row.dtype).view(row.shape).copy_(row, non_blocking=True)
+                self._events[slot] = self._event()
+                pending[slot] = self._pool.submit(flush, slot, index)
+        finally:
+            for future in pending:
+                if future is not None:
+                    future.result()
+
+    def close(self):
+        self._pool.shutdown(wait=True)
+
+
 def _block_indices(layer, block_ids):
     import torch
 
-    if (layer.ndim != 5 or layer.shape[1] != 2 or not block_ids
+    if (layer.ndim != 4 or not block_ids
             or len(set(block_ids)) != len(block_ids)
             or any(not 0 <= value < layer.shape[0] for value in block_ids)):
-        raise ValueError("Expected distinct block IDs in a block-major NHD KV layer")
+        raise ValueError("Expected distinct block IDs in a [blocks, heads, block_size, 2 * dim] KV layer")
     return torch.tensor(block_ids, dtype=torch.long, device=layer.device)
 
 
 def read_pages(layer, block_ids):
-    """Gather [blocks, 2, block_size, heads, dim] as [2, tokens, heads, dim]."""
+    """Gather vLLM 0.34 pages [blocks, heads, block_size, K|V] as [2, tokens, heads, dim].
+
+    vLLM 0.34 gives connectors the logical per-layer view [B, H, N, C] where C
+    packs the key and the value of one head. The physical order follows the
+    resolved layout (LBNHC for the NHD layout this connector requests).
+    """
+    import torch
+
     indices = _block_indices(layer, block_ids)
-    return layer.index_select(0, indices).transpose(0, 1).flatten(1, 2).contiguous()
+    pages = layer.index_select(0, indices)
+    blocks, heads, block_size, packed = pages.shape
+    tokens = pages.permute(0, 2, 1, 3).reshape(blocks * block_size, heads, packed)
+    dim = packed // 2
+    return torch.stack((tokens[..., :dim], tokens[..., dim:]))
 
 
 def write_pages(layer, block_ids, row):
-    """Scatter whole blocks into one paged vLLM layer."""
+    """Scatter [2, tokens, heads, dim] into whole blocks of one paged vLLM 0.34 layer."""
+    import torch
+
     indices = _block_indices(layer, block_ids)
-    if (tuple(row.shape) != (2, len(block_ids) * layer.shape[2], *layer.shape[3:])
-            or row.dtype != layer.dtype):
+    blocks, heads, block_size, packed = len(block_ids), layer.shape[1], layer.shape[2], layer.shape[3]
+    if (tuple(row.shape) != (2, blocks * block_size, heads, packed // 2)
+            or row.dtype != layer.dtype or packed % 2):
         raise ValueError("Cannot import a different block shape or dtype")
-    pages = row.to(device=layer.device).reshape(2, len(block_ids), *layer.shape[2:])
-    layer.index_copy_(0, indices, pages.transpose(0, 1).contiguous())
+    row = row.to(device=layer.device)
+    pages = torch.empty((blocks, block_size, heads, packed), dtype=layer.dtype, device=layer.device)
+    dim = packed // 2
+    pages[..., :dim] = row[0].view(blocks, block_size, heads, dim)
+    pages[..., dim:] = row[1].view(blocks, block_size, heads, dim)
+    layer.index_copy_(0, indices, pages.permute(0, 2, 1, 3))

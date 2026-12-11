@@ -52,14 +52,14 @@ class VllmHandoffTests(unittest.TestCase):
         self.layer_names = ("model.layers.0.self_attn.attn", "model.layers.1.self_attn.attn")
         self.geometry = CacheGeometry(1, 4, 2, "float16")
 
-    def engine(self, *, producer=False, consumer=False):
+    def engine(self, *, producer=False, consumer=False, **extra):
         import torch
 
         config = SimpleNamespace(
             kv_transfer_config=SimpleNamespace(
                 kv_connector_extra_config={"scope": "tenant-a", "checkpoint": "/models/test",
                                            "model_sha256": "a" * 64, "tokenizer_sha256": "b" * 64,
-                                           "cache_directory": self.root.name},
+                                           "cache_directory": self.root.name, **extra},
                 is_kv_producer=producer, is_kv_consumer=consumer, kv_load_failure_policy="recompute",
             ),
             cache_config=SimpleNamespace(enable_prefix_caching=False),
@@ -88,14 +88,52 @@ class VllmHandoffTests(unittest.TestCase):
                                num_scheduled_tokens={request_id: count},
                                kv_connector_block_state=SimpleNamespace(get_block_ids=lambda _: (blocks,)))
 
-    def test_chunked_native_export_receiving_blocks_and_recompute(self):
+    @staticmethod
+    def pages(values):
+        """A vLLM 0.34 layer view: logical [B, H, N, K|V] over physical [B, N, H, K|V] (LBNHC)."""
+        return values.reshape(8, 2, 1, 8).permute(0, 2, 1, 3)
+
+    def test_rejects_the_pre_034_block_layout(self):
         import torch
 
-        shape = (8, 2, 2, 1, 4)
-        source_layers = {name: torch.arange(128, dtype=torch.float16).reshape(shape) + i
+        engine = self.engine(producer=True)
+        old = {name: torch.zeros((8, 2, 2, 1, 4), dtype=torch.float16) for name in self.layer_names}
+        with self.assertRaisesRegex(ValueError, "Unexpected vLLM KV layout"):
+            engine.register_kv_caches(old)
+
+    def test_pages_round_trip_keys_and_values(self):
+        import torch
+
+        from kvverify.vllm_handoff import write_pages
+
+        layer = self.pages(torch.arange(128, dtype=torch.float16))
+        row = read_pages(layer, [3, 1])
+        self.assertEqual(tuple(row.shape), (2, 4, 1, 4))
+        # Token 0 of block 3 holds K then V for head 0 in its packed last dimension.
+        torch.testing.assert_close(row[0, 0, 0], layer[3, 0, 0, :4])
+        torch.testing.assert_close(row[1, 0, 0], layer[3, 0, 0, 4:])
+        torch.testing.assert_close(row[0, 3, 0], layer[1, 0, 1, :4])
+        target = self.pages(torch.zeros(128, dtype=torch.float16))
+        write_pages(target, [6, 0], row)
+        torch.testing.assert_close(read_pages(target, [6, 0]), row)
+        torch.testing.assert_close(target[6], layer[3])
+        self.assertEqual(int(torch.count_nonzero(target[1])), 0)
+
+    def test_chunked_native_export_receiving_blocks_and_recompute(self):
+        for transfer in ("baseline", "pinned"):
+            with self.subTest(transfer=transfer):
+                self.root = tempfile.TemporaryDirectory()
+                self.addCleanup(self.root.cleanup)
+                self._export_and_load(transfer)
+
+    def _export_and_load(self, transfer):
+        import torch
+
+        source_layers = {name: self.pages(torch.arange(128, dtype=torch.float16) + i)
                          for i, name in enumerate(self.layer_names)}
-        target_layers = {name: torch.zeros(shape, dtype=torch.float16) for name in self.layer_names}
-        source, target = self.engine(producer=True), self.engine(consumer=True)
+        target_layers = {name: self.pages(torch.zeros(128, dtype=torch.float16)) for name in self.layer_names}
+        source = self.engine(producer=True, transfer=transfer)
+        target = self.engine(consumer=True, transfer=transfer)
         source.register_kv_caches(source_layers)
         target.register_kv_caches(target_layers)
 
@@ -105,12 +143,18 @@ class VllmHandoffTests(unittest.TestCase):
         self.assertEqual(source.metadata.exports, [])
         source.metadata = source.build_connector_meta(self.step("req", 2, 3, [2, 5, 6], new=False))
         source.wait_for_save()
+        self.assertEqual(source.request_finished(export, [])[1],
+                         {"sova": {"op": "export", "status": "scheduled", "tokens": 4}})
 
         receive = self.request("load")
         self.assertEqual(target.get_num_new_matched_tokens(receive, 0), (4, False))
-        self.assertEqual(target.get_num_new_matched_tokens(self.request("load", scope="tenant-b"), 0), (0, False))
-        self.assertEqual(target.get_num_new_matched_tokens(self.request("load", tokens=(1, 99, 3, 4, 5)), 0),
-                         (0, False))
+        for request, reason in ((self.request("load", scope="tenant-b", request_id="scope"), "scope"),
+                                (self.request("load", tokens=(1, 99, 3, 4, 5), request_id="hash"), "no_artifact")):
+            with self.assertLogs("vllm.sova_cache_handoff", level="INFO") as logs:
+                self.assertEqual(target.get_num_new_matched_tokens(request, 0), (0, False))
+            self.assertIn(f"SOVA load miss reason={reason}", logs.output[0])
+            self.assertEqual(target.request_finished(request, [])[1],
+                             {"sova": {"op": "load", "status": "miss", "reason": reason}})
         blocks = SimpleNamespace(get_block_ids=lambda: ([1, 4, 7],))
         target.update_state_after_alloc(receive, blocks, 4)
         target.metadata = target.build_connector_meta(self.step("req", 4, 1, [1, 4, 7], new=True))
@@ -119,6 +163,8 @@ class VllmHandoffTests(unittest.TestCase):
         for name in self.layer_names:
             torch.testing.assert_close(read_pages(target_layers[name], [1, 4]), read_pages(source_layers[name], [2, 5]))
             self.assertEqual(int(torch.count_nonzero(target_layers[name][7])), 0)
+        self.assertEqual(target.request_finished(receive, [])[1],
+                         {"sova": {"op": "load", "status": "hit", "tokens": 4}})
 
         retry = self.request("load", request_id="retry")
         target.update_state_after_alloc(retry, blocks, 4)
@@ -131,6 +177,51 @@ class VllmHandoffTests(unittest.TestCase):
         self.assertEqual(target.get_num_new_matched_tokens(retry, 0), (0, False))
         target.request_finished(retry, [])
         self.assertNotIn("retry", target._attempted)
+
+    def test_pinned_writer_and_safetensors_reader_agree(self):
+        import torch
+
+        from kvverify.vllm_handoff import PinnedTransfer
+
+        key = CacheKey.from_tokens("tenant-a", "handoff", (1, 2, 3, 4), "a" * 64, "b" * 64)
+        layers = [self.pages(torch.arange(128, dtype=torch.float16) * (i + 1)) for i in range(2)]
+        pinned = PinnedTransfer(256, "cpu", slots=2, threads=2)
+        self.addCleanup(pinned.close)
+        writer = self.store.create_writer(key, self.geometry)
+        pinned.export(writer, layers, [5, 2])
+        writer.commit()
+        self.assertTrue(self.store.available(key, self.geometry))
+        for row, layer in zip(self.store.read(key, self.geometry), layers):
+            torch.testing.assert_close(row, read_pages(layer, [5, 2]))
+        # And the pinned reader loads a file written by safetensors.
+        other = CacheKey.from_tokens("tenant-a", "other", (1, 2, 3, 4), "a" * 64, "b" * 64)
+        self.store.put(other, self.geometry, tuple(read_pages(layer, [1, 7]) for layer in layers))
+        targets = [self.pages(torch.zeros(128, dtype=torch.float16)) for _ in range(2)]
+        pinned.load(self.store.layout(other, self.geometry), targets, [0, 3], self.geometry, 4)
+        for target, layer in zip(targets, layers):
+            torch.testing.assert_close(read_pages(target, [0, 3]), read_pages(layer, [1, 7]))
+        with open(self.store.path(other), "r+b") as stream:
+            stream.truncate(stream.seek(0, 2) - 2)
+        with self.assertRaisesRegex(ValueError, "data region"):
+            self.store.layout(other, self.geometry)
+
+    def test_prune_removes_expired_then_oldest(self):
+        import time
+
+        import torch
+
+        rows = tuple(torch.zeros((2, 4, 1, 4), dtype=torch.float16) for _ in range(2))
+        paths = []
+        for index in range(3):
+            key = CacheKey.from_tokens("tenant-a", f"h{index}", (1, 2, 3, 4), "a" * 64, "b" * 64)
+            paths.append(self.store.put(key, self.geometry, rows))
+            os.utime(paths[-1], (time.time() - 10 + index, time.time() - 10 + index))
+        size = paths[0].stat().st_size
+        self.assertEqual(self.store.prune(2 * size), size)
+        self.assertEqual([path.exists() for path in paths], [False, True, True])
+        os.utime(paths[1], (time.time() - 10_000, time.time() - 10_000))
+        self.assertEqual(self.store.prune(), size)
+        self.assertEqual([path.exists() for path in paths], [False, False, True])
 
     def test_mapped_artifact_has_correct_target_geometry_and_native_head(self):
         import torch

@@ -82,7 +82,7 @@ def compare(source, target, cache_directory, scope, prefix, source_suffix, targe
 
 
 def _loaded_token_counts(log_path, handoff_id):
-    match = re.compile(r"SOVA loaded (\d+) external KV tokens handoff_id="
+    match = re.compile(r"SOVA loaded (\d+) external KV tokens (?:\S+ )*handoff_id="
                        + re.escape(handoff_id) + r"\s*$")
     with Path(log_path).open(errors="replace") as stream:
         return [int(result[1]) for line in stream if (result := match.search(line))]
