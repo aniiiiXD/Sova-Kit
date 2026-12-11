@@ -111,7 +111,7 @@ class SovaKVConnector(KVConnectorBase_V1):
         if type(self._max_tokens) is not int or self._max_tokens < self._block_size:
             raise ValueError("max_prefix_tokens must allow at least one KV block")
         self._store = CacheStore(extra["cache_directory"], ttl_seconds=extra.get("ttl_seconds", 900))
-        self._transfer_mode = extra.get("transfer", "baseline")
+        self._transfer_mode = extra.get("transfer", "layered")
         if self._transfer_mode not in _TRANSFERS:
             raise ValueError(f"transfer must be one of {_TRANSFERS}")
         self._max_cache_bytes = extra.get("max_cache_bytes")

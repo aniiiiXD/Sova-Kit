@@ -45,7 +45,9 @@ The lightweight registry uses bounded, expiring native caches in one process.
 
 ## Run Cache Handoff with vLLM
 
-The research project in this module includes a vLLM 0.34.0 connector for exporting native KV blocks and loading a prepared prefix into a receiver. It supports a same-checkpoint control and an experimental Qwen3 mapper path. The CPU tests pass. Live GPU validation is pending.
+The research project in this module includes a vLLM 0.34.0 connector for exporting native KV blocks and loading a prepared prefix into a receiver. It supports a same-checkpoint control and an experimental Qwen3 mapper path.
+
+The same-checkpoint path was validated on a GPU on 2026-12-11: two vLLM servers sharing one L4 running Qwen3-1.7B. Across 80 paired requests, each generating 64 greedy tokens, the handoff output matched the full-prompt output token for token. Loading the prefix into a second server cut time to first token from 1.73 s to 0.22 s at 16K tokens and from 0.73 s to 0.11 s at 8K. vLLM's own prefix cache is still faster inside a single server (52 ms and 37 ms), so the handoff is useful only when the worker runs in another engine or process. The cross-model mapper path has not been run on a GPU.
 
 [vLLM developer guide](kv-cache-transfer/VLLM_HANDOFF.md) · [Connector code](kv-cache-transfer/kvverify/vllm_connector.py)
 

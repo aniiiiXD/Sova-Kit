@@ -2,7 +2,7 @@
 
 Run one shared prefix through a source model, then reuse its KV state when a receiver handles a follow-up. The connector exports native KV blocks, the mapper prepares blocks in the receiver's layout when the models differ, and vLLM loads the prepared prefix before processing the receiver's suffix.
 
-**Status.** The connector and mapper bridge passed the local CPU suite. The two-worker GPU identity check and live quality and latency benchmarks are pending. The first implementation targets vLLM 0.34.0, dense full-attention Qwen3 models, matching tokenizers, and FP16 or BF16 KV. Each model runs with one CUDA worker on the same host. [vLLM connector interface](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/distributed/kv_transfer/kv_connector/v1/base.py)
+**Status.** The same-checkpoint handoff was validated on a GPU on 2026-12-11. See [Live same-model results](#live-same-model-results). The cross-model mapper path has passed only the local CPU suite. The first implementation targets vLLM 0.34.0, dense full-attention Qwen3 models, matching tokenizers, and FP16 or BF16 KV. Each model runs with one CUDA worker on the same host. [vLLM connector interface](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/distributed/kv_transfer/kv_connector/v1/base.py)
 
 ## How a handoff works
 
@@ -157,6 +157,40 @@ print(json.dumps(report, indent=2))
 
 The client exports the source prefix and optional native receiver head, prepares the mapped artifact, and sends the receiver's load request. Confirm the handoff ID in the receiver log. The `preparation_ms` field includes the export requests and mapper preparation. Target `ttft_ms` starts at the receiver request.
 
+## Live same-model results
+
+Two runs on `ml.g6.xlarge` (one NVIDIA L4, 4 vCPUs, 16 GiB RAM, PCIe Gen4 x16) ran vLLM 0.34.0 with Qwen3-1.7B at revision `70d244cc` in BF16, using `--enforce-eager` and `--max-num-batched-tokens 2048`. Two servers shared the GPU. The source S ran with prefix caching enabled. The receiver R ran with prefix caching disabled. The shared prefix was 8,192 or 16,384 tokens of this repository's source code. Each of the 23 worker tasks used its own suffix. Every request generated 64 greedy tokens, with `ignore_eos` set. Each arm ran 20 timed reps after 3 warmups, and the arm order rotated each rep. Times are measured at the client over local HTTP streaming.
+
+**Correctness.** Every comparison of 64 tokens was token-identical: 160 of 160 handoffs against cold full-prompt output, 160 of 160 prefix-cache requests against cold output, 160 of 160 freshly exported handoffs against the exporting server's own output, and 80 of 80 cold outputs across server restarts. No BF16 near-ties appeared. Each misdirected load came back as an explicit miss in `kv_transfer_params.sova` and matched the cold output: a wrong scope (`scope`), a changed prefix token (`no_artifact`), an unknown ID (`no_artifact`), an unaligned prefix (`prefix_length`) and a truncated artifact (`no_artifact`). An artifact with intact metadata but zeroed layer-0 tensors was loaded silently and changed the output. Artifacts carry no content checksum, so the private cache directory must be trusted.
+
+**Speed.** The table shows TTFT in milliseconds, median and p90, from run 2 (`sova-cache-live-20261211-201050-9c06`). Total time adds about 1.33 s of decoding in every arm.
+
+| Arm | 8K | 16K |
+| --- | --- | --- |
+| Cold full prefill on R | 734 / 745 | 1,729 / 1,747 |
+| Handoff into R, `layered` (default) | 113 / 115 | 216 / 221 |
+| Handoff into R, `pinned` | 133 / 137 | 240 / 244 |
+| vLLM prefix cache on S, hits only | 37 / 39 | 52 / 55 |
+| Handoff into R right after export, `layered` | 113 / 115 | 219 / 222 |
+
+Within one engine, vLLM's prefix cache beats the handoff by 75 ms at 8K and 163 ms at 16K, which is the cost of copying the prefix's KV state. The handoff pays off when the next worker runs in another engine or process: there it is 6.5 times faster than cold prefill at 8K and 8.0 times faster at 16K. At 16K the prefix cache on S missed 4 of 20 requests in every phase, because the fresh-prefix arms evicted the prefix from the shared GPU's cache. An exported artifact is a file and is not evicted by GPU memory pressure.
+
+Publishing has a cost on the source. With `pinned` or `layered` transfer, an export adds about 90 ms to the source request at 8K and about 0.8 s at 16K. The original copy path added 0.65 s and 2.4 s.
+
+**Transfer paths.** Choose one with `transfer` in `kv_connector_extra_config`.
+
+| `transfer` | Load 16K, ms | Export 16K, ms | Notes |
+| --- | --- | --- | --- |
+| `baseline` | 206 (artifact in page cache); about 2,000 right after export | 2,495 | `safetensors` read and write with pageable copies |
+| `pinned` | 188 | 985–1,058 | Page-locked slots, overlapped `pread` and `pwrite`, asynchronous copies |
+| `layered` | 189 | 1,085 | `pinned`, loaded on a side stream with each attention layer waiting only for its own layer. This hides the suffix forward and is the default. |
+
+A 16K load moves 1.8 GiB, about 9.6 GB/s, and is limited by the host reading the file. A load right after a 16K export varied between runs, with a median of 368 ms for `pinned` in run 2 and 187 ms in run 1. A host with more memory, or a direct GPU-to-GPU path, should remove that variation. Neither has been tested.
+
+`max_cache_bytes` deletes expired artifacts and then the oldest artifacts after each export. The `timing` setting logs synchronized transfer durations.
+
+Full tables: [run 1, baseline against pinned](reports/sova-cache-live-20261211-131810-7eaa/RESULTS.md) and [run 2, pinned against layered](reports/sova-cache-live-20261211-201050-9c06/RESULTS.md). The benchmark job is in `cloud/cache_live_submit.py`, `cloud/cache_live_worker.py` and `cloud/cache_live_collect.py`.
+
 ## Verify changes and measure them
 
 | Check | Evidence to collect |
@@ -166,7 +200,7 @@ The client exports the source prefix and optional native receiver head, prepares
 | Live identity | Receiver log confirms the expected hit. Cached and native outputs agree for the same model and prompt. |
 | Live cross-model | Score the same held-out agent tasks with normal prefill, native prefix caching, and mapped handoff. Record the fraction of eligible requests that actually hit. |
 
-The local suite passed 259 tests, including the connector lifecycle with a vLLM interface double, the mapper on tiny CPU tensors, and the identity probe's ability to reject a silent cache miss. From the mapper environment, run the targeted tests offline.
+The local suite passed 263 tests, including the connector lifecycle with a vLLM interface double, the mapper on tiny CPU tensors, and the identity probe's ability to reject a silent cache miss. From the mapper environment, run the targeted tests offline.
 
 ~~~sh
 KVVERIFY_TORCH_SMOKE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
