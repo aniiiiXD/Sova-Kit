@@ -1,81 +1,95 @@
-<h1 align="center">
-  <img src="docs/brand/hero.svg" alt="Sova-Kit. From recorded agent work to a change you can verify and ship." width="100%">
-</h1>
+# Sova-Kit
 
-Sova-Kit is a toolkit for teams building agents. Inspect how an agent handled a task, verify a change against the outcomes that matter, reuse model context across workers, and make editable films that show the product in action.
+Infrastructure for running LLM agents: trace what an agent did, test a change on fixed cases before it ships, and cut the cost of agents that read the same long context.
 
-## The loop
+Everything here is a Python library (no CLI) or a small Node tool. Results below are measured on real GPUs unless marked as a simulation. Each one links to its raw report.
 
-<img src="docs/brand/loop.svg" alt="The Sova-Kit loop. A run is traced by SwitchIt. SwitchUp proposes one change from a reviewed correction, replays the active and proposed versions on the same pinned cases, and you activate it. The next run carries the new version." width="100%">
+## Results
 
-A change has to earn its place. It must repair a failure you observed and pass every required check, on cases that were pinned before the change was written. You decide when it goes live, and `api.rollback_update` takes it back.
+### Cache Handoff: one engine reads the context, another reuses it
 
-## Modules
+One vLLM engine reads a long prompt and saves its KV cache. A second, separate engine loads that cache and continues instead of re-reading. Outputs are checked token for token against a cold read.
 
-<a href="SwitchIt/README.md"><img src="SwitchIt/docs/banner.svg" alt="SwitchIt. Follow an agent run from the request to its outcome." width="100%"></a>
+Setup: Qwen3-8B (BF16), vLLM 0.34.0, eager mode, 1× NVIDIA L4 per engine on an AWS ml.g6.12xlarge. Median of 20 timed runs after 3 warmups, 64 greedy tokens. Run [`03df`](optimization/sova-cache-handoff/kv-cache-transfer/reports/sova-cache-live-20261212-071912-03df/RESULTS.md).
 
-**Use it when** you need to understand an agent run or prepare to switch providers. **You get** a trace with the request, model and tool steps, and the outcomes the source can verify. [SwitchIt guide](SwitchIt/README.md)
+| Context | TTFT cold | TTFT with handoff | Speed-up | TPS cold / handoff | Output identical to cold |
+|---|---|---|---|---|---|
+| 8K tokens | 2,578 ms | 218 ms | 11.8× | 14.9 / 14.9 | 20/20 |
+| 32K tokens | 14,678 ms | 613 ms | 24.0× | 12.2 / 12.2 | 20/20 |
 
-<a href="SwitchUp/README.md"><img src="SwitchUp/docs/banner.svg" alt="SwitchUp. Replay a change on the same cases before it ships." width="100%"></a>
+Task accuracy, QuALITY dev set, 30 long-article questions, strict single-letter scoring:
 
-**Use it when** you have a failed decision and a reviewed correction to try. **You get** a comparison on fixed cases, versioned instruction changes, and a separate LoRA training pilot. [SwitchUp guide](SwitchUp/README.md)
+| | Accuracy | Median TTFT |
+|---|---|---|
+| Engine reads the article itself | 23/30 (76.7%) | 2,020 ms |
+| Engine loads the cache another engine saved | 23/30 (76.7%), same answer on 30/30 | 209 ms |
 
-<a href="video-harness/README.md"><img src="video-harness/docs/banner.svg" alt="Video Harness. Editable product films, built with your agent." width="100%"></a>
+Integrity: each saved cache carries per-layer checksums. Zeroed, bit-flipped, truncated, mismatched and old-format caches are refused and the request is recomputed. On the GPU, 17 of 17 such checks passed, and every recomputed answer matched a cold read. Checksum cost: about 3–5 ms per load.
 
-**Use it when** you need to show a real workflow for a launch, onboarding, or a design review. **You get** an editable film project, a local preview, and an MP4 export. [Video Harness guide](video-harness/README.md)
+Earlier runs: Qwen3-1.7B on one L4, 6.5× (8K) and 8.0× (16K), 80/80 identical ([`9c06`](optimization/sova-cache-handoff/kv-cache-transfer/reports/sova-cache-live-20261211-201050-9c06/RESULTS.md)). Qwen3-8B at 16K, 21.4×, 20/20 identical ([`fe55`](optimization/sova-cache-handoff/kv-cache-transfer/reports/sova-cache-live-20261211-224641-fe55/RESULTS.md)).
 
-<a href="optimization/sova-cache-handoff/README.md"><img src="optimization/sova-cache-handoff/docs/banner.svg" alt="Cache Handoff. Reuse the context your workers share." width="100%"></a>
+Limits:
+- If the same engine already holds the context, vLLM's own prefix cache is faster (92 ms at 8K, 137 ms at 32K). The handoff is for a different engine or machine.
+- Synchronous loads were replaced by asynchronous ones to make failure recovery correct. That raised 8K handoff TTFT from 148 ms to 218 ms.
+- CUDA graphs, models above 8B, and transfer between machines are not measured yet.
 
-**Use it when** workers using the same model start from a common block of context. **You get** native KV state that the engine can copy and reuse for a matching token prefix. [Cache Handoff guide](optimization/sova-cache-handoff/README.md)
+### Small model reads, large model answers: does not pass yet
 
-**Prefix Stabilizer** puts the stable parts of a chat request first and moves timestamps, git status and other changing lines to the end, so prefix caches can reuse more. [Prefix Stabilizer guide](optimization/sova-prefix-stabilizer/README.md)
+Qwen3-0.6B reads the document, a learned mapper converts its cache, and Qwen3-1.7B answers. 1× NVIDIA A10G, QuALITY dev 100 ([`5de7`](optimization/sova-cache-handoff/kv-cache-transfer/reports/sova-kvb-repair-20261211-203737-5de7/RESULTS.md)).
 
-## Try it
+| Setup | Accuracy | Speed vs large model alone |
+|---|---|---|
+| Large model alone | 59% | 1.00× |
+| Small model reads, mapper, large model answers | 54% | 1.19× |
+| Small model alone | 46% | 1.81× |
 
-These need Python 3.10 or later and no other packages. Run them from the kit root.
+The bar was at most 3 points below the large model. It is 5 points below (95% interval −12 to +2), so this path is research, not a feature.
+
+### Prefix Stabilizer (simulation)
+
+Reorders a chat request so stable parts come first and changing parts (timestamps, IDs, git status) move to the end, without dropping text. On 355 synthetic agent requests, the share of each request reusable from a prefix cache went from 0.7% to 91.6% (OpenAI format, `tail` placement) and from 15.6% to 91.7% (Anthropic format). Character counts on synthetic sessions, not real traffic. Effect on model output not measured. [Report](optimization/sova-prefix-stabilizer/reports/sim-2026-12-12/RESULTS.md)
+
+## Components
+
+| Path | What it does | State |
+|---|---|---|
+| [`SwitchIt/`](SwitchIt/README.md) | Turns agent runs into traces: request, model and tool steps, verifiable outcomes. | 0.3.0. Standard library only. |
+| [`SwitchUp/`](SwitchUp/README.md) | Proposes one instruction change from a reviewed correction, replays old and new on the same pinned cases, activates or rolls back. | Works locally. LoRA training code exists; no GPU training run yet. |
+| [`optimization/sova-cache-handoff/`](optimization/sova-cache-handoff/README.md) | KV cache export/import between vLLM engines, with checksums and fallback. | Measured on GPU (above). Developer preview. |
+| [`optimization/sova-prefix-stabilizer/`](optimization/sova-prefix-stabilizer/README.md) | Makes request prefixes stable for prefix caching. | Simulation only. |
+| [`video-harness/`](video-harness/README.md) | Builds editable product walkthrough videos from a JSON timeline. | Early release. Node.js 22+. |
+
+## Quick start
+
+Python 3.10+. No other packages are needed for these.
 
 ```sh
 python -m pip install ./SwitchIt
-```
+python -c "from switchit import api; print(api.run_pipeline(demo=True, state_dir='/tmp/switchit-demo')['report']['html'])"
 
-SwitchIt and SwitchUp are a Python library with no command line; coding agents call `switchit.api`, and a UI will build on the same functions. This runs the whole SwitchIt pipeline offline on synthetic data:
-
-```python
-from switchit import api
-
-result = api.run_pipeline(demo=True, state_dir="/tmp/switchit-demo")
-print(result["report"]["html"])
-```
-
-[API reference](SwitchIt/docs/api-reference.md) · [From the old commands](SwitchIt/docs/api-migration.md)
-
-```sh
 python -m pip install ./optimization/sova-cache-handoff
 python -m sova_cache_handoff.demo
 ```
 
-The cache demo runs offline on synthetic data and processes 76 tokens cold. With a shared prefix of 53 tokens it processes the remaining 23.
+The cache demo runs offline on synthetic state. The GPU benchmarks need vLLM and an NVIDIA GPU. See [`VLLM_HANDOFF.md`](optimization/sova-cache-handoff/kv-cache-transfer/VLLM_HANDOFF.md) for the connector, the artifact format and how to launch a run. Each report records its own setup.
 
-Video Harness needs Node.js 22 or later. Its guide goes from `vh init` to an MP4. [Video Harness setup](video-harness/README.md#install-and-try)
+API docs: [SwitchIt API reference](SwitchIt/docs/api-reference.md).
 
-## From a trace to an improvement
+## Tests
 
-If a support agent cancels an order before checking approval, use SwitchIt to find the request, the cancellation call, and its effect. Give SwitchUp the reviewed correction and compare the active and proposed instructions on the same cases. After verifying the change, use Video Harness to show the approval step in a product walkthrough. [Trace guide](SwitchIt/Traces/README.md) · [Improvement guide](SwitchUp/docs/switchup.md) · [Film workflow](video-harness/README.md)
+CI runs each component's tests on every push ([`verify.yml`](.github/workflows/verify.yml)).
 
-## Where it stands
+```sh
+cd optimization/sova-cache-handoff/kv-cache-transfer && python -m unittest discover -s tests
+cd optimization/sova-prefix-stabilizer && python -m unittest discover -s tests
+```
 
-| Part | State |
-| --- | --- |
-| SwitchIt | Version 0.3.0. The core runs on the Python standard library alone. |
-| SwitchUp, instruction changes | Works locally: prepare a round, propose, replay, activate and roll back. |
-| SwitchUp, weight changes | The training code and launch bundle are in the kit. Daydream, a laptop rehearsal with a small random model, passes. No GPU training run has happened yet. [Deep Dream setup](SwitchUp/LoRA-Route/README.md#deep-dream-from-traces) |
-| Video Harness | Early developer release. There is no hosted service. |
-| Cache Handoff | Developer preview. It runs inside one Python process, and the offline demo uses synthetic state. |
+GPU-only paths are skipped without torch/vLLM and are covered by the live runs above.
 
-## Data directory
+## Data
 
-SwitchIt and SwitchUp store generated data in the sibling `Sova-Kit-data/` directory. `traces/` holds the recorded evidence and audits. `runs/sagemaker/` holds the input bundle for each training job. `workspace/` holds local captures and improvement rounds. Set `SOVA_KIT_DATA_DIR` to use a different data root.
+Generated traces, runs and workspaces go to the sibling directory `Sova-Kit-data/` (override with `SOVA_KIT_DATA_DIR`), never into this repo.
 
 ## Architecture
 
-![Sova-Kit architecture showing how captured events become reviewed evidence, how SwitchUp replays a change, and where trace and run data are stored.](docs/sova-kit-modules.svg)
+![How captured events become reviewed evidence, how SwitchUp replays a change, and where trace and run data are stored.](docs/sova-kit-modules.svg)
