@@ -39,6 +39,42 @@ def stats(values):
             "min": round(min(values), 2), "max": round(max(values), 2), "mean": round(statistics.fmean(values), 2)}
 
 
+def tps(row):
+    """Decode tokens per second after the first token: (tokens - 1) / (total - TTFT)."""
+    tokens = len(row.get("token_ids") or [])
+    decode_ms = row.get("total_ms", 0) - row.get("ttft_ms", 0)
+    return (tokens - 1) / (decode_ms / 1000) if tokens > 1 and decode_ms > 0 else None
+
+
+def accuracy_summary(rows):
+    """Strict-letter QuALITY accuracy, cold vs handoff, on the same questions."""
+    by = defaultdict(dict)
+    for row in rows:
+        if row.get("arm") in ("acc_cold", "acc_handoff"):
+            by[row["question_id"]][row["arm"]] = row
+    pairs = [arms for arms in by.values() if len(arms) == 2]
+    if not pairs:
+        return None
+    n = len(pairs)
+    cold = sum(arms["acc_cold"]["correct"] for arms in pairs)
+    hand = sum(arms["acc_handoff"]["correct"] for arms in pairs)
+    hits = sum((arms["acc_handoff"].get("sova") or {}).get("status") == "hit" for arms in pairs)
+    return {"questions": n, "cold_correct": cold, "handoff_correct": hand,
+            "cold_accuracy_pct": round(100 * cold / n, 1), "handoff_accuracy_pct": round(100 * hand / n, 1),
+            "handoff_hits": hits,
+            "identical_answers": sum(arms["acc_handoff"]["same_as_cold"] for arms in pairs),
+            "cold_only_correct": sum(arms["acc_cold"]["correct"] and not arms["acc_handoff"]["correct"]
+                                     for arms in pairs),
+            "handoff_only_correct": sum(arms["acc_handoff"]["correct"] and not arms["acc_cold"]["correct"]
+                                        for arms in pairs),
+            "cold_format_valid": sum(arms["acc_cold"]["format_valid"] for arms in pairs),
+            "handoff_format_valid": sum(arms["acc_handoff"]["format_valid"] for arms in pairs),
+            "prefix_tokens_median": quantile([arms["acc_handoff"]["prefix_tokens"] for arms in pairs], 0.5),
+            "cold_ttft_ms": stats([arms["acc_cold"]["ttft_ms"] for arms in pairs]),
+            "handoff_ttft_ms": stats([arms["acc_handoff"]["ttft_ms"] for arms in pairs]),
+            "skipped": sum(row.get("arm") == "acc_skipped" for row in rows)}
+
+
 def divergence(left, right):
     for index, (a, b) in enumerate(zip(left, right)):
         if a != b:
@@ -95,6 +131,8 @@ def merge_attempts(attempts):
     for unit in units:
         phase, length = unit["phase"], str(unit["length"])
         rows.extend(unit["rows"])
+        if unit.get("kind") == "accuracy":
+            continue
         files = phase_files.get(phase, [])
         latest = files[-1] if files else {}
         merged = phases.setdefault(phase, {
@@ -143,6 +181,7 @@ def summarize(raw):
         speed.setdefault(phase, {}).setdefault(str(length), {})[arm] = {
             "ttft_ms": stats([item["ttft_ms"] for item in items]),
             "total_ms": stats([item["total_ms"] for item in items]),
+            "tps": stats([tps(item) for item in items]),
             "sova_status": dict(statuses),
             "cached_tokens": stats([item.get("cached_tokens") for item in items]),
         }
@@ -233,6 +272,8 @@ def summarize(raw):
                 "apc_hit_ttft_median_ms": round(quantile(hits, 0.5), 2) if hits else None,
                 "fresh_handoff_ttft_median_ms": (arms.get("handoff_fresh") or {}).get("ttft_ms", {}).get("median"),
                 "source_export_ttft_median_ms": (arms.get("source_export") or {}).get("ttft_ms", {}).get("median"),
+                "cold_ttft_p90_ms": cold["ttft_ms"]["p90"], "handoff_ttft_p90_ms": handoff["ttft_ms"]["p90"],
+                "cold_tps": cold.get("tps"), "handoff_tps": handoff.get("tps"),
                 "cold_total_median_ms": cold["total_ms"]["median"],
                 "handoff_total_median_ms": handoff["total_ms"]["median"],
                 "artifact_bytes": (phases.get(phase, {}).get("artifact_bytes") or {}).get(length)}
@@ -247,7 +288,9 @@ def summarize(raw):
     return {"attempt": attempt.name, "attempts": [path.name for path in attempts], "environment": {k: environment.get(k) for k in
                                                      ("nvidia_smi", "gpu_topology", "packages", "cpu_count",
                                                       "cuda_compat", "instance", "config", "gpu_count")},
-            "phases": meta, "headline": headline, "speed": speed, "paired": paired, "output_identity": identity,
+            "phases": meta, "headline": headline, "speed": speed,
+            "accuracy": {phase: accuracy_summary([row for row in rows if row.get("phase") == phase])
+                         for phase in sorted({row.get("phase") for row in rows if row.get("phase")})}, "paired": paired, "output_identity": identity,
             "cold_across_restarts": cross, "fallback_checks": checks, "transfer_logs": transfers}
 
 
@@ -267,6 +310,32 @@ def markdown(job, summary, billing):
             lines.append(f"  - error: {item['error'][:300]}")
     lines.append("")
     for phase, lengths in summary.get("headline", {}).items():
+        identity = summary["output_identity"].get(phase, {})
+        lines += [f"## Accuracy, TTFT, TPS `{phase}`", "",
+                  "TTFT and TPS are median / p90 over the timed reps. TPS = (generated tokens - 1) / "
+                  "(total time - TTFT), 64 greedy tokens with ignore_eos. Identity is the 64-token output of the "
+                  "handoff compared with cold on the same prompt.", "",
+                  "| Context | Cold TTFT ms | Handoff TTFT ms | Cold TPS | Handoff TPS | Identical to cold |",
+                  "|---|---|---|---|---|---|"]
+        for length, h in lengths.items():
+            ident = identity.get(length, {}).get("handoff_vs_cold") or {}
+            ct, ht = h.get("cold_tps") or {}, h.get("handoff_tps") or {}
+            lines.append(f"| {length} | {h['cold_ttft_median_ms']} / {h.get('cold_ttft_p90_ms')} | "
+                         f"{h['handoff_ttft_median_ms']} / {h.get('handoff_ttft_p90_ms')} | "
+                         f"{ct.get('median')} / {ct.get('p90')} | {ht.get('median')} / {ht.get('p90')} | "
+                         f"{ident.get('identical')}/{ident.get('pairs')} |")
+        acc = (summary.get("accuracy") or {}).get(phase)
+        lines.append("")
+        if acc:
+            lines += [f"Task accuracy (QuALITY dev, strict single-letter answer, greedy, same {acc['questions']} "
+                      f"questions): cold {acc['cold_correct']}/{acc['questions']} ({acc['cold_accuracy_pct']}%), "
+                      f"handoff {acc['handoff_correct']}/{acc['questions']} ({acc['handoff_accuracy_pct']}%); "
+                      f"handoff hits {acc['handoff_hits']}/{acc['questions']}, identical answers "
+                      f"{acc['identical_answers']}/{acc['questions']}, cold-only correct {acc['cold_only_correct']}, "
+                      f"handoff-only correct {acc['handoff_only_correct']}; median shared prefix "
+                      f"{acc['prefix_tokens_median']} tokens.", ""]
+        else:
+            lines += ["Task accuracy: not measured in this run (no accuracy arm).", ""]
         lines += [f"## Headline `{phase}`", "", "| Context | Cold TTFT | Handoff TTFT | Saved | Speed-up "
                   "(paired) | APC TTFT (hits/requests, hit-only median) | Fresh handoff | Source export | "
                   "Cold total | Handoff total | Artifact |", "|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -300,7 +369,7 @@ def markdown(job, summary, billing):
             lines += [f"Microbench `{phase}` failed: {bench.get('error')}", ""]
     for phase, lengths in summary["speed"].items():
         lines += [f"## Phase `{phase}`", "", "| Prefix | Arm | n | TTFT median ms | TTFT p90 ms | Total median ms "
-                  "| Total p90 ms | SOVA status |", "|---|---|---|---|---|---|---|---|"]
+                  "| Total p90 ms | TPS median | TPS p90 | SOVA status |", "|---|---|---|---|---|---|---|---|---|---|"]
         for length, arms in lengths.items():
             for arm in ARMS:
                 if arm in arms and not arms[arm]["ttft_ms"]:
@@ -309,7 +378,8 @@ def markdown(job, summary, billing):
                     item = arms[arm]
                     lines.append(f"| {length} | {arm} | {item['ttft_ms']['n']} | {item['ttft_ms']['median']} | "
                                  f"{item['ttft_ms']['p90']} | {item['total_ms']['median']} | "
-                                 f"{item['total_ms']['p90']} | {json.dumps(item['sova_status'])} |")
+                                 f"{item['total_ms']['p90']} | {(item.get('tps') or {}).get('median')} | "
+                                 f"{(item.get('tps') or {}).get('p90')} | {json.dumps(item['sova_status'])} |")
         lines += ["", "Paired per rep:", ""]
         for length, values in summary["paired"].get(phase, {}).items():
             for name, item in values.items():

@@ -40,6 +40,20 @@ INSTANCES = {  # instance: GPUs
 }
 SAGEMAKER_CLI_MODEL = ROOT / "artifacts" / "aws-cli-model"
 TRACK = "A"
+# Frozen QuALITY dev split shared with track B (never the official test split).
+QUALITY_REFERENCE = Path("/Users/anixd/Documents/self/Sova-Kit/optimization/sova-cache-handoff/kv-cache-transfer/"
+                         "datasets/reference-benchmarks-v1")
+QUALITY_FILE = "processed/quality/dev-100.jsonl"
+
+
+def quality_file():
+    manifest = json.loads((QUALITY_REFERENCE / "manifest.json").read_text())
+    if manifest.get("official_test_accessed") is not False:
+        raise ValueError("Reference manifest must record that the official test split was never read")
+    path = QUALITY_REFERENCE / QUALITY_FILE
+    if sha(path) != manifest["processed"][QUALITY_FILE]["sha256"]:
+        raise ValueError("QuALITY dev file does not match its manifest")
+    return path
 
 
 def redact(text, account_id):
@@ -88,6 +102,8 @@ def bundle(path, config):
     files = {p.relative_to(ROOT).as_posix(): p for p in sorted((ROOT / "kvverify").glob("*.py"))}
     for name in ("cache_live_worker.py", "cache_live_bootstrap.sh"):
         files[f"cloud/{name}"] = ROOT / "cloud" / name
+    if config.get("accuracy"):
+        files["cloud/quality-dev-100.jsonl"] = quality_file()
     with tempfile.TemporaryDirectory() as temporary:
         frozen = Path(temporary) / "cache-live-config.json"
         frozen.write_text(json.dumps(config, indent=2) + "\n")
@@ -110,7 +126,10 @@ def submit(args):
               "max_model_len": args.max_model_lens[0], "max_model_lens": args.max_model_lens,
               "max_tokens": 64, "warmup_reps": 3, "timed_reps": args.reps, "fallback_checks": True,
               "phases": phases, "units": ["cold", "handoff", "apc", "fresh_pair"] if gpus > 1 else None,
-              "deadline_reserve_seconds": 420}
+              "deadline_reserve_seconds": 420,
+              "accuracy": ({"dataset": "QuALITY dev-100 (frozen, reference-benchmarks-v1)", "n": args.accuracy_n,
+                            "max_tokens": 8, "scoring": "free_generation_strict_correct"}
+                           if args.accuracy_n else None)}
     if gpus > 1:
         config.update(gpus={"source": 0, "receiver": 1, "exporter": 2}, microbench_gpu=3,
                       source_memory=args.gpu_memory, receiver_memory=args.gpu_memory)
@@ -236,6 +255,8 @@ def main():
     parser.add_argument("--phases", nargs="+", default=["layered"],
                         help="transfer[:graphs], e.g. layered or layered:graphs")
     parser.add_argument("--gpu-memory", type=float, default=0.92)
+    parser.add_argument("--accuracy-n", type=int, default=0,
+                        help="QuALITY dev questions answered cold and through a handoff (0 = none)")
     parser.add_argument("--volume-gb", type=int, default=60)
     parser.add_argument("--track-cap", type=float, default=20.0)
     parser.add_argument("--submit", action="store_true")

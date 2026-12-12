@@ -89,6 +89,25 @@ class VllmHandoffTests(unittest.TestCase):
                                kv_connector_block_state=SimpleNamespace(get_block_ids=lambda _: (blocks,)))
 
     @staticmethod
+    def receive(target, request_id, timeout=10):
+        """One engine step after the background load: (finished ids, invalid blocks) of that pass.
+
+        vLLM requires failed blocks no later than the pass that reports the request finished.
+        """
+        import time
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            _, finished = target.get_finished(set())
+            errors = target.get_block_ids_with_load_errors()
+            if finished:
+                return finished, errors
+            if errors:
+                raise AssertionError("Load errors reported before the request finished receiving")
+            time.sleep(0.01)
+        raise AssertionError(f"{request_id} never finished receiving")
+
+    @staticmethod
     def pages(values):
         """A vLLM 0.34 layer view: logical [B, H, N, K|V] over physical [B, N, H, K|V] (LBNHC)."""
         return values.reshape(8, 2, 1, 8).permute(0, 2, 1, 3)
@@ -147,7 +166,8 @@ class VllmHandoffTests(unittest.TestCase):
                          {"sova": {"op": "export", "status": "scheduled", "tokens": 4}})
 
         receive = self.request("load")
-        self.assertEqual(target.get_num_new_matched_tokens(receive, 0), (4, False))
+        # Loads are asynchronous, so a failed load is undone before the worker runs the request.
+        self.assertEqual(target.get_num_new_matched_tokens(receive, 0), (4, True))
         for request, reason in ((self.request("load", scope="tenant-b", request_id="scope"), "scope"),
                                 (self.request("load", tokens=(1, 99, 3, 4, 5), request_id="hash"), "no_artifact")):
             with self.assertLogs("vllm.sova_cache_handoff", level="INFO") as logs:
@@ -157,11 +177,12 @@ class VllmHandoffTests(unittest.TestCase):
                              {"sova": {"op": "load", "status": "miss", "reason": reason}})
         blocks = SimpleNamespace(get_block_ids=lambda: ([1, 4, 7],))
         target.update_state_after_alloc(receive, blocks, 4)
-        target.metadata = target.build_connector_meta(self.step("req", 4, 1, [1, 4, 7], new=True))
+        # The waiting request is not scheduled this step, but its load is in the metadata.
+        waiting = self.step("other", 0, 1, [0], new=True)
+        target.metadata = target.build_connector_meta(waiting)
+        self.assertEqual([load.request_id for load in target.metadata.loads], ["req"])
         target.start_load_kv(None)
-        for name in self.layer_names:
-            target.wait_for_layer_load(name)
-        self.assertEqual(target.get_block_ids_with_load_errors(), set())
+        self.assertEqual(self.receive(target, "req"), ({"req"}, set()))
         for name in self.layer_names:
             torch.testing.assert_close(read_pages(target_layers[name], [1, 4]), read_pages(source_layers[name], [2, 5]))
             self.assertEqual(int(torch.count_nonzero(target_layers[name][7])), 0)
@@ -170,14 +191,12 @@ class VllmHandoffTests(unittest.TestCase):
 
         retry = self.request("load", request_id="retry")
         target.update_state_after_alloc(retry, blocks, 4)
-        target.metadata = target.build_connector_meta(self.step("retry", 4, 1, [1, 4, 7], new=True))
+        target.metadata = target.build_connector_meta(waiting)
         target._store.path(target.metadata.loads[0].key).unlink()
         with self.assertLogs("vllm.sova_cache_handoff", level="WARNING"):
             target.start_load_kv(None)
-            for name in self.layer_names:
-                target.wait_for_layer_load(name)
-            errors = target.get_block_ids_with_load_errors()
-        self.assertEqual(errors, {1, 4})
+            finished, errors = self.receive(target, "retry")
+        self.assertEqual((finished, errors), ({"retry"}, {1, 4}))
         self.assertEqual(target.get_block_ids_with_load_errors(), set())
         self.assertEqual(target.get_num_new_matched_tokens(retry, 0), (0, False))
         self.assertEqual(target.build_connector_worker_meta().failures, {"retry": "no_artifact"})
@@ -201,16 +220,18 @@ class VllmHandoffTests(unittest.TestCase):
                 stream.seek(layout.data_start + begin)
                 stream.write(data)
             tampered = self.request("load", request_id=f"tampered-{damage}")
-            self.assertEqual(target.get_num_new_matched_tokens(tampered, 0), (4, False))
+            self.assertEqual(target.get_num_new_matched_tokens(tampered, 0), (4, True))
             target.update_state_after_alloc(tampered, blocks, 4)
-            target.metadata = target.build_connector_meta(self.step(tampered.request_id, 4, 1, [1, 4, 7], new=True))
+            target.metadata = target.build_connector_meta(waiting)
             with self.assertLogs("vllm.sova_cache_handoff", level="WARNING") as logs:
                 target.start_load_kv(None)
-                for name in self.layer_names:
-                    target.wait_for_layer_load(name)
-                errors = target.get_block_ids_with_load_errors()
+                finished, errors = self.receive(target, tampered.request_id)
             self.assertIn("reason=checksum", logs.output[0])
-            self.assertEqual(errors, {1, 4})
+            # Reported in the same pass as the finished receive, so vLLM resets the waiting
+            # request to zero computed tokens before the worker ever runs it.
+            self.assertEqual((finished, errors), ({tampered.request_id}, {1, 4}))
+            # After the reset vLLM asks again; the connector must not load a second time.
+            self.assertEqual(target.get_num_new_matched_tokens(tampered, 0), (0, False))
             meta = target.build_connector_worker_meta()
             self.assertEqual(meta.failures, {tampered.request_id: "checksum"})
             target.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
@@ -291,11 +312,13 @@ class VllmHandoffTests(unittest.TestCase):
             self.store.read(key, self.geometry)
         self.assertEqual(refused.exception.reason, "checksum")
 
-    def test_layered_connector_requires_piecewise_cuda_graphs(self):
+    def test_loads_never_wait_inside_the_forward(self):
+        # Loads finish before the request is scheduled, so nothing waits per layer and
+        # full CUDA graphs need no piecewise split for this connector.
         connector = connector_type()
-        self.assertTrue(connector.requires_piecewise_for_cudagraph({}))
-        self.assertTrue(connector.requires_piecewise_for_cudagraph({"transfer": "layered"}))
-        self.assertFalse(connector.requires_piecewise_for_cudagraph({"transfer": "pinned"}))
+        self.assertNotIn("requires_piecewise_for_cudagraph", vars(connector))
+        engine = self.engine(consumer=True)
+        self.assertIsNone(engine.wait_for_layer_load("model.layers.0.self_attn.attn"))
 
     def test_pinned_writer_and_safetensors_reader_agree(self):
         import torch

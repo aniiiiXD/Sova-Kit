@@ -126,7 +126,7 @@ def protocol_fingerprint(config, identity, tokenizer_sha):
     """What must match before a stored unit can be reused."""
     protocol = {key: config.get(key) for key in ("model", "max_tokens", "warmup_reps", "timed_reps",
                                                   "fallback_checks", "units", "gpus", "source_memory",
-                                                  "receiver_memory", "microbench_gpu")}
+                                                  "receiver_memory", "microbench_gpu", "accuracy")}
     return json_digest({"protocol": protocol, "checkpoint_sha256": identity["sha256"],
                         "tokenizer_sha256": tokenizer_sha})
 
@@ -273,16 +273,16 @@ def tail(path, lines=60):
         return ""
 
 
-def complete(server, tokens, *, salt=SCOPE, sova=None, max_tokens=None):
+def complete(server, tokens, *, salt=SCOPE, sova=None, max_tokens=None, ignore_eos=True):
     body = {"model": "qwen", "prompt": list(tokens), "max_tokens": max_tokens or CONFIG["max_tokens"],
-            "temperature": 0, "ignore_eos": True, "add_special_tokens": False, "logprobs": 2,
+            "temperature": 0, "ignore_eos": ignore_eos, "add_special_tokens": False, "logprobs": 2,
             "return_token_ids": True, "stream": True, "stream_options": {"include_usage": True},
             "cache_salt": salt}
     if sova is not None:
         body["kv_transfer_params"] = {"sova": sova}
     request = Request(server.url + "/v1/completions", data=json.dumps(body).encode(),
                       headers={"Content-Type": "application/json"})
-    token_ids, margins, first_ms, usage, transfer = [], [], None, None, None
+    token_ids, margins, first_ms, usage, transfer, finish = [], [], None, None, None, None
     start = time.perf_counter()
     with urlopen(request, timeout=300) as stream:
         for raw in stream:
@@ -302,6 +302,8 @@ def complete(server, tokens, *, salt=SCOPE, sova=None, max_tokens=None):
             for choice in chunk.get("choices", []):
                 if choice.get("kv_transfer_params") is not None:
                     transfer = choice["kv_transfer_params"]
+                if choice.get("finish_reason"):
+                    finish = choice["finish_reason"]
                 new = choice.get("token_ids") or []
                 if new and first_ms is None:
                     first_ms = (time.perf_counter() - start) * 1000
@@ -315,7 +317,8 @@ def complete(server, tokens, *, salt=SCOPE, sova=None, max_tokens=None):
     details = (usage or {}).get("prompt_tokens_details") or {}
     return {"ttft_ms": first_ms, "total_ms": total_ms, "token_ids": token_ids, "margins": margins,
             "cached_tokens": details.get("cached_tokens"), "prompt_tokens": (usage or {}).get("prompt_tokens"),
-            "sova": (transfer or {}).get("sova") if isinstance(transfer, dict) else None}
+            "sova": (transfer or {}).get("sova") if isinstance(transfer, dict) else None,
+            "finish_reason": finish}
 
 
 def corpus_tokens(tokenizer):
@@ -668,7 +671,7 @@ def start_servers(phase, identity, fingerprint, transfer, eager, lengths, max_mo
             # One GPU each: start all at once.
             for name, port, apc, memory, role in roles:
                 servers[name] = Server(name, port, apc, memory,
-                                       connector_config(role, identity, fingerprint, transfer, max(lengths)),
+                                       connector_config(role, identity, fingerprint, transfer, max([*lengths, 16384])),
                                        OUT / f"{name}-{phase}.log", gpu=gpus[name], eager=eager,
                                        max_model_len=max_model_len)
             for name in servers:
@@ -677,7 +680,7 @@ def start_servers(phase, identity, fingerprint, transfer, eager, lengths, max_mo
             # A shared GPU: start one after another so memory profiling sees the first server.
             for name, port, apc, memory, role in roles:
                 servers[name] = Server(name, port, apc, memory,
-                                       connector_config(role, identity, fingerprint, transfer, max(lengths)),
+                                       connector_config(role, identity, fingerprint, transfer, max([*lengths, 16384])),
                                        OUT / f"{name}-{phase}.log", eager=eager, max_model_len=max_model_len)
                 startups[f"{name}_startup_s"] = servers[name].wait()
     except BaseException:
@@ -685,6 +688,74 @@ def start_servers(phase, identity, fingerprint, transfer, eager, lengths, max_mo
             server.stop()
         raise
     return servers, startups
+
+
+QUALITY_FILE = ROOT / "cloud" / "quality-dev-100.jsonl"
+
+
+def quality_prompt(tokenizer, example):
+    """Chat prompt tokens and the block-aligned prefix that ends inside or at the article.
+
+    The shared prefix is the instruction and the article; the question and options follow it,
+    like a worker task appended to shared context.
+    """
+    letters = sorted(example["choices"])
+    head = f"Read the article, then answer the question.\n\n{example['context'].strip()}\n\n"
+    tail = (f"Question: {example['question'].strip()}\n"
+            + "".join(f"{letter}. {example['choices'][letter].strip()}\n" for letter in letters)
+            + f"Answer with one letter ({', '.join(letters)}) and nothing else.")
+
+    def render(content):
+        return tokenizer.apply_chat_template([{"role": "user", "content": content}], tokenize=False,
+                                             add_generation_prompt=True, enable_thinking=False)
+
+    full = render(head + tail)
+    tokens = tokenizer.encode(full, add_special_tokens=False)
+    shared = tokenizer.encode(full[:full.index(head) + len(head)], add_special_tokens=False)
+    common = next((i for i, (a, b) in enumerate(zip(shared, tokens)) if a != b), min(len(shared), len(tokens)))
+    return tokens, common // BLOCK * BLOCK
+
+
+def run_accuracy(bench, unit, examples, max_prefix):
+    """Answer each question cold and through a fresh handoff on the receiver; score both.
+
+    Greedy decoding, up to `max_tokens` tokens, stopping at end of sequence. A strict answer is
+    exactly one option letter (kvverify.quality.generation_metrics).
+    """
+    from kvverify.quality import generation_metrics
+
+    settings = CONFIG["accuracy"]
+    done = {row["question_id"] for row in unit["rows"] if row.get("arm") == "acc_handoff"}
+    for index, example in enumerate(examples):
+        if example["id"] in done:
+            continue
+        bench.check_stop()
+        tokens, prefix = quality_prompt(bench.tokenizer, example)
+        if not 0 < prefix <= max_prefix:
+            bench.record(arm="acc_skipped", length=0, rep=index, warmup=False, question_id=example["id"],
+                         reason=f"prefix {prefix} outside 1..{max_prefix}")
+            continue
+        handoff_id = f"acc-{bench.phase}-{index}"
+        common = dict(max_tokens=settings["max_tokens"], ignore_eos=False)
+        cold = complete(bench.receiver, tokens, **common)
+        complete(bench.exporter, tokens, sova={"op": "export", "id": handoff_id, "prefix_tokens": prefix},
+                 max_tokens=1)
+        handoff = complete(bench.receiver, tokens, sova={"op": "load", "id": handoff_id, "prefix_tokens": prefix},
+                           **common)
+        bench.store.path(bench.key(handoff_id, tokens[:prefix])).unlink(missing_ok=True)
+        for arm, result in (("acc_cold", cold), ("acc_handoff", handoff)):
+            text = bench.tokenizer.decode(result["token_ids"], skip_special_tokens=True)
+            finish = {"stop": "eos", "length": "length"}.get(result.get("finish_reason"), "unknown")
+            metrics = generation_metrics(text, example["answer"], list(example["choices"]), finish)
+            bench.record(arm=arm, length=0, rep=index, warmup=False, question_id=example["id"],
+                         prefix_tokens=prefix, prompt_len=len(tokens), text=text, gold=example["answer"],
+                         correct=metrics["free_generation_strict_correct"],
+                         format_valid=metrics["free_generation_format_valid"],
+                         same_as_cold=result["token_ids"] == cold["token_ids"], **result)
+        unit["timed_done"] = len(done) + 1
+        done.add(example["id"])
+        save_unit(unit)
+        status(phase=bench.phase, stage="accuracy", question=index)
 
 
 def server_log_offsets(phase):
@@ -746,9 +817,13 @@ def run_phase(spec, tokenizer, identity, fingerprint, deadline, stored, protocol
     units = {length: stored.get(unit_name(phase, length)) or new_unit(phase, length, protocol)
              for length in lengths}
     todo = [length for length in lengths if not units[length]["complete"]]
+    accuracy = None
+    if CONFIG.get("accuracy"):
+        accuracy = stored.get(f"{phase}-accuracy") or dict(new_unit(phase, 0, protocol),
+                                                           name=f"{phase}-accuracy", kind="accuracy")
     result["resumed"] = {str(length): units[length]["timed_done"] for length in lengths
                          if unit_name(phase, length) in stored}
-    if not todo:
+    if not todo and (accuracy is None or accuracy["complete"]):
         log(f"{phase}: all units already complete")
         result.update(ok=True, skipped="complete")
         write_json(OUT / f"phase-{phase}.json", result)
@@ -784,6 +859,21 @@ def run_phase(spec, tokenizer, identity, fingerprint, deadline, stored, protocol
         bench = Bench(phase, tokenizer, identity, fingerprint, servers["source"], servers["receiver"],
                       servers.get("exporter"), lengths=lengths, deadline=deadline)
         result["corpus_tokens"] = len(bench.corpus)
+        if accuracy is not None and not accuracy["complete"]:
+            examples = [json.loads(line) for line in QUALITY_FILE.read_text().splitlines()
+                        if line.strip()][:CONFIG["accuracy"]["n"]]
+            offsets = server_log_offsets(phase)
+            accuracy["attempts"] = sorted(set(accuracy["attempts"]) | {OUT.name})
+            bench.unit = accuracy
+            try:
+                status(phase=phase, stage="accuracy")
+                run_accuracy(bench, accuracy, examples, max([*todo, *lengths, 16384]))
+                accuracy["complete"] = True
+                log(f"{phase}: accuracy done")
+            finally:
+                bench.unit = None
+                accuracy["logs"][OUT.name] = unit_logs(phase, offsets)
+                save_unit(accuracy)
         for length in todo:
             units[length]["max_model_len"] = result["max_model_len"]
             run_unit(bench, units[length], length)

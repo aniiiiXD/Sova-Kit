@@ -49,6 +49,8 @@ The research project in this module includes a vLLM 0.34.0 connector for exporti
 
 The same-checkpoint path was validated on a GPU on 2026-12-11: two vLLM servers sharing one L4 running Qwen3-1.7B. Across 80 paired requests, each generating 64 greedy tokens, the handoff output matched the full-prompt output token for token. Loading the prefix into a second server cut time to first token from 1.73 s to 0.22 s at 16K tokens and from 0.73 s to 0.11 s at 8K. vLLM's own prefix cache is still faster inside a single server (52 ms and 37 ms), so the handoff is useful only when the worker runs in another engine or process. The cross-model mapper path has not been run on a GPU.
 
+With Qwen3-8B on separate L4 GPUs (2026-12-12), the handoff cut time to first token from 2.63 s to 0.15 s at 8K and from 5.95 s to 0.28 s at 16K. Decoding speed was unchanged (14.9 and 13.9 tokens/s), and 40 of 40 outputs matched cold. Artifacts now carry per-layer checksums. That run showed a damaged artifact being detected but then recomputed wrongly, and at 32K it crashed the receiver. Loads are now asynchronous to fix this. The fix has not yet been verified on a GPU. Details are in the [vLLM guide](kv-cache-transfer/VLLM_HANDOFF.md#qwen3-8b-on-separate-gpus-sova-cache-live-20261211-224641-fe55).
+
 [vLLM developer guide](kv-cache-transfer/VLLM_HANDOFF.md) · [Connector code](kv-cache-transfer/kvverify/vllm_connector.py)
 
 [API diagram](sova-cache-handoff-devx.svg)

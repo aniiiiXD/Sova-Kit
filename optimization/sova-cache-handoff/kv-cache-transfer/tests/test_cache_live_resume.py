@@ -132,6 +132,65 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(result["skipped"], "complete")
 
 
+class ChatTokenizer:
+    """Character-level stand-in for a chat tokenizer."""
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+        return "<|user|>" + messages[0]["content"] + "<|assistant|>"
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(ch) for ch in text]
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(chr(i) for i in ids)
+
+
+class AccuracyTests(unittest.TestCase):
+    EXAMPLE = {"id": "q1", "context": "x" * 300, "question": "Which?", "answer": "B",
+               "choices": {"A": "one", "B": "two", "C": "three", "D": "four"}}
+
+    def test_prompt_prefix_is_block_aligned_and_stops_before_the_question(self):
+        tokens, prefix = worker.quality_prompt(ChatTokenizer(), self.EXAMPLE)
+        text = "".join(chr(t) for t in tokens)
+        self.assertEqual(prefix % worker.BLOCK, 0)
+        self.assertLess(prefix, text.index("Question:"))
+        self.assertGreater(prefix, text.index("x" * 300))
+
+    def test_accuracy_scores_cold_and_handoff_on_the_same_question(self):
+        root = Path(tempfile.mkdtemp())
+        (root / "run" / "kv").mkdir(parents=True, mode=0o700)
+        config = dict(CONFIG, accuracy={"n": 1, "max_tokens": 8})
+        answers = {"cold": [ord("B")], "load": [ord("C")]}
+
+        def answer(server, tokens, **kwargs):
+            op = (kwargs.get("sova") or {}).get("op")
+            result = fake_complete(server, tokens, **kwargs)
+            result.update(token_ids=answers["load" if op == "load" else "cold"], finish_reason="stop")
+            return result
+
+        with patch.object(worker, "CONFIG", config), patch.object(worker, "CKPT", root), \
+                patch.object(worker, "RUN", root / "run"), patch.object(worker, "OUT", root / "attempt-1"), \
+                patch.object(worker, "complete", answer), patch.object(worker, "status", lambda **fields: None):
+            bench = worker.Bench("layered", ChatTokenizer(), IDENTITY, "c" * 64, "S", "R", lengths=[64])
+            unit = dict(worker.new_unit("layered", 0, "f"), name="layered-accuracy", kind="accuracy")
+            bench.unit = unit
+            worker.run_accuracy(bench, unit, [self.EXAMPLE], 16384)
+            # A resumed attempt does not ask the same question again.
+            worker.run_accuracy(bench, unit, [self.EXAMPLE], 16384)
+        rows = {row["arm"]: row for row in unit["rows"]}
+        self.assertEqual(len(unit["rows"]), 2)
+        self.assertTrue(rows["acc_cold"]["correct"])
+        self.assertFalse(rows["acc_handoff"]["correct"])
+        self.assertFalse(rows["acc_handoff"]["same_as_cold"])
+        summary = collect.accuracy_summary(unit["rows"])
+        self.assertEqual((summary["cold_accuracy_pct"], summary["handoff_accuracy_pct"]), (100.0, 0.0))
+        self.assertEqual((summary["cold_only_correct"], summary["handoff_hits"]), (1, 1))
+
+    def test_tps_counts_decode_tokens_after_the_first(self):
+        self.assertEqual(collect.tps({"token_ids": list(range(64)), "ttft_ms": 100.0, "total_ms": 4300.0}), 15.0)
+        self.assertIsNone(collect.tps({"token_ids": [1], "ttft_ms": 1.0, "total_ms": 2.0}))
+
+
 class MergeTests(unittest.TestCase):
     def test_collector_merges_units_from_every_attempt(self):
         raw = Path(tempfile.mkdtemp())

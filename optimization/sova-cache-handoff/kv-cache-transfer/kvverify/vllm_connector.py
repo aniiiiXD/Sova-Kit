@@ -1,5 +1,6 @@
 """vLLM 0.34.0 V1 connector for single-host SOVA cache handoffs."""
 from contextlib import nullcontext
+import queue
 from dataclasses import dataclass, field
 from importlib.metadata import version
 import logging
@@ -33,18 +34,6 @@ logger = logging.getLogger("vllm.sova_cache_handoff")
 _VLLM_VERSION = "0.34.0"
 _ARTIFACT_ERRORS = (OSError, ValueError, SafetensorError, RuntimeError)
 _TRANSFERS = ("baseline", "pinned", "layered")
-_LAYER_WAIT_SECONDS = 120
-
-
-class _LayeredLoad:
-    """One step's background load; each layer has a host flag and a CUDA event."""
-
-    def __init__(self, layers):
-        self.ready = [threading.Event() for _ in range(layers)]
-        self.events = [None] * layers
-        self.thread = None
-        self.failed = False
-
 
 
 @dataclass(frozen=True)
@@ -145,7 +134,11 @@ class SovaKVConnector(KVConnectorBase_V1):
         self._timing = extra.get("timing", False) is True
         self._pinned = None
         self._side_stream = None
-        self._layered = None
+        # Receives run on one background thread; results are collected by get_finished.
+        self._recv_queue = None
+        self._recv_thread = None
+        self._recv_lock = threading.Lock()
+        self._recv_done = {}
 
         self._loads = {}
         self._outcomes = {}
@@ -224,7 +217,12 @@ class SovaKVConnector(KVConnectorBase_V1):
             self._record_miss(request, refusal)
             return 0, False
         self._outcomes[request.request_id] = {"op": "load", "status": "hit", "tokens": key.tokens}
-        return key.tokens, False
+        # Asynchronous: the request waits in WAITING_FOR_REMOTE_KVS until the worker has loaded
+        # and verified every layer. If that fails, vLLM resets the request before the worker
+        # has any state for it, so it is recomputed from the first token. (A synchronous load
+        # failure is rolled back only on the scheduler in vLLM 0.34; the GPU model runner keeps
+        # its advanced token count and emits tokens computed from the wrong positions.)
+        return key.tokens, True
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         request_id = request.request_id
@@ -255,11 +253,11 @@ class SovaKVConnector(KVConnectorBase_V1):
         starts.update((row.req_id, row.num_computed_tokens) for row in scheduler_output.scheduled_new_reqs)
         block_state = scheduler_output.kv_connector_block_state
         meta = SovaMetadata()
+        # Async loads are not in num_scheduled_tokens: the request waits for the load first.
+        meta.loads.extend(self._loads.values())
+        self._loads.clear()
         for request_id, scheduled in scheduler_output.num_scheduled_tokens.items():
-            load = self._loads.pop(request_id, None)
-            if load is not None:
-                meta.loads.append(load)
-            elif (key := self._exports.get(request_id)) is not None:
+            if (key := self._exports.get(request_id)) is not None:
                 if starts[request_id] + scheduled < key.tokens:
                     continue
                 groups = block_state.get_block_ids(request_id) if block_state is not None else None
@@ -283,11 +281,6 @@ class SovaKVConnector(KVConnectorBase_V1):
         failures, self._failures = self._failures, {}
         return SovaWorkerMetadata(failures) if failures else None
 
-    @classmethod
-    def requires_piecewise_for_cudagraph(cls, extra_config):
-        # Layered loads wait per layer inside the forward; that must run outside a captured graph.
-        return extra_config.get("transfer", "layered") == "layered"
-
     def request_finished(self, request, block_ids):
         """Return the SOVA outcome in the response's kv_transfer_params."""
         self._loads.pop(request.request_id, None)
@@ -310,8 +303,8 @@ class SovaKVConnector(KVConnectorBase_V1):
             first = self._cache_layers[self._layers[0]]
             slot = 2 * self._max_tokens * self._geometry.heads * self._geometry.head_dim * first.element_size()
             self._pinned = PinnedTransfer(slot, first.device)
-            if self._transfer_mode == "layered" and first.device.type == "cuda":
-                self._side_stream = torch.cuda.Stream(first.device)
+        if self._cache_layers[self._layers[0]].device.type == "cuda":
+            self._side_stream = torch.cuda.Stream(self._cache_layers[self._layers[0]].device)
 
     def _layer_list(self):
         return [self._cache_layers[name] for name in self._layers]
@@ -323,120 +316,84 @@ class SovaKVConnector(KVConnectorBase_V1):
 
     @torch.inference_mode()
     def start_load_kv(self, forward_context, **kwargs):
+        """Queue this step's loads for the background receive thread."""
         if not self.has_connector_metadata():
             return
         loads = self._get_connector_metadata().loads
-        if self._transfer_mode == "layered" and loads:
-            self._start_layered(loads)
+        if not loads:
             return
+        ready = None
+        if self._side_stream is not None:
+            # Work already queued on the main stream (block zeroing) must finish before our writes.
+            ready = torch.cuda.Event()
+            ready.record()
+        if self._recv_thread is None:
+            self._recv_queue = queue.Queue()
+            self._recv_thread = threading.Thread(target=self._receive_loop, name="sova-kv-recv", daemon=True)
+            self._recv_thread.start()
         for transfer in loads:
-            started = perf_counter()
-            try:
-                hash_ms = 0.0
-                if self._pinned is not None:
-                    layout = self._store.layout(transfer.key, self._geometry)
-                    self._pinned.load(layout, self._layer_list(), transfer.blocks, self._geometry,
-                                      transfer.key.tokens)
-                    hash_ms = self._pinned.last_hash_seconds * 1_000
-                else:
-                    rows = self._store.read(transfer.key, self._geometry)
-                    for name, row in zip(self._layers, rows):
-                        write_pages(self._cache_layers[name], transfer.blocks, row)
-                logger.info("SOVA loaded %d external KV tokens transfer=%s ms=%.2f hash_ms=%.2f handoff_id=%s",
-                            transfer.key.tokens, self._transfer_mode, self._elapsed_ms(started), hash_ms,
-                            transfer.key.handoff_id)
-            except _ARTIFACT_ERRORS as error:
-                self._load_failed(transfer, error)
+            self._recv_queue.put((transfer, ready))
 
-    def _load_failed(self, transfer, error):
-        reason = _failure_reason(error)
-        self._invalid_blocks.update(transfer.blocks)
-        if transfer.request_id:
-            self._failures[transfer.request_id] = reason
-        logger.warning("SOVA cache load failed reason=%s (%s); vLLM will recompute handoff_id=%s",
-                       reason, type(error).__name__, transfer.key.handoff_id)
-
-    def _start_layered(self, loads):
-        """Load in a background thread on a side stream; the forward waits per layer."""
-        state = _LayeredLoad(len(self._layers))
+    def _receive_loop(self):
         layers = self._layer_list()
-        remaining = [len(loads)] * len(self._layers)
         cuda = self._side_stream is not None
-        ready_on_main = None
         if cuda:
-            # Blocks zeroed earlier on the main stream must be cleared before we write them.
-            ready_on_main = torch.cuda.Event()
-            ready_on_main.record()
-
-        def finished_layer(index, event):
-            state.events[index] = event
-            remaining[index] -= 1
-            if remaining[index] == 0:
-                state.ready[index].set()
-
-        def work():
-            started = perf_counter()
+            torch.cuda.set_device(layers[0].device)
+        while (item := self._recv_queue.get()) is not None:
+            transfer, ready = item
+            reason, started = None, perf_counter()
             try:
+                with torch.inference_mode(), (torch.cuda.stream(self._side_stream) if cuda else nullcontext()):
+                    if ready is not None:
+                        self._side_stream.wait_event(ready)
+                    hash_ms = 0.0
+                    if self._pinned is not None:
+                        layout = self._store.layout(transfer.key, self._geometry)
+                        self._pinned.load(layout, layers, transfer.blocks, self._geometry, transfer.key.tokens)
+                        hash_ms = self._pinned.last_hash_seconds * 1_000
+                    else:
+                        rows = self._store.read(transfer.key, self._geometry)
+                        for layer, row in zip(layers, rows):
+                            write_pages(layer, transfer.blocks, row)
                 if cuda:
-                    torch.cuda.set_device(layers[0].device)
-                    self._side_stream.wait_event(ready_on_main)
-                for transfer in loads:
-                    try:
-                        with torch.inference_mode(), (torch.cuda.stream(self._side_stream) if cuda
-                                                      else nullcontext()):
-                            layout = self._store.layout(transfer.key, self._geometry)
-                            self._pinned.load(layout, layers, transfer.blocks, self._geometry,
-                                              transfer.key.tokens, after_layer=finished_layer)
-                        if self._timing and cuda:
-                            self._side_stream.synchronize()
-                        logger.info("SOVA loaded %d external KV tokens transfer=layered ms=%.2f hash_ms=%.2f "
-                                    "handoff_id=%s", transfer.key.tokens, (perf_counter() - started) * 1_000,
-                                    self._pinned.last_hash_seconds * 1_000, transfer.key.handoff_id)
-                    except _ARTIFACT_ERRORS as error:
-                        state.failed = True
-                        self._load_failed(transfer, error)
-            finally:
-                for flag in state.ready:
-                    flag.set()
+                    # The scheduler runs the request once it is reported; the data must be in place.
+                    self._side_stream.synchronize()
+                logger.info("SOVA loaded %d external KV tokens transfer=%s ms=%.2f hash_ms=%.2f handoff_id=%s",
+                            transfer.key.tokens, self._transfer_mode, (perf_counter() - started) * 1_000,
+                            hash_ms, transfer.key.handoff_id)
+            except _ARTIFACT_ERRORS as error:
+                reason = _failure_reason(error)
+                logger.warning("SOVA cache load failed reason=%s (%s); vLLM will recompute handoff_id=%s",
+                               reason, type(error).__name__, transfer.key.handoff_id)
+            except BaseException as error:  # noqa: BLE001  never leave a request waiting forever
+                reason = "load_error"
+                logger.exception("SOVA cache load crashed (%s) handoff_id=%s", type(error).__name__,
+                                 transfer.key.handoff_id)
+            with self._recv_lock:
+                self._recv_done[transfer.request_id] = (transfer.blocks, reason)
 
-        state.thread = threading.Thread(target=work, name="sova-kv-layered", daemon=True)
-        self._layered = state
-        state.thread.start()
-
-    def _finish_layered(self):
-        state, self._layered = self._layered, None
-        if state is not None and state.thread is not None:
-            state.thread.join()
-            if self._side_stream is not None:
-                torch.cuda.current_stream().wait_stream(self._side_stream)
+    def get_finished(self, finished_req_ids):
+        """Report finished receives; failed blocks are reported in this same pass."""
+        with self._recv_lock:
+            done, self._recv_done = self._recv_done, {}
+        for request_id, (blocks, reason) in done.items():
+            if reason is not None:
+                self._invalid_blocks.update(blocks)
+                self._failures[request_id] = reason
+        return None, (set(done) or None)
 
     def get_block_ids_with_load_errors(self):
-        self._finish_layered()
         errors, self._invalid_blocks = self._invalid_blocks, set()
         return errors
 
     def wait_for_layer_load(self, layer_name):
-        state = self._layered
-        index = self._layer_index.get(layer_name) if state is not None else None
-        if index is None:
-            return
-        if not state.ready[index].wait(_LAYER_WAIT_SECONDS):
-            logger.warning("SOVA layer %s did not load in time; vLLM will recompute", layer_name)
-            for transfer in self._get_connector_metadata().loads:
-                self._invalid_blocks.update(transfer.blocks)
-                if transfer.request_id:
-                    self._failures[transfer.request_id] = "timeout"
-            return
-        event = state.events[index]
-        if event is not None and not state.failed:
-            torch.cuda.current_stream().wait_event(event)
+        pass
 
     def save_kv_layer(self, layer_name, kv_layer, attn_metadata, **kwargs):
         pass
 
     @torch.inference_mode()
     def wait_for_save(self):
-        self._finish_layered()
         if not self.has_connector_metadata():
             return
         for transfer in self._get_connector_metadata().exports:
@@ -465,6 +422,9 @@ class SovaKVConnector(KVConnectorBase_V1):
                                type(error).__name__, transfer.key.handoff_id)
 
     def shutdown(self):
-        self._finish_layered()
+        if self._recv_thread is not None:
+            self._recv_queue.put(None)
+            self._recv_thread.join()
+            self._recv_thread = None
         if self._pinned is not None:
             self._pinned.close()
