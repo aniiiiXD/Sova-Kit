@@ -35,7 +35,7 @@ def connector_type():
     with patch.dict(sys.modules, {
         name: module,
         "vllm.distributed.kv_transfer.kv_connector.v1.base": SimpleNamespace(
-            KVConnectorBase_V1=ConnectorBase, KVConnectorMetadata=object),
+            KVConnectorBase_V1=ConnectorBase, KVConnectorMetadata=object, KVConnectorWorkerMetadata=object),
         "vllm.v1.kv_cache_interface": SimpleNamespace(FullAttentionSpec=AttentionSpec),
     }):
         spec.loader.exec_module(module)
@@ -87,6 +87,25 @@ class VllmHandoffTests(unittest.TestCase):
         return SimpleNamespace(scheduled_new_reqs=added, scheduled_cached_reqs=cached,
                                num_scheduled_tokens={request_id: count},
                                kv_connector_block_state=SimpleNamespace(get_block_ids=lambda _: (blocks,)))
+
+    @staticmethod
+    def receive(target, request_id, timeout=10):
+        """One engine step after the background load: (finished ids, invalid blocks) of that pass.
+
+        vLLM requires failed blocks no later than the pass that reports the request finished.
+        """
+        import time
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            _, finished = target.get_finished(set())
+            errors = target.get_block_ids_with_load_errors()
+            if finished:
+                return finished, errors
+            if errors:
+                raise AssertionError("Load errors reported before the request finished receiving")
+            time.sleep(0.01)
+        raise AssertionError(f"{request_id} never finished receiving")
 
     @staticmethod
     def pages(values):
@@ -147,7 +166,8 @@ class VllmHandoffTests(unittest.TestCase):
                          {"sova": {"op": "export", "status": "scheduled", "tokens": 4}})
 
         receive = self.request("load")
-        self.assertEqual(target.get_num_new_matched_tokens(receive, 0), (4, False))
+        # Loads are asynchronous, so a failed load is undone before the worker runs the request.
+        self.assertEqual(target.get_num_new_matched_tokens(receive, 0), (4, True))
         for request, reason in ((self.request("load", scope="tenant-b", request_id="scope"), "scope"),
                                 (self.request("load", tokens=(1, 99, 3, 4, 5), request_id="hash"), "no_artifact")):
             with self.assertLogs("vllm.sova_cache_handoff", level="INFO") as logs:
@@ -157,11 +177,12 @@ class VllmHandoffTests(unittest.TestCase):
                              {"sova": {"op": "load", "status": "miss", "reason": reason}})
         blocks = SimpleNamespace(get_block_ids=lambda: ([1, 4, 7],))
         target.update_state_after_alloc(receive, blocks, 4)
-        target.metadata = target.build_connector_meta(self.step("req", 4, 1, [1, 4, 7], new=True))
+        # The waiting request is not scheduled this step, but its load is in the metadata.
+        waiting = self.step("other", 0, 1, [0], new=True)
+        target.metadata = target.build_connector_meta(waiting)
+        self.assertEqual([load.request_id for load in target.metadata.loads], ["req"])
         target.start_load_kv(None)
-        for name in self.layer_names:
-            target.wait_for_layer_load(name)
-        self.assertEqual(target.get_block_ids_with_load_errors(), set())
+        self.assertEqual(self.receive(target, "req"), ({"req"}, set()))
         for name in self.layer_names:
             torch.testing.assert_close(read_pages(target_layers[name], [1, 4]), read_pages(source_layers[name], [2, 5]))
             self.assertEqual(int(torch.count_nonzero(target_layers[name][7])), 0)
@@ -170,18 +191,134 @@ class VllmHandoffTests(unittest.TestCase):
 
         retry = self.request("load", request_id="retry")
         target.update_state_after_alloc(retry, blocks, 4)
-        target.metadata = target.build_connector_meta(self.step("retry", 4, 1, [1, 4, 7], new=True))
+        target.metadata = target.build_connector_meta(waiting)
         target._store.path(target.metadata.loads[0].key).unlink()
         with self.assertLogs("vllm.sova_cache_handoff", level="WARNING"):
             target.start_load_kv(None)
-            for name in self.layer_names:
-                target.wait_for_layer_load(name)
-            errors = target.get_block_ids_with_load_errors()
-        self.assertEqual(errors, {1, 4})
+            finished, errors = self.receive(target, "retry")
+        self.assertEqual((finished, errors), ({"retry"}, {1, 4}))
         self.assertEqual(target.get_block_ids_with_load_errors(), set())
         self.assertEqual(target.get_num_new_matched_tokens(retry, 0), (0, False))
+        self.assertEqual(target.build_connector_worker_meta().failures, {"retry": "no_artifact"})
+        self.assertIsNone(target.build_connector_worker_meta())
         target.request_finished(retry, [])
         self.assertNotIn("retry", target._attempted)
+
+        # A tampered layer passes the header check but is refused while loading.
+        for damage in ("zero", "flip"):
+            source.update_state_after_alloc(export, None, 0)
+            source.metadata = source.build_connector_meta(self.step("req", 0, 5, [2, 5, 6], new=True))
+            source.wait_for_save()
+            source.request_finished(export, [])
+            layout = target._store.layout(CacheKey.from_tokens("tenant-a", "handoff", (1, 2, 3, 4),
+                                                               "a" * 64, "b" * 64), self.geometry)
+            begin, nbytes = layout.spans[1]
+            with open(layout.path, "r+b") as stream:
+                stream.seek(layout.data_start + begin)
+                data = bytearray(stream.read(nbytes))
+                data = bytearray(nbytes) if damage == "zero" else bytes([data[0] ^ 1]) + data[1:]
+                stream.seek(layout.data_start + begin)
+                stream.write(data)
+            tampered = self.request("load", request_id=f"tampered-{damage}")
+            self.assertEqual(target.get_num_new_matched_tokens(tampered, 0), (4, True))
+            target.update_state_after_alloc(tampered, blocks, 4)
+            target.metadata = target.build_connector_meta(waiting)
+            with self.assertLogs("vllm.sova_cache_handoff", level="WARNING") as logs:
+                target.start_load_kv(None)
+                finished, errors = self.receive(target, tampered.request_id)
+            self.assertIn("reason=checksum", logs.output[0])
+            # Reported in the same pass as the finished receive, so vLLM resets the waiting
+            # request to zero computed tokens before the worker ever runs it.
+            self.assertEqual((finished, errors), ({tampered.request_id}, {1, 4}))
+            # After the reset vLLM asks again; the connector must not load a second time.
+            self.assertEqual(target.get_num_new_matched_tokens(tampered, 0), (0, False))
+            meta = target.build_connector_worker_meta()
+            self.assertEqual(meta.failures, {tampered.request_id: "checksum"})
+            target.update_connector_output(SimpleNamespace(kv_connector_worker_meta=meta))
+            self.assertEqual(target.request_finished(tampered, [])[1],
+                             {"sova": {"op": "load", "status": "miss", "reason": "checksum",
+                                       "fallback": "recompute"}})
+
+    def test_old_unchecked_and_tampered_artifacts_are_refused(self):
+        import json
+        import struct
+
+        import torch
+        from safetensors.torch import save_file
+
+        from kvverify.vllm_handoff import ArtifactRefused, PinnedTransfer
+
+        key = CacheKey.from_tokens("tenant-a", "handoff", (1, 2, 3, 4), "a" * 64, "b" * 64)
+        rows = tuple(torch.arange(32, dtype=torch.float16).reshape(2, 4, 1, 4) + i for i in range(2))
+        self.assertEqual(self.store.check(key, self.geometry), "no_artifact")
+        # A sova-kv-v1 artifact from before checksums existed.
+        identity = self.store._identity(key, self.geometry)
+        save_file(dict(zip(self.geometry.names(), rows)), str(self.store.path(key)),
+                  metadata={**identity, "format": "sova-kv-v1"})
+        self.assertEqual(self.store.check(key, self.geometry), "format")
+        with self.assertRaises(ArtifactRefused) as refused:
+            self.store.read(key, self.geometry)
+        self.assertEqual(refused.exception.reason, "format")
+        # Written without digests: readable only on explicit request.
+        self.store.put(key, self.geometry, rows, checksum="none")
+        self.assertEqual(self.store.check(key, self.geometry), "checksum")
+        self.assertIsNone(self.store.check(key, self.geometry, require_checksum=False))
+        for algorithm in ("sha256", "blake3"):
+            self.store.put(key, self.geometry, rows, checksum=algorithm)
+            self.assertIsNone(self.store.check(key, self.geometry))
+            for row, expected in zip(self.store.read(key, self.geometry), rows):
+                torch.testing.assert_close(row, expected)
+            layout = self.store.layout(key, self.geometry)
+            self.assertEqual(layout.checksum, algorithm)
+            with open(layout.path, "r+b") as stream:
+                stream.seek(layout.data_start + layout.spans[0][0] + 3)
+                stream.write(b"\x7f")
+            self.assertIsNone(self.store.check(key, self.geometry))  # header only
+            with self.assertRaises(ArtifactRefused) as refused:
+                self.store.read(key, self.geometry)
+            self.assertEqual(refused.exception.reason, "checksum")
+            pinned = PinnedTransfer(256, "cpu", slots=2, threads=2)
+            self.addCleanup(pinned.close)
+            targets = [self.pages(torch.zeros(128, dtype=torch.float16)) for _ in range(2)]
+            with self.assertRaises(ArtifactRefused) as refused:
+                pinned.load(layout, targets, [0, 3], self.geometry, 4)
+            self.assertEqual(refused.exception.reason, "checksum")
+        # Edited digests in the header are refused as malformed.
+        with open(self.store.path(key), "rb") as stream:
+            (length,) = struct.unpack("<Q", stream.read(8))
+            header = json.loads(stream.read(length))
+        header["__metadata__"]["checksums"] = json.dumps(["x"] * 2)
+        encoded = json.dumps(header).encode()
+        with open(self.store.path(key), "r+b") as stream:
+            data = stream.read()[8 + length:]
+            stream.seek(0)
+            stream.truncate()
+            stream.write(struct.pack("<Q", len(encoded)) + encoded + data)
+        self.assertEqual(self.store.check(key, self.geometry), "checksum")
+
+    def test_unfinished_writer_header_never_verifies(self):
+        import torch
+
+        from kvverify.vllm_handoff import ArtifactRefused, PinnedTransfer
+
+        key = CacheKey.from_tokens("tenant-a", "handoff", (1, 2, 3, 4), "a" * 64, "b" * 64)
+        layers = [self.pages(torch.arange(128, dtype=torch.float16) * (i + 1)) for i in range(2)]
+        pinned = PinnedTransfer(256, "cpu", slots=2, threads=2)
+        self.addCleanup(pinned.close)
+        writer = self.store.create_writer(key, self.geometry)
+        pinned.export(writer, layers, [5, 2])
+        writer.commit()  # provisional zero digests left in place
+        with self.assertRaises(ArtifactRefused) as refused:
+            self.store.read(key, self.geometry)
+        self.assertEqual(refused.exception.reason, "checksum")
+
+    def test_loads_never_wait_inside_the_forward(self):
+        # Loads finish before the request is scheduled, so nothing waits per layer and
+        # full CUDA graphs need no piecewise split for this connector.
+        connector = connector_type()
+        self.assertNotIn("requires_piecewise_for_cudagraph", vars(connector))
+        engine = self.engine(consumer=True)
+        self.assertIsNone(engine.wait_for_layer_load("model.layers.0.self_attn.attn"))
 
     def test_pinned_writer_and_safetensors_reader_agree(self):
         import torch
@@ -193,8 +330,7 @@ class VllmHandoffTests(unittest.TestCase):
         pinned = PinnedTransfer(256, "cpu", slots=2, threads=2)
         self.addCleanup(pinned.close)
         writer = self.store.create_writer(key, self.geometry)
-        pinned.export(writer, layers, [5, 2])
-        writer.commit()
+        writer.commit(pinned.export(writer, layers, [5, 2]))
         self.assertTrue(self.store.available(key, self.geometry))
         for row, layer in zip(self.store.read(key, self.geometry), layers):
             torch.testing.assert_close(row, read_pages(layer, [5, 2]))

@@ -1,9 +1,11 @@
 """Package and launch one live Cache Handoff benchmark job. No launch without --submit.
 
-Runs one managed-spot SageMaker training job in us-east-1 on a single small GPU,
-with the AWS vLLM 0.34.0 image pinned by digest. Before launching it reads the
-shared GPU ledger, applies its rule, and records the job; `--finish JOB` writes
-the billed seconds back after the job ends.
+Runs one managed-spot SageMaker training job in us-east-1 with the AWS vLLM
+0.34.0 image pinned by digest. On a multi-GPU instance the source, receiver and
+exporter servers each get their own GPU. Before launching it reads the shared
+GPU ledger, applies its rule, and records the job; `--finish JOB` writes the
+billed seconds back after the job ends. The AWS account comes from the
+profile at run time and is never written into the repository.
 """
 import argparse
 from datetime import datetime, timezone
@@ -27,12 +29,35 @@ ROLE = f"arn:aws:iam::{ACCOUNT or '<account>'}:role/sova-sagemaker-exec"
 # vllm:0.34.0-gpu-py312-cu130-ubuntu24.04-sagemaker-v1.3 (VLLM_IMAGE_TAG=vllm/vllm-openai:v0.34.0)
 IMAGE = ("763104351884.dkr.ecr.us-east-1.amazonaws.com/vllm@sha256:"
          "bd27dd6df04b666e870a97d20776be554fa276bcdea02dfc136e746dcc66dbdc")
-MODEL = {"repo": "Qwen/Qwen3-1.7B", "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"}
+MODELS = {
+    "qwen3-1.7b": {"repo": "Qwen/Qwen3-1.7B", "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"},
+    "qwen3-8b": {"repo": "Qwen/Qwen3-8B", "revision": "b968826d9c46dd6066d109eabc6255188de91218"},
+}
 PRICE_URL = ("https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonSageMaker/current/"
              "us-east-1/index.json")
-INSTANCES = ("ml.g5.xlarge", "ml.g6.xlarge")
+INSTANCES = {  # instance: GPUs
+    "ml.g5.xlarge": 1, "ml.g6.xlarge": 1, "ml.g5.12xlarge": 4, "ml.g6.12xlarge": 4,
+}
 SAGEMAKER_CLI_MODEL = ROOT / "artifacts" / "aws-cli-model"
 TRACK = "A"
+# Frozen QuALITY dev split shared with track B (never the official test split).
+QUALITY_REFERENCE = Path("/Users/anixd/Documents/self/Sova-Kit/optimization/sova-cache-handoff/kv-cache-transfer/"
+                         "datasets/reference-benchmarks-v1")
+QUALITY_FILE = "processed/quality/dev-100.jsonl"
+
+
+def quality_file():
+    manifest = json.loads((QUALITY_REFERENCE / "manifest.json").read_text())
+    if manifest.get("official_test_accessed") is not False:
+        raise ValueError("Reference manifest must record that the official test split was never read")
+    path = QUALITY_REFERENCE / QUALITY_FILE
+    if sha(path) != manifest["processed"][QUALITY_FILE]["sha256"]:
+        raise ValueError("QuALITY dev file does not match its manifest")
+    return path
+
+
+def redact(text, account_id):
+    return text.replace(account_id, "<account>") if account_id else text
 
 
 def aws(*args):
@@ -77,6 +102,8 @@ def bundle(path, config):
     files = {p.relative_to(ROOT).as_posix(): p for p in sorted((ROOT / "kvverify").glob("*.py"))}
     for name in ("cache_live_worker.py", "cache_live_bootstrap.sh"):
         files[f"cloud/{name}"] = ROOT / "cloud" / name
+    if config.get("accuracy"):
+        files["cloud/quality-dev-100.jsonl"] = quality_file()
     with tempfile.TemporaryDirectory() as temporary:
         frozen = Path(temporary) / "cache-live-config.json"
         frozen.write_text(json.dumps(config, indent=2) + "\n")
@@ -89,11 +116,27 @@ def bundle(path, config):
 
 
 def submit(args):
-    config = {"model": MODEL, "prefix_tokens": [8192, 16384], "max_model_len": 17408, "max_tokens": 64,
-              "warmup_reps": 3, "timed_reps": args.reps, "fallback_checks": True,
-              "transfers": args.transfers, "source_memory": 0.50, "receiver_memory": 0.38,
-              "phase_deadline_seconds": args.max_runtime - 1200}
+    gpus = INSTANCES[args.instance]
+    phases = []
+    for item in args.phases:
+        transfer, _, graphs = item.partition(":")
+        phases.append({"name": transfer + ("-graphs" if graphs == "graphs" else ""), "transfer": transfer,
+                       "eager": graphs != "graphs"})
+    config = {"model": MODELS[args.model], "prefix_tokens": args.prefix_tokens,
+              "max_model_len": args.max_model_lens[0], "max_model_lens": args.max_model_lens,
+              "max_tokens": 64, "warmup_reps": 3, "timed_reps": args.reps, "fallback_checks": True,
+              "phases": phases, "units": ["cold", "handoff", "apc", "fresh_pair"] if gpus > 1 else None,
+              "deadline_reserve_seconds": 420,
+              "accuracy": ({"dataset": "QuALITY dev-100 (frozen, reference-benchmarks-v1)", "n": args.accuracy_n,
+                            "max_tokens": 8, "scoring": "free_generation_strict_correct"}
+                           if args.accuracy_n else None)}
+    if gpus > 1:
+        config.update(gpus={"source": 0, "receiver": 1, "exporter": 2}, microbench_gpu=3,
+                      source_memory=args.gpu_memory, receiver_memory=args.gpu_memory)
+    else:
+        config.update(source_memory=0.50, receiver_memory=0.38)
     job = "sova-cache-live-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2)
+    account_id = ACCOUNT
     s3 = f"s3://{BUCKET}/{PREFIX}/{job}"
     request = {
         "TrainingJobName": job, "RoleArn": ROLE,
@@ -102,7 +145,7 @@ def submit(args):
             "ContainerEntrypoint": ["bash", "-c", "mkdir -p /opt/ml/sova && tar -xzf "
                                     "/opt/ml/input/data/code/bundle.tar.gz -C /opt/ml/sova && "
                                     "exec bash /opt/ml/sova/cloud/cache_live_bootstrap.sh"]},
-        "ResourceConfig": {"InstanceType": args.instance, "InstanceCount": 1, "VolumeSizeInGB": 60},
+        "ResourceConfig": {"InstanceType": args.instance, "InstanceCount": 1, "VolumeSizeInGB": args.volume_gb},
         "InputDataConfig": [{"ChannelName": "code", "DataSource": {"S3DataSource": {
             "S3Uri": f"{s3}/input/", "S3DataType": "S3Prefix"}}}],
         "OutputDataConfig": {"S3OutputPath": f"{s3}/output/"},
@@ -110,7 +153,8 @@ def submit(args):
         "StoppingCondition": {"MaxRuntimeInSeconds": args.max_runtime,
                               "MaxWaitTimeInSeconds": args.max_runtime + args.max_wait_extra},
         "EnableManagedSpotTraining": True,
-        "Environment": {"SOVA_WORKER_TIMEOUT": str(args.max_runtime - 120), "SOVA_INSTANCE": args.instance},
+        "Environment": {"SOVA_WORKER_TIMEOUT": str(args.max_runtime - 120), "SOVA_INSTANCE": args.instance,
+                        "SOVA_MAX_RUNTIME": str(args.max_runtime)},
         "Tags": [{"Key": "Project", "Value": "sova-cache-handoff"}, {"Key": "Track", "Value": TRACK}],
     }
     price = on_demand_price(args.instance)
@@ -120,14 +164,13 @@ def submit(args):
         archive = Path(temporary) / "bundle.tar.gz"
         hashes = bundle(archive, config)
         receipt = {"status": "prepared", "job_name": job, "region": REGION, "profile": PROFILE,
-                   "image": IMAGE, "model": MODEL, "config": config, "request": request, "price": price,
+                   "image": IMAGE, "model": MODELS[args.model], "config": config, "request": request,
+                   "price": price,
                    "worst_case_usd": worst, "s3_prefix": s3 + "/", "file_sha256": hashes,
                    "bundle_sha256": sha(archive)}
         if not args.submit:
-            print(json.dumps(receipt, indent=2))
+            print(redact(json.dumps(receipt, indent=2), account_id))
             return
-        if json.loads(aws("sts", "get-caller-identity"))["Account"] != ACCOUNT:
-            raise RuntimeError("Unexpected AWS account")
         # Read the shared ledger right before launch and apply its rule.
         ledger_path = Path(args.ledger)
         ledger = json.loads(ledger_path.read_text())
@@ -162,9 +205,9 @@ def submit(args):
             finish(job, ledger_path, failed_launch=True)
             raise
         finally:
-            (output / "submission.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(json.dumps({k: receipt.get(k) for k in ("status", "job_name", "worst_case_usd", "s3_prefix")},
-                     indent=2))
+            (output / "submission.json").write_text(redact(json.dumps(receipt, indent=2), account_id) + "\n")
+    print(redact(json.dumps({k: receipt.get(k) for k in ("status", "job_name", "worst_case_usd", "s3_prefix")},
+                            indent=2), account_id))
 
 
 def finish(job, ledger_path, *, failed_launch=False):
@@ -205,7 +248,16 @@ def main():
     parser.add_argument("--max-runtime", type=int, default=3300)
     parser.add_argument("--max-wait-extra", type=int, default=1800)
     parser.add_argument("--reps", type=int, default=20)
-    parser.add_argument("--transfers", nargs="+", default=["baseline", "pinned"])
+    parser.add_argument("--model", choices=sorted(MODELS), default="qwen3-1.7b")
+    parser.add_argument("--prefix-tokens", type=int, nargs="+", default=[8192, 16384])
+    parser.add_argument("--max-model-lens", type=int, nargs="+", default=[17408],
+                        help="tried in order; contexts that do not fit the one that starts are dropped")
+    parser.add_argument("--phases", nargs="+", default=["layered"],
+                        help="transfer[:graphs], e.g. layered or layered:graphs")
+    parser.add_argument("--gpu-memory", type=float, default=0.92)
+    parser.add_argument("--accuracy-n", type=int, default=0,
+                        help="QuALITY dev questions answered cold and through a handoff (0 = none)")
+    parser.add_argument("--volume-gb", type=int, default=60)
     parser.add_argument("--track-cap", type=float, default=20.0)
     parser.add_argument("--submit", action="store_true")
     parser.add_argument("--finish", metavar="JOB")

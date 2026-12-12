@@ -76,8 +76,50 @@ class CacheGeometry:
         return tuple(f"layer_{index}" for index in range(self.layers))
 
 
+FORMAT = "sova-kv-v2"
+CHECKSUMS = ("blake3", "sha256", "none")
+
+
+class ArtifactRefused(ValueError):
+    """A cache artifact that must not be loaded; reason is reported to the client."""
+
+    def __init__(self, reason, message=None):
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+def default_checksum():
+    try:
+        import blake3  # noqa: F401  (a vLLM dependency)
+    except ImportError:
+        return "sha256"
+    return "blake3"
+
+
+def layer_digest(algorithm, view):
+    """Hex digest of one layer's bytes."""
+    if algorithm == "blake3":
+        from blake3 import blake3
+
+        return blake3(view, max_threads=blake3.AUTO).hexdigest()
+    if algorithm == "sha256":
+        return hashlib.sha256(view).hexdigest()
+    raise ArtifactRefused("checksum", f"Unsupported checksum {algorithm!r}")
+
+
+def _tensor_bytes(tensor):
+    import torch
+
+    return memoryview(tensor.detach().cpu().contiguous().view(torch.uint8).numpy())
+
+
 class CacheStore:
-    """Atomic safetensors files in a directory shared by trusted local processes."""
+    """Atomic safetensors files in a directory shared by trusted local processes.
+
+    Format sova-kv-v2 stores a digest of every layer's bytes in the header.
+    Readers verify each layer before it reaches the GPU. Older sova-kv-v1
+    artifacts carry no digests and are refused with the reason "format".
+    """
 
     def __init__(self, root, *, ttl_seconds=900):
         self.root = Path(root).expanduser().resolve()
@@ -92,13 +134,16 @@ class CacheStore:
         return self.root / (json_digest(asdict(key)) + ".safetensors")
 
     @staticmethod
-    def _metadata(key, geometry):
-        return {"format": "sova-kv-v1", "key": json.dumps(asdict(key), sort_keys=True),
+    def _identity(key, geometry):
+        return {"format": FORMAT, "key": json.dumps(asdict(key), sort_keys=True),
                 "geometry": json.dumps(asdict(geometry), sort_keys=True)}
 
-    def put(self, key, geometry, rows):
+    def put(self, key, geometry, rows, *, checksum=None):
         from safetensors.torch import save_file
 
+        checksum = checksum or default_checksum()
+        if checksum not in CHECKSUMS:
+            raise ValueError(f"checksum must be one of {CHECKSUMS}")
         rows = tuple(rows)
         names = geometry.names()
         if len(rows) != len(names) or any(
@@ -107,52 +152,63 @@ class CacheStore:
             for row in rows
         ):
             raise ValueError("Cache layers do not match the declared geometry")
+        rows = tuple(row.detach().cpu().contiguous() for row in rows)
+        digests = ["" if checksum == "none" else layer_digest(checksum, _tensor_bytes(row)) for row in rows]
+        metadata = {**self._identity(key, geometry), "checksum": checksum, "checksums": json.dumps(digests)}
         path = self.path(key)
         handle = tempfile.NamedTemporaryFile(dir=self.root, prefix=".kv-", delete=False)
         handle.close()
         temp_path = Path(handle.name)
         try:
-            save_file({name: row.detach().cpu().contiguous() for name, row in zip(names, rows)},
-                      str(temp_path), metadata=self._metadata(key, geometry))
+            save_file(dict(zip(names, rows)), str(temp_path), metadata=metadata)
             os.chmod(temp_path, 0o600)
             os.replace(temp_path, path)
         finally:
             temp_path.unlink(missing_ok=True)
         return path
 
-    def _inspect(self, file, key, geometry):
-        names = geometry.names()
-        if file.metadata() != self._metadata(key, geometry) or set(file.keys()) != set(names):
-            raise ValueError("Cache artifact identity or layer list differs")
-        for name in names:
-            header = file.get_slice(name)
-            if (tuple(header.get_shape()) != geometry.tensor_shape(key.tokens)
-                    or header.get_dtype() != VALID_DTYPES[geometry.dtype]):
-                raise ValueError("Cache tensor shape or dtype differs")
-        return names
-
     def _fresh_path(self, key):
         path = self.path(key)
+        if not path.is_file():
+            raise ArtifactRefused("no_artifact")
         if time.time() - path.stat().st_mtime >= self.ttl_seconds:
-            raise FileNotFoundError("Cache artifact expired")
+            raise ArtifactRefused("expired")
         return path
 
-    def available(self, key, geometry):
-        from safetensors import SafetensorError, safe_open
+    def check(self, key, geometry, *, require_checksum=True):
+        """Return None if the artifact can be loaded, otherwise the refusal reason.
 
+        Only the header and file size are checked here; layer digests are
+        verified while the data is read.
+        """
         try:
-            with safe_open(self._fresh_path(key), framework="pt", device="cpu") as file:
-                self._inspect(file, key, geometry)
-        except (OSError, ValueError, SafetensorError):
-            return False
-        return True
+            layout = self.layout(key, geometry)
+        except ArtifactRefused as refused:
+            return refused.reason
+        except FileNotFoundError:
+            return "no_artifact"
+        except (OSError, ValueError):
+            return "incomplete"
+        if require_checksum and layout.checksum == "none":
+            return "checksum"
+        return None
 
-    def read(self, key, geometry):
+    def available(self, key, geometry):
+        return self.check(key, geometry) is None
+
+    def read(self, key, geometry, *, verify=True):
         from safetensors import safe_open
 
-        with safe_open(self._fresh_path(key), framework="pt", device="cpu") as file:
-            return tuple(file.get_tensor(name) for name in self._inspect(file, key, geometry))
-
+        layout = self.layout(key, geometry)
+        if verify and layout.checksum == "none":
+            raise ArtifactRefused("checksum", "Artifact has no checksums")
+        with safe_open(layout.path, framework="pt", device="cpu") as file:
+            rows = tuple(file.get_tensor(name) for name in geometry.names())
+        if verify:
+            for row, expected in zip(rows, layout.digests):
+                if layer_digest(layout.checksum, _tensor_bytes(row)) != expected:
+                    raise ArtifactRefused("checksum", "Cache layer bytes do not match their checksum")
+        return rows
 
     def prune(self, max_bytes=None):
         """Delete expired artifacts, then the oldest ones above max_bytes.
@@ -190,18 +246,23 @@ class CacheStore:
         with path.open("rb") as stream:
             prefix = stream.read(8)
             if len(prefix) != 8:
-                raise ValueError("Truncated cache artifact")
+                raise ArtifactRefused("incomplete", "Truncated cache artifact")
             (length,) = struct.unpack("<Q", prefix)
             if not 0 < length <= 1 << 20:
-                raise ValueError("Cache artifact header has an invalid length")
-            header = json.loads(stream.read(length))
+                raise ArtifactRefused("incomplete", "Cache artifact header has an invalid length")
+            raw = stream.read(length)
             size = os.fstat(stream.fileno()).st_size
-        return ArtifactLayout.from_header(header, path, 8 + length, size, self._metadata(key, geometry),
+        try:
+            header = json.loads(raw)
+        except ValueError as error:
+            raise ArtifactRefused("incomplete", "Unreadable cache artifact header") from error
+        return ArtifactLayout.from_header(header, path, 8 + length, size, self._identity(key, geometry),
                                           geometry, key.tokens)
 
-    def create_writer(self, key, geometry):
-        """Open a hidden file holding a valid header; ArtifactWriter.commit publishes it."""
-        layout = ArtifactLayout.build(self._metadata(key, geometry), geometry, key.tokens)
+    def create_writer(self, key, geometry, *, checksum=None):
+        """Open a hidden file holding a provisional header; ArtifactWriter.commit publishes it."""
+        checksum = checksum or default_checksum()
+        layout = ArtifactLayout.build(self._identity(key, geometry), geometry, key.tokens, checksum)
         handle = tempfile.NamedTemporaryFile(dir=self.root, prefix=".kv-", delete=False)
         handle.write(layout.header_bytes)
         handle.flush()
@@ -210,36 +271,72 @@ class CacheStore:
 
 _ST_DTYPES = {"float16": "F16", "bfloat16": "BF16"}
 _DTYPE_SIZE = 2
+_DIGEST_PLACEHOLDER = "0" * 64
 
 
 @dataclass(frozen=True)
 class ArtifactLayout:
-    """Byte offsets of each layer inside a sova-kv-v1 safetensors artifact."""
+    """Byte offsets and digests of each layer inside a sova-kv-v2 safetensors artifact."""
 
     path: Path
     data_start: int
     spans: tuple
+    checksum: str = "none"
+    digests: tuple = ()
     header_bytes: bytes = b""
+    identity: tuple = ()
+    geometry: CacheGeometry = None
+    tokens: int = 0
 
-    @classmethod
-    def build(cls, metadata, geometry, tokens):
+    @staticmethod
+    def _encode(identity, geometry, tokens, checksum, digests):
         shape = list(geometry.tensor_shape(tokens))
         nbytes = 2 * tokens * geometry.heads * geometry.head_dim * _DTYPE_SIZE
-        header = {"__metadata__": metadata}
-        spans = []
+        header = {"__metadata__": {**identity, "checksum": checksum, "checksums": json.dumps(list(digests))}}
         for index, name in enumerate(geometry.names()):
-            begin = index * nbytes
             header[name] = {"dtype": _ST_DTYPES[geometry.dtype], "shape": shape,
-                            "data_offsets": [begin, begin + nbytes]}
-            spans.append((begin, nbytes))
+                            "data_offsets": [index * nbytes, (index + 1) * nbytes]}
         encoded = json.dumps(header, separators=(",", ":")).encode()
         encoded += b" " * (-(8 + len(encoded)) % 8)
-        return cls(Path(), 8 + len(encoded), tuple(spans), struct.pack("<Q", len(encoded)) + encoded)
+        return struct.pack("<Q", len(encoded)) + encoded, nbytes
 
     @classmethod
-    def from_header(cls, header, path, data_start, file_size, metadata, geometry, tokens):
-        if header.pop("__metadata__", None) != metadata or set(header) != set(geometry.names()):
-            raise ValueError("Cache artifact identity or layer list differs")
+    def build(cls, identity, geometry, tokens, checksum):
+        if checksum not in CHECKSUMS:
+            raise ValueError(f"checksum must be one of {CHECKSUMS}")
+        placeholder = "" if checksum == "none" else _DIGEST_PLACEHOLDER
+        digests = (placeholder,) * geometry.layers
+        header, nbytes = cls._encode(identity, geometry, tokens, checksum, digests)
+        spans = tuple((index * nbytes, nbytes) for index in range(geometry.layers))
+        return cls(Path(), len(header), spans, checksum, digests, header, tuple(identity.items()),
+                   geometry, tokens)
+
+    def render(self, digests):
+        """Header bytes with final digests; the same length as the provisional header."""
+        if len(digests) != len(self.spans) or any(len(d) != len(p) for d, p in zip(digests, self.digests)):
+            raise ValueError("Digest list does not match the provisional header")
+        header, _ = self._encode(dict(self.identity), self.geometry, self.tokens, self.checksum, digests)
+        if len(header) != len(self.header_bytes):
+            raise ValueError("Final header length changed")
+        return header
+
+    @classmethod
+    def from_header(cls, header, path, data_start, file_size, identity, geometry, tokens):
+        metadata = header.pop("__metadata__", None)
+        if not isinstance(metadata, dict) or metadata.get("format") != FORMAT:
+            raise ArtifactRefused("format", "Cache artifact uses an older or unknown format")
+        if any(metadata.get(name) != value for name, value in identity.items()):
+            raise ArtifactRefused("identity", "Cache artifact identity differs")
+        if set(header) != set(geometry.names()):
+            raise ArtifactRefused("identity", "Cache artifact layer list differs")
+        checksum = metadata.get("checksum")
+        try:
+            digests = tuple(json.loads(metadata.get("checksums", "null")))
+        except (TypeError, ValueError):
+            digests = ()
+        if checksum not in CHECKSUMS or len(digests) != geometry.layers or any(
+                not isinstance(d, str) or (checksum != "none" and len(d) != 64) for d in digests):
+            raise ArtifactRefused("checksum", "Cache artifact checksums are missing or malformed")
         shape = list(geometry.tensor_shape(tokens))
         nbytes = 2 * tokens * geometry.heads * geometry.head_dim * _DTYPE_SIZE
         spans = []
@@ -248,13 +345,13 @@ class ArtifactLayout:
             begin, end = entry.get("data_offsets", (None, None))
             if (entry.get("dtype") != _ST_DTYPES[geometry.dtype] or entry.get("shape") != shape
                     or type(begin) is not int or end != begin + nbytes):
-                raise ValueError("Cache tensor shape or dtype differs")
+                raise ArtifactRefused("identity", "Cache tensor shape or dtype differs")
             spans.append((begin, nbytes))
         ordered = sorted(spans)
         if (ordered[0][0] != 0 or any(a + n != b for (a, n), (b, _) in zip(ordered, ordered[1:]))
                 or data_start + ordered[-1][0] + nbytes != file_size):
-            raise ValueError("Cache artifact data region is not complete")
-        return cls(path, data_start, tuple(spans))
+            raise ArtifactRefused("incomplete", "Cache artifact data region is not complete")
+        return cls(path, data_start, tuple(spans), checksum, digests)
 
 
 class ArtifactWriter:
@@ -267,7 +364,10 @@ class ArtifactWriter:
     def fileno(self):
         return self._handle.fileno()
 
-    def commit(self):
+    def commit(self, digests=None):
+        """Write the final digests into the header, then publish the file atomically."""
+        if digests is not None:
+            _full_pwrite(self._handle.fileno(), memoryview(self.layout.render(tuple(digests))), 0)
         self._handle.close()
         os.chmod(self._temp_path, 0o600)
         os.replace(self._temp_path, self._final_path)
@@ -314,6 +414,7 @@ class PinnedTransfer:
         self._events = [None] * slots
         self._pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="sova-kv-io")
         self.slot_bytes = slot_bytes
+        self.last_hash_seconds = 0.0
 
     def _event(self):
         if self._device.type != "cuda":
@@ -327,9 +428,11 @@ class PinnedTransfer:
             self._events[slot].synchronize()
             self._events[slot] = None
 
-    def load(self, layout, layers, block_ids, geometry, tokens, *, after_layer=None):
+    def load(self, layout, layers, block_ids, geometry, tokens, *, after_layer=None, verify=True):
         """Read each layer of the artifact and scatter it into its paged vLLM layer.
 
+        Each layer's digest is checked on the reader thread before the layer is
+        copied to the device; a mismatch raises ArtifactRefused("checksum").
         after_layer(index, event) runs once a layer's copies are enqueued; the
         CUDA event (None on CPU) completes when that layer is in place.
         """
@@ -337,12 +440,22 @@ class PinnedTransfer:
         shape = geometry.tensor_shape(tokens)
         if len(layers) != len(layout.spans) or any(nbytes > self.slot_bytes for _, nbytes in layout.spans):
             raise ValueError("Cache artifact does not fit the pinned slots or layer list")
+        if verify and layout.checksum == "none":
+            raise ArtifactRefused("checksum", "Artifact has no checksums")
         count, pending = len(self._slots), {}
+        hash_seconds = [0.0] * len(layers)
 
         def fill(slot, index):
             self._wait(slot)
             begin, nbytes = layout.spans[index]
-            _full_pread(fd, memoryview(self._slots[slot].numpy())[:nbytes], layout.data_start + begin)
+            view = memoryview(self._slots[slot].numpy())[:nbytes]
+            _full_pread(fd, view, layout.data_start + begin)
+            if verify:
+                started = time.perf_counter()
+                matches = layer_digest(layout.checksum, view) == layout.digests[index]
+                hash_seconds[index] = time.perf_counter() - started
+                if not matches:
+                    raise ArtifactRefused("checksum", f"Cache layer {index} does not match its checksum")
 
         fd = os.open(layout.path, os.O_RDONLY)
         try:
@@ -370,16 +483,27 @@ class PinnedTransfer:
                 except Exception:
                     pass
             os.close(fd)
+            self.last_hash_seconds = sum(hash_seconds)
 
     def export(self, writer, layers, block_ids):
-        """Gather each layer on the GPU and write it into a prepared artifact."""
+        """Gather each layer on the GPU and write it into a prepared artifact.
+
+        Returns the per-layer digests to pass to writer.commit.
+        """
         fd, layout, count = writer.fileno(), writer.layout, len(self._slots)
         pending = [None] * count
+        digests = [""] * len(layers)
+        hash_seconds = [0.0] * len(layers)
 
         def flush(slot, index):
             self._wait(slot)
             begin, nbytes = layout.spans[index]
-            _full_pwrite(fd, memoryview(self._slots[slot].numpy())[:nbytes], layout.data_start + begin)
+            view = memoryview(self._slots[slot].numpy())[:nbytes]
+            _full_pwrite(fd, view, layout.data_start + begin)
+            if layout.checksum != "none":
+                started = time.perf_counter()
+                digests[index] = layer_digest(layout.checksum, view)
+                hash_seconds[index] = time.perf_counter() - started
 
         try:
             for index, layer in enumerate(layers):
@@ -397,6 +521,8 @@ class PinnedTransfer:
             for future in pending:
                 if future is not None:
                     future.result()
+            self.last_hash_seconds = sum(hash_seconds)
+        return digests
 
     def close(self):
         self._pool.shutdown(wait=True)

@@ -26,6 +26,18 @@ Requests go through `POST /v1/completions` with actual `prompt` token IDs. Set `
 
 The artifact binds scope, handoff ID, exact prefix token digest and count, checkpoint, tokenizer, and mapper revision. Each layer is stored in Safetensors with shape `[2, tokens, kv_heads, head_dim]`. The leading axis holds keys and values. The connector gathers and scatters those tensors using the server's own allocated block IDs. A native artifact has an empty mapper digest. The receiver's configured `mapper_sha256` selects the mapped namespace for cross-model requests.
 
+Artifacts use format `sova-kv-v2`. The header stores a digest of each layer's bytes (BLAKE3, which vLLM already depends on, or SHA-256 if BLAKE3 is missing). The scheduler checks only the header and the file size, so a miss costs no data read. Each layer is checked on a reader thread before it is copied to the GPU. A layer that does not match its digest stops the load. vLLM then recomputes the prefix (`kv_load_failure_policy: "recompute"`), and the response reports the miss.
+
+| `kv_transfer_params.sova.reason` | When |
+| --- | --- |
+| `no_artifact`, `expired` | No file for this exact key, or it is older than the TTL |
+| `format` | An older `sova-kv-v1` file, which has no checksums. Re-export it. |
+| `identity`, `incomplete` | Header for another key or geometry; a truncated or unreadable file |
+| `checksum` | Digests missing or malformed in the header, or layer bytes changed after export. The response also carries `"fallback": "recompute"`. |
+| `scope`, `prefix_length`, `invalid_id`, `unsupported_request` | The request itself cannot use a handoff |
+
+Checksums detect damaged or partially written files. They do not authenticate the writer: anyone who can write the cache directory can also write a matching digest, so the directory must still be private to the serving user.
+
 Use a private directory owned by the serving user. The files hold model state derived from the prompt. The default 15-minute TTL limits reuse eligibility. Disk cleanup is handled by the operator. For a local pilot, use loopback endpoints and a unique directory. For a gateway, derive the scope and handoff metadata from the authenticated request.
 
 ## Run the same-model control
@@ -183,13 +195,32 @@ Publishing has a cost on the source. With `pinned` or `layered` transfer, an exp
 | --- | --- | --- | --- |
 | `baseline` | 206 (artifact in page cache); about 2,000 right after export | 2,495 | `safetensors` read and write with pageable copies |
 | `pinned` | 188 | 985–1,058 | Page-locked slots, overlapped `pread` and `pwrite`, asynchronous copies |
-| `layered` | 189 | 1,085 | `pinned`, loaded on a side stream with each attention layer waiting only for its own layer. This hides the suffix forward and is the default. |
+| `layered` | 189 | 1,085 | `pinned`, loaded on a side stream with each attention layer waiting only for its own layer. This hid the suffix forward in these runs. Since the 8B run below, loads are asynchronous and `layered` behaves like `pinned` on a side stream. |
 
 A 16K load moves 1.8 GiB, about 9.6 GB/s, and is limited by the host reading the file. A load right after a 16K export varied between runs, with a median of 368 ms for `pinned` in run 2 and 187 ms in run 1. A host with more memory, or a direct GPU-to-GPU path, should remove that variation. Neither has been tested.
+
+**Receives are asynchronous (since 2026-12-12).** The receiver tells vLLM the prefix will arrive asynchronously. The request waits in `WAITING_FOR_REMOTE_KVS` while a background thread reads, verifies and copies every layer. It runs only after the whole prefix is in place. The 8B run below showed why the load must not be synchronous. When a synchronous load fails after its forward, vLLM 0.34 rolls the request back on the scheduler only. The GPU model runner keeps its advanced `num_computed_tokens`, so the recomputation uses wrong positions and returns its partial-prefill samples as output tokens. At 32K the same stale count ran past the block table and crashed the engine with an illegal memory access. On the async path, vLLM resets a failed request before the worker has any state for it. This removes the layer-by-layer overlap, so expect TTFT to rise by roughly the suffix forward. That cost has not been measured yet.
 
 `max_cache_bytes` deletes expired artifacts and then the oldest artifacts after each export. The `timing` setting logs synchronized transfer durations.
 
 Full tables: [run 1, baseline against pinned](reports/sova-cache-live-20261211-131810-7eaa/RESULTS.md) and [run 2, pinned against layered](reports/sova-cache-live-20261211-201050-9c06/RESULTS.md). The benchmark job is in `cloud/cache_live_submit.py`, `cloud/cache_live_worker.py` and `cloud/cache_live_collect.py`.
+
+### Qwen3-8B on separate GPUs (`sova-cache-live-20261211-224641-fe55`)
+
+`ml.g6.12xlarge` (4× L4). The source, the receiver and a separate exporter each ran on their own GPU, and the handoff moved between GPUs through host files. Qwen3-8B revision `b968826d`, BF16, eager, 64 greedy tokens, 3 warmups and 20 timed reps. Loads were still synchronous and layered.
+
+| Context | Cold TTFT ms (median / p90) | Handoff TTFT ms | Speed-up | Prefix cache on S, ms | Cold TPS | Handoff TPS | Identical to cold | Artifact |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 8K | 2,626 / 2,644 | 148 / 150 | 17.7× | 92 (20 of 20 hits) | 14.9 | 14.9 | 20/20 | 1.21 GB |
+| 16K | 5,952 / 5,967 | 278 / 280 | 21.4× | 106 (20 of 20 hits) | 13.9 | 13.9 | 20/20 | 2.42 GB |
+
+- **Fresh handoffs** right after an export took the same time: 148 ms and 279 ms.
+- **Transfer.** A verified load of a whole artifact took 122 ms at 8K and 234 ms at 16K, about 10 GB/s, so the handoff TTFT is mostly the transfer. The host read (about 12.5 GB/s) and the host-to-device copy (about 13.5 GB/s) run at similar speeds and overlap.
+- **Checksum cost.** Verifying added 5.6 ms at 8K and 4.3 ms at 16K to a load, because hashing runs on the reader threads alongside the copies.
+- **Fallbacks.** Every refusal decided before loading produced an explicit miss with output equal to cold: `scope`, `no_artifact`, `prefix_length`, `incomplete` and `format`.
+- **Damaged artifacts were detected, but the fallback was wrong.** A zeroed layer and a flipped byte were reported as `checksum` misses, yet the answer differed from cold, which is the synchronous-load problem described above. At 32K the same path crashed the receiver, so no 32K timings exist.
+- **32K itself fits.** Cold 32K prefills and the explicit misses ran normally with `max_model_len` 33,280 on one L4.
+- **Not yet verified on a GPU.** The fix (asynchronous loads) and the QuALITY accuracy arm.
 
 ## Verify changes and measure them
 
@@ -200,7 +231,7 @@ Full tables: [run 1, baseline against pinned](reports/sova-cache-live-20261211-1
 | Live identity | Receiver log confirms the expected hit. Cached and native outputs agree for the same model and prompt. |
 | Live cross-model | Score the same held-out agent tasks with normal prefill, native prefix caching, and mapped handoff. Record the fraction of eligible requests that actually hit. |
 
-The local suite passed 263 tests, including the connector lifecycle with a vLLM interface double, the mapper on tiny CPU tensors, and the identity probe's ability to reject a silent cache miss. From the mapper environment, run the targeted tests offline.
+The local suite passed 290 tests, including the connector lifecycle with a vLLM interface double, the mapper on tiny CPU tensors, and the identity probe's ability to reject a silent cache miss. From the mapper environment, run the targeted tests offline.
 
 ~~~sh
 KVVERIFY_TORCH_SMOKE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
